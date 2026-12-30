@@ -271,7 +271,7 @@ pub fn install_haemo_self() -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.
     }
     let lnk = default_start_menu_lnk_path()
     let work_dir = default_config_dir()
-    let ps_cmd = "$$ws = New-Object -ComObject WScript.Shell; $$s = $$ws.CreateShortcut('$lnk'); $$s.TargetPath = '$dst'; $$s.WorkingDirectory = '$work_dir'; $$s.Description = 'Haemo Remote - Blood-Native Remote Desktop and Mesh Agent'; $$s.Save()"
+    let ps_cmd = "$$ws = New-Object -ComObject WScript.Shell; $$s = $$ws.CreateShortcut('$lnk'); $$s.TargetPath = '$dst'; $$s.WorkingDirectory = '$work_dir'; $$s.IconLocation = '$dst,0'; $$s.Description = 'Haemo Remote - Blood-Native Remote Desktop and Mesh Agent'; $$s.Save()"
     let cmd = std.sys.command("powershell.exe")
     cmd.args = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd]
     cmd.timeout_ns = 10000000000

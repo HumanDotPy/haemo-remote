@@ -3,6 +3,7 @@ Package {
     version: "0.2.0-alpha.1"
     entry: "haemo.main"
     windows: Windows {
+        icon: "assets/haemo.ico"
         product: "Haemo Remote"
         description: "Blood-Native Remote Desktop & Mesh Agent"
         company: "HumanDotPy"
