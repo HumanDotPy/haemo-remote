@@ -62,6 +62,14 @@ pub struct WinBitmapInfoHeader {
 }
 
 @repr(C) @derive(Copy)
+pub struct WinPollFd {
+    pub fd: u64
+    pub events: i16
+    pub revents: i16
+    pub pad: u32
+}
+
+@repr(C) @derive(Copy)
 pub struct WinSockAddrIn {
     pub sin_family: u16
     pub sin_port: u16
@@ -116,6 +124,11 @@ pub shareable extern service WinDll {
     fn sock_connect(s: u64, addr: WinSockAddrIn, namelen: i32) -> i32 = "connect";
     fn sock_send(s: u64, @ptr buf: [u8], len: i32, flags: i32) -> i32 = "send";
     fn sock_recv(s: u64, @ptr mut buf: [u8], len: i32, flags: i32) -> i32 = "recv";
+    fn sock_sendto(s: u64, @ptr buf: [u8], len: i32, flags: i32, addr: WinSockAddrIn, tolen: i32) -> i32 = "sendto";
+    fn sock_recvfrom(s: u64, @ptr mut buf: [u8], len: i32, flags: i32, mut addr: WinSockAddrIn, mut fromlen: i32) -> i32 = "recvfrom";
+    fn sock_ioctl(s: u64, cmd: u32, mut arg: u32) -> i32 = "ioctlsocket";
+    fn sock_poll(@ptr mut fds: [WinPollFd], nfds: u32, timeout_ms: i32) -> i32 = "WSAPoll";
+    fn sock_getopt_i32(s: u64, level: i32, opt: i32, @ptr mut val: [i32], mut optlen: i32) -> i32 = "getsockopt";
     fn sock_close(s: u64) -> i32 = "closesocket";
     fn sock_setopt_i32(s: u64, level: i32, opt: i32, @ptr val: [i32], optlen: i32) -> i32 = "setsockopt";
     fn sock_getsockname(s: u64, mut addr: WinSockAddrIn, mut namelen: i32) -> i32 = "getsockname";
