@@ -26,7 +26,12 @@
 #include <string.h>
 #include <stdio.h>
 
+// Hash the certificate's SubjectPublicKeyInfo public key bytes (deterministic across restarts for persisted CNG keys)
 static int sha256_cert_hex(PCCERT_CONTEXT cert, char out_hex[65]) {
+    if (!cert || !cert->pCertInfo) return -1;
+    const uint8_t *pk = cert->pCertInfo->SubjectPublicKeyInfo.PublicKey.pbData;
+    ULONG pk_len = cert->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData;
+    if (!pk || pk_len == 0) return -1;
     BCRYPT_ALG_HANDLE alg = NULL;
     BCRYPT_HASH_HANDLE hash = NULL;
     uint8_t digest[32];
@@ -35,7 +40,7 @@ static int sha256_cert_hex(PCCERT_CONTEXT cert, char out_hex[65]) {
         BCryptCloseAlgorithmProvider(alg, 0);
         return -2;
     }
-    NTSTATUS st = BCryptHashData(hash, cert->pbCertEncoded, cert->cbCertEncoded, 0);
+    NTSTATUS st = BCryptHashData(hash, (PUCHAR)pk, pk_len, 0);
     if (st >= 0) st = BCryptFinishHash(hash, digest, 32, 0);
     BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(alg, 0);

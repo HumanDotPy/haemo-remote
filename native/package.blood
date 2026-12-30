@@ -74,6 +74,7 @@ Package {
             "haemo_viewer_open",
             "haemo_viewer_present",
             "haemo_viewer_is_open",
+            "haemo_viewer_poll_event",
             "haemo_viewer_close",
             "haemo_synth_target_open",
             "haemo_synth_target_hwnd",

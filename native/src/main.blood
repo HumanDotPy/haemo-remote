@@ -16,29 +16,32 @@ priv fn print_out(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
 }
 
-priv fn run_host_server(port: u16, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
-    let id = WinShim.identity_create(std.bytes.of_str("haemo-host"), 0)
+priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+    if !is_safe_bind_ipv4(bind_ip) {
+        std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
+        return 1
+    }
+    let id = WinShim.identity_create(std.bytes.of_str(device_name), if persisted { 1 } else { 0 })
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to create CNG host identity")
         return 1
     }
     let host_fp = identity_fp_str(id)
-    let (lsock, bound_port) = tcp_listen_loopback(port)
+    let (lsock, bound_port) = tcp_listen_ipv4(bind_ip, port)
     if lsock == 0 {
         WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: failed to bind 127.0.0.1:$port")
+        std.sys.Stdio.eprintln("error: failed to bind $bind_ip:$port")
         return 1
     }
-    print_out("haemo-host listening on 127.0.0.1:$bound_port (loopback-only, mTLS 1.3)\n")
+    print_out("haemo-host listening on $bind_ip:$bound_port (mTLS 1.3, device=$device_name)\n")
     print_out("host_fingerprint=$host_fp\n")
 
-    let trust = trust_store_load(trust_path)
     let served: u64 = 0
     while max_conns == 0 || served < max_conns {
         let cs = tcp_accept_one(lsock)
         if cs == 0 { break }
         served += 1
-        let tls = WinShim.tls_accept(cs, id, 10000)
+        let tls = WinShim.tls_accept(cs, id, 15000)
         if tls == 0 {
             tcp_close(cs)
             continue
@@ -50,7 +53,8 @@ priv fn run_host_server(port: u16, auto_approve: bool, trust_path: str, audit_pa
             continue
         }
 
-        // Check explicit enrolled trust first, otherwise require local attended consent (default view-only!)
+        // Reload trust store per connection so live revocations take effect immediately!
+        let trust = trust_store_load(trust_path)
         let granted_scopes: Vec<str> = []
         let enrolled = trust_lookup_active(trust, peer_fp, 0)
         let approved = false
@@ -78,7 +82,7 @@ priv fn run_host_server(port: u16, auto_approve: bool, trust_path: str, audit_pa
             continue
         }
 
-        let eng = host_engine_new("local-host", peer_fp.clone(), "peer", audit_path.clone(), false)
+        let eng = host_engine_new(device_name.clone(), peer_fp.clone(), "peer", audit_path.clone(), false)
         session_grant_scopes(mut eng.session, granted_scopes)
         let short_fp = if peer_fp.len() > 12 { peer_fp[0..12].clone() } else { peer_fp.clone() }
         let banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
@@ -86,8 +90,8 @@ priv fn run_host_server(port: u16, auto_approve: bool, trust_path: str, audit_pa
         eng.require_banner = banner != 0
         eng.yield_local_ms = 250
 
-        // Handle control & optional streaming frames until close or host STOP/REVOKE
         let dxgi: u64 = 0
+        let dxgi_mon: i32 = -1
         let prev_bgra: Vec<u8> = []
         let cur_bgra: Vec<u8> = []
         let dirty: Vec<i32> = Vec.with_capacity<i32>(256)
@@ -113,23 +117,61 @@ priv fn run_host_server(port: u16, auto_approve: bool, trust_path: str, audit_pa
             if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
                 let resp = engine_dispatch_envelope(mut eng, f.payload)
                 if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp)) { break }
-                // If stream.start succeeded, stream a burst of real live frames over CHAN_MEDIA!
-                if eng.active_stream_mon >= 0 && dxgi == 0 {
+            } else if f.channel == CHAN_MEDIA && f.kind == KIND_FRAME_PULL {
+                if !session_has_scope(eng.session, "view") || eng.active_stream_mon < 0 {
+                    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("denied"))
+                    break
+                }
+                if dxgi == 0 || dxgi_mon != eng.active_stream_mon {
+                    if dxgi != 0 { WinShim.dxgi_close(dxgi) }
                     dxgi = WinShim.dxgi_open(eng.active_stream_mon)
-                    if dxgi != 0 {
-                        let dw = WinShim.dxgi_width(dxgi)
-                        let dh = WinShim.dxgi_height(dxgi)
-                        cur_bgra = alloc_zero_bytes(dw.to_u64() * dh.to_u64() * 4)
-                        let rc = WinShim.dxgi_acquire(dxgi, 100, mut cur_bgra, mut dirty, mut meta4)
-                        if rc > 0 {
-                            frame_seq += 1
-                            let (wire, st) = encode_frame_hrm1(cur_bgra, prev_bgra, dw, dh, frame_seq, ctrl.quality, true, [])
-                            adaptive_update(mut ctrl, st.wire_bytes, st.dirty_tiles)
-                            let _ = tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire)
-                            prev_bgra = cur_bgra.clone()
+                    dxgi_mon = eng.active_stream_mon
+                    prev_bgra.clear()
+                }
+                let sent_ok = false
+                if dxgi != 0 {
+                    let dw = WinShim.dxgi_width(dxgi)
+                    let dh = WinShim.dxgi_height(dxgi)
+                    let need = dw.to_u64() * dh.to_u64() * 4
+                    if cur_bgra.len() != need { cur_bgra = alloc_zero_bytes(need) }
+                    let rc = WinShim.dxgi_acquire(dxgi, 16, mut cur_bgra, mut dirty, mut meta4)
+                    frame_seq += 1
+                    if rc == -1 {
+                        // DXGI_ERROR_ACCESS_LOST (lock/mode change) -> close & invalidate
+                        WinShim.dxgi_close(dxgi)
+                        dxgi = 0
+                        prev_bgra.clear()
+                    } else if rc == 0 && prev_bgra.len() == need {
+                        // Zero-copy static skip: 32-byte heartbeat frame!
+                        let (wire, _) = encode_frame_hrm1(cur_bgra, cur_bgra, dw, dh, frame_seq, ctrl.quality, false, [])
+                        sent_ok = tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire)
+                        adaptive_update(mut ctrl, 32, 0)
+                    } else if rc > 0 {
+                        let drects = Vec.new<DirtyRect>()
+                        for di in 0..rc.to_u64() {
+                            drects.push(DirtyRect {
+                                x: dirty[di * 4 + 0], y: dirty[di * 4 + 1],
+                                w: dirty[di * 4 + 2], h: dirty[di * 4 + 3]
+                            })
                         }
+                        let is_kf = prev_bgra.len() != need
+                        let (wire, st) = encode_frame_hrm1(cur_bgra, prev_bgra, dw, dh, frame_seq, ctrl.quality, is_kf, drects)
+                        adaptive_update(mut ctrl, st.wire_bytes, st.dirty_tiles)
+                        sent_ok = tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire)
+                        prev_bgra = cur_bgra.clone()
                     }
                 }
+                if !sent_ok && eng.monitors.len() > 0 {
+                    // Fallback single GDI frame if DXGI unavailable/recovering
+                    let gf = gdi_capture_monitor(eng.monitors[0])
+                    if gf.ok {
+                        frame_seq += 1
+                        let (wire, _) = encode_frame_hrm1(gf.bgra, prev_bgra, gf.width, gf.height, frame_seq, ctrl.quality, prev_bgra.len() != gf.bgra.len(), [])
+                        sent_ok = tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire)
+                        prev_bgra = gf.bgra
+                    }
+                }
+                if !sent_ok { break }
             }
         }
 
@@ -144,16 +186,51 @@ priv fn run_host_server(port: u16, auto_approve: bool, trust_path: str, audit_pa
     0
 }
 
-priv fn run_connect_client(port: u16, open_viewer: bool) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
-    let id = WinShim.identity_create(std.bytes.of_str("haemo-client"), 0)
-    if id == 0 { return 1 }
-    let sock = tcp_connect_loopback(port)
-    if sock == 0 {
-        WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: could not connect to 127.0.0.1:$port")
+priv fn extract_json_str_field(json_s: str, key: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_s))
+    let f = cur.get_field(key) catch { std.json.Bad { .. } => return "" }
+    let .Some(v) = f else { return "" }
+    v.as_str() catch { std.json.Bad { .. } => "" }
+}
+
+priv fn extract_result_session(resp: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp))
+    let r = cur.get_field("result") catch { std.json.Bad { .. } => return "" }
+    let .Some(rv) = r else { return "" }
+    let sf = rv.get_field("session") catch { std.json.Bad { .. } => return "" }
+    let .Some(sv) = sf else { return "" }
+    sv.as_str() catch { std.json.Bad { .. } => "" }
+}
+
+priv fn extract_result_mon_rev(resp: str) -> (i64, str) {
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp))
+    let r = cur.get_field("result") catch { std.json.Bad { .. } => return (0, "mon_0") }
+    let .Some(rv) = r else { return (0, "mon_0") }
+    let revf = rv.get_field("revision") catch { std.json.Bad { .. } => return (0, "mon_0") }
+    let rev: i64 = if revf is .Some(v) { v.as_i64() catch { std.json.Bad { .. } => 0 } } else { 0 }
+    let mon_id = "mon_0"
+    let mf = rv.get_field("monitors") catch { std.json.Bad { .. } => .None }
+    if mf is .Some(mv) {
+        let m0 = mv.index(0) catch { std.json.Bad { .. } => mv }
+        let s0 = m0.as_str() catch { std.json.Bad { .. } => "mon_0" }
+        if !s0.is_empty() { mon_id = s0 }
+    }
+    (rev, mon_id)
+}
+
+priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, open_viewer: bool, allow_input: bool, cmd_method: str, cmd_args: str) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
+    let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
         return 1
     }
-    let tls = WinShim.tls_connect(sock, id, 10000)
+    let sock = tcp_connect_ipv4(host_ip, port)
+    if sock == 0 {
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: could not connect to $host_ip:$port")
+        return 1
+    }
+    let tls = WinShim.tls_connect(sock, id, 15000)
     if tls == 0 {
         tcp_close(sock)
         WinShim.identity_destroy(id)
@@ -161,7 +238,7 @@ priv fn run_connect_client(port: u16, open_viewer: bool) -> u8 needs { std.sys.S
         return 1
     }
     let peer_fp = tls_peer_fp_str(tls)
-    print_out("connected mTLS 1.3 to host_fp=$peer_fp\n")
+    print_out("connected mTLS 1.3 to $host_ip:$port (host_fp=$peer_fp)\n")
     if tls_handshake_hello_client(tls, 1, 1) != 1 {
         WinShim.tls_close(tls)
         WinShim.identity_destroy(id)
@@ -169,17 +246,80 @@ priv fn run_connect_client(port: u16, open_viewer: bool) -> u8 needs { std.sys.S
         return 1
     }
 
-    // Open session
-    let req_open = "{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":5000,\"args\":{\"device\":\"local-host\"}}}"
+    // 1. session.open
+    let req_open = "{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"
     let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req_open))
     let r1 = tls_recv_frame(tls)
     let r1_s = std.text.from_utf8(r1.payload) catch { std.Malformed { .. } => "" }
     print_out("session.open -> $r1_s\n")
+    let sid = extract_result_session(r1_s)
+    if sid.is_empty() {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        return 1
+    }
 
-    if open_viewer && r1_s.contains("\"session\":") {
-        let vw = WinShim.viewer_open(std.bytes.of_str("Haemo Remote Viewer (mTLS 1.3)"))
+    // Optional single remote CLI command
+    if !cmd_method.is_empty() {
+        let req = "{\"method\":\"${json_escape_str(cmd_method)}\",\"params\":{\"version\":\"1\",\"id\":\"c2\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid)}\",\"args\":$cmd_args}}"
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req))
+        let rr = tls_recv_frame(tls)
+        let rr_s = std.text.from_utf8(rr.payload) catch { std.Malformed { .. } => "" }
+        print_out("$cmd_method -> $rr_s\n")
+    }
+
+    // Live interactive Viewer streaming loop
+    if open_viewer {
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"m0\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid)}\",\"args\":{}}}"))
+        let rm = tls_recv_frame(tls)
+        let rm_s = std.text.from_utf8(rm.payload) catch { std.Malformed { .. } => "" }
+        print_out("monitor.list -> $rm_s\n")
+        let (rev, mon_id) = extract_result_mon_rev(rm_s)
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"stream.start\",\"params\":{\"version\":\"1\",\"id\":\"st0\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev}}}"))
+        let rs = tls_recv_frame(tls)
+        let rs_s = std.text.from_utf8(rs.payload) catch { std.Malformed { .. } => "" }
+        print_out("stream.start -> $rs_s\n")
+
+        let vw = WinShim.viewer_open(std.bytes.of_str("Haemo Remote Viewer — $device_name ($host_ip) [F11: Fit/1:1]"))
         if vw != 0 {
-            WinDll.sleep_ms(500)
+            let vbuf: Vec<u8> = []
+            let ev3: Vec<i32> = [0, 0, 0]
+            let req_seq: u64 = 10
+            let pull_msg = std.bytes.of_str("pull")
+            while WinShim.viewer_is_open(vw) == 1 {
+                // Forward up to 8 pending scoped input events before pulling next frame
+                if allow_input {
+                    for _ in 0..8 {
+                        if WinShim.viewer_poll_event(vw, mut ev3) == 0 { break }
+                        req_seq += 1
+                        let ek = ev3[0]
+                        if ek >= 1 && ek <= 3 {
+                            let btn = if ek == 2 { "left" } else if ek == 3 { "right" } else { "move" }
+                            let p_req = "{\"method\":\"pointer.send\",\"params\":{\"version\":\"1\",\"id\":\"in_$req_seq\",\"ttlMs\":2000,\"session\":\"${json_escape_str(sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev,\"x\":${ev3[1]},\"y\":${ev3[2]},\"button\":\"$btn\"}}}"
+                            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(p_req))
+                            let _ = tls_recv_frame(tls)
+                        } else if ek == 4 || ek == 5 {
+                            let edge = if ek == 4 { "down" } else { "up" }
+                            let k_req = "{\"method\":\"key.send\",\"params\":{\"version\":\"1\",\"id\":\"in_$req_seq\",\"ttlMs\":2000,\"session\":\"${json_escape_str(sid)}\",\"args\":{\"scan\":${ev3[1]},\"edge\":\"$edge\"}}}"
+                            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(k_req))
+                            let _ = tls_recv_frame(tls)
+                        }
+                    }
+                }
+                if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_PULL, pull_msg) { break }
+                let mf = tls_recv_frame(tls)
+                if !mf.ok { break }
+                if mf.channel == CHAN_CONTROL && mf.kind == KIND_REVOKE {
+                    print_out("session revoked by host\n")
+                    break
+                }
+                if mf.channel == CHAN_MEDIA && mf.kind == KIND_FRAME {
+                    let (dok, dw, dh, _, _) = decode_frame_hrm1(mf.payload, mut vbuf)
+                    if dok {
+                        let _ = WinShim.viewer_present(vw, vbuf, dw, dh)
+                    }
+                }
+            }
             WinShim.viewer_close(vw)
         }
     }
@@ -484,10 +624,65 @@ pub fn main() -> u8 {
                 provide { WinShim } {
                     let args = std.os.args()
                     if args.len() == 0 {
-                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.1)\nUsage: haemo <catalog|validate|mcp|host|connect|bench|selftest>\n")
+                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.1)\nUsage: haemo <id|enroll|revoke|catalog|validate|mcp|host|connect|bench|selftest>\n")
                         return 0
                     }
                     let cmd = args[0]
+                    if cmd == "id" {
+                        let label = if args.len() >= 3 && args[1] == "--name" { args[2].clone() } else { "haemo-local" }
+                        let id = WinShim.identity_create(std.bytes.of_str(label), 1)
+                        if id == 0 {
+                            std.sys.Stdio.eprintln("error: failed to create persisted CNG identity")
+                            return 1
+                        }
+                        let fp = identity_fp_str(id)
+                        WinShim.identity_destroy(id)
+                        print_out("$fp\n")
+                        return 0
+                    }
+                    if cmd == "enroll" {
+                        let trust_p = ""
+                        let peer_fp = ""
+                        let actor = "owner"
+                        let scopes_csv = "connect,view"
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i] == "--trust" && i + 1 < args.len() { trust_p = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--peer" && i + 1 < args.len() { peer_fp = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--actor" && i + 1 < args.len() { actor = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--scopes" && i + 1 < args.len() { scopes_csv = args[i + 1].clone(); i += 2 }
+                            else { i += 1 }
+                        }
+                        if trust_p.is_empty() || peer_fp.len() != 64 {
+                            std.sys.Stdio.eprintln("Usage: haemo enroll --trust FILE --peer <64-hex-sha256> [--actor NAME] [--scopes connect,view,...]")
+                            return 2
+                        }
+                        let store = trust_store_load(trust_p)
+                        let scopes = scopes_csv.split(",")
+                        trust_enroll(mut store, peer_fp, actor, scopes, ["*"], 0)
+                        let _ = trust_store_save(trust_p, store)
+                        print_out("enrolled peer=$peer_fp scopes=$scopes_csv into $trust_p\n")
+                        return 0
+                    }
+                    if cmd == "revoke" {
+                        let trust_p = ""
+                        let peer_fp = ""
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i] == "--trust" && i + 1 < args.len() { trust_p = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--peer" && i + 1 < args.len() { peer_fp = args[i + 1].clone(); i += 2 }
+                            else { i += 1 }
+                        }
+                        if trust_p.is_empty() || peer_fp.is_empty() {
+                            std.sys.Stdio.eprintln("Usage: haemo revoke --trust FILE --peer <sha256>")
+                            return 2
+                        }
+                        let store = trust_store_load(trust_p)
+                        let ok = trust_revoke_peer(mut store, peer_fp)
+                        let _ = trust_store_save(trust_p, store)
+                        print_out("revoked=$ok peer=$peer_fp\n")
+                        return 0
+                    }
                     if cmd == "catalog" {
                         let methods = all_v1_methods()
                         let b = std.bytes.Bytes.new()
@@ -526,36 +721,58 @@ pub fn main() -> u8 {
                         return 0
                     }
                     if cmd == "host" {
+                        let bind_ip = "127.0.0.1"
                         let port: u16 = 0
+                        let dev_name = "local-host"
+                        let persisted = false
                         let auto_ok = false
+                        let max_c: u64 = 1
                         let trust_p = ""
                         let audit_p = ""
                         let i: u64 = 1
                         while i < args.len() {
-                            if args[i] == "--port" && i + 1 < args.len() {
+                            if args[i] == "--bind" && i + 1 < args.len() {
+                                bind_ip = args[i + 1].clone(); i += 2
+                            } else if args[i] == "--port" && i + 1 < args.len() {
                                 port = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16()
                                 i += 2
+                            } else if args[i] == "--name" && i + 1 < args.len() {
+                                dev_name = args[i + 1].clone(); persisted = true; i += 2
+                            } else if args[i] == "--loop" {
+                                max_c = 0; i += 1
                             } else if args[i] == "--auto-approve" {
-                                auto_ok = true
-                                i += 1
+                                auto_ok = true; i += 1
                             } else if args[i] == "--trust" && i + 1 < args.len() {
-                                trust_p = args[i + 1].clone()
-                                i += 2
+                                trust_p = args[i + 1].clone(); i += 2
                             } else if args[i] == "--audit" && i + 1 < args.len() {
-                                audit_p = args[i + 1].clone()
-                                i += 2
+                                audit_p = args[i + 1].clone(); i += 2
                             } else { i += 1 }
                         }
-                        return run_host_server(port, auto_ok, trust_p, audit_p, 1)
+                        return run_host_server(bind_ip, port, dev_name, persisted, auto_ok, trust_p, audit_p, max_c)
                     }
                     if cmd == "connect" {
-                        if args.len() < 2 {
-                            std.sys.Stdio.eprintln("Usage: haemo connect <PORT> [--view]")
+                        if args.len() < 3 {
+                            std.sys.Stdio.eprintln("Usage: haemo connect <IP> <PORT> [--name ID] [--device DEV] [--view] [--input] [--cmd METHOD ARGS_JSON]")
                             return 2
                         }
-                        let port = (std.num.parse_u64(args[1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16()
-                        let view = args.len() >= 3 && args[2] == "--view"
-                        return run_connect_client(port, view)
+                        let host_ip = args[1].clone()
+                        let port = (std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16()
+                        let client_name = "zerorequiem"
+                        let dev_name = "raider"
+                        let view = false
+                        let allow_in = false
+                        let c_method = ""
+                        let c_args = "{}"
+                        let i: u64 = 3
+                        while i < args.len() {
+                            if args[i] == "--name" && i + 1 < args.len() { client_name = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--device" && i + 1 < args.len() { dev_name = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--view" { view = true; i += 1 }
+                            else if args[i] == "--input" { allow_in = true; i += 1 }
+                            else if args[i] == "--cmd" && i + 2 < args.len() { c_method = args[i + 1].clone(); c_args = args[i + 2].clone(); i += 3 }
+                            else { i += 1 }
+                        }
+                        return run_connect_client(host_ip, port, client_name, dev_name, view, allow_in, c_method, c_args)
                     }
                     if cmd == "bench" {
                         let iters: u64 = if args.len() >= 2 {

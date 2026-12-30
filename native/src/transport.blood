@@ -19,6 +19,7 @@ pub const KIND_RESPONSE: u8 = 3
 pub const KIND_CANCEL: u8 = 4
 pub const KIND_REVOKE: u8 = 5
 pub const KIND_FRAME: u8 = 10
+pub const KIND_FRAME_PULL: u8 = 11
 pub const KIND_BLOB: u8 = 20
 
 pub const MAX_MEDIA_FRAME_BYTES: u64 = 16 * 1024 * 1024

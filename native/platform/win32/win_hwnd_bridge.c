@@ -105,13 +105,51 @@ void haemo_ui_banner_stop(uint64_t h) {
     free(b);
 }
 
+typedef struct HaemoViewerEvent {
+    int32_t kind; // 1=move, 2=left_click, 3=right_click, 4=key_down, 5=key_up
+    int32_t a;    // remote x or scan code
+    int32_t b;    // remote y or 0
+} HaemoViewerEvent;
+
+#define VIEWER_EVT_CAP 64
+
 typedef struct HaemoViewer {
     HWND hwnd; HANDLE thread; HANDLE ready_evt;
     CRITICAL_SECTION cs;
     uint8_t *fb; int32_t fb_w, fb_h, fit_mode;
     volatile LONG closed;
     wchar_t title[256];
+    HaemoViewerEvent evts[VIEWER_EVT_CAP];
+    int32_t evt_head, evt_tail;
 } HaemoViewer;
+
+static void viewer_push_evt(HaemoViewer *v, int32_t kind, int32_t a, int32_t b) {
+    if (!v) return;
+    EnterCriticalSection(&v->cs);
+    int32_t next = (v->evt_tail + 1) % VIEWER_EVT_CAP;
+    if (next != v->evt_head) {
+        v->evts[v->evt_tail].kind = kind;
+        v->evts[v->evt_tail].a = a;
+        v->evts[v->evt_tail].b = b;
+        v->evt_tail = next;
+    }
+    LeaveCriticalSection(&v->cs);
+}
+
+static void viewer_map_xy(HaemoViewer *v, HWND hwnd, LPARAM lp, int32_t *ox, int32_t *oy) {
+    int32_t mx = (int32_t)(short)LOWORD(lp);
+    int32_t my = (int32_t)(short)HIWORD(lp);
+    RECT cr; GetClientRect(hwnd, &cr);
+    int32_t cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+    if (v->fit_mode && cw > 0 && ch > 0 && v->fb_w > 0 && v->fb_h > 0) {
+        *ox = (int32_t)(((int64_t)mx * v->fb_w) / cw);
+        *oy = (int32_t)(((int64_t)my * v->fb_h) / ch);
+    } else {
+        *ox = mx; *oy = my;
+    }
+    if (*ox < 0) *ox = 0;
+    if (*oy < 0) *oy = 0;
+}
 
 static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     HaemoViewer *v = (HaemoViewer *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -121,6 +159,27 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_KEYDOWN:
             if (wp == VK_F11 && v) { v->fit_mode = !v->fit_mode; InvalidateRect(hwnd, NULL, FALSE); }
+            else if (v) {
+                int32_t sc = (int32_t)((lp >> 16) & 0xFF);
+                if (lp & (1 << 24)) sc |= 0xE000;
+                viewer_push_evt(v, 4, sc, 0);
+            }
+            return 0;
+        case WM_KEYUP:
+            if (v && wp != VK_F11) {
+                int32_t sc = (int32_t)((lp >> 16) & 0xFF);
+                if (lp & (1 << 24)) sc |= 0xE000;
+                viewer_push_evt(v, 5, sc, 0);
+            }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, lp, &rx, &ry); viewer_push_evt(v, 2, rx, ry); }
+            return 0;
+        case WM_RBUTTONDOWN:
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, lp, &rx, &ry); viewer_push_evt(v, 3, rx, ry); }
+            return 0;
+        case WM_MOUSEMOVE:
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, lp, &rx, &ry); viewer_push_evt(v, 1, rx, ry); }
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
@@ -203,6 +262,23 @@ int32_t haemo_viewer_present(uint64_t h, const uint8_t *bgra, size_t len, int32_
 int32_t haemo_viewer_is_open(uint64_t h) {
     HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
     return (v && !InterlockedCompareExchange(&v->closed, 0, 0) && v->hwnd && IsWindow(v->hwnd)) ? 1 : 0;
+}
+
+// Pop next viewer input event into out3 = [kind, a, b]. Returns 1 if event popped, 0 if empty.
+int32_t haemo_viewer_poll_event(uint64_t h, int32_t *out3, size_t len) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    if (!v || !out3 || len < 3) return 0;
+    int32_t has = 0;
+    EnterCriticalSection(&v->cs);
+    if (v->evt_head != v->evt_tail) {
+        out3[0] = v->evts[v->evt_head].kind;
+        out3[1] = v->evts[v->evt_head].a;
+        out3[2] = v->evts[v->evt_head].b;
+        v->evt_head = (v->evt_head + 1) % VIEWER_EVT_CAP;
+        has = 1;
+    }
+    LeaveCriticalSection(&v->cs);
+    return has;
 }
 
 void haemo_viewer_close(uint64_t h) {

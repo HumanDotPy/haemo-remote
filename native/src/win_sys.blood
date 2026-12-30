@@ -179,6 +179,7 @@ pub shareable extern service WinShim {
     fn viewer_open(title: [u8]) -> u64 = "haemo_viewer_open";
     fn viewer_present(h: u64, bgra: [u8], w: i32, h_px: i32) -> i32 = "haemo_viewer_present";
     fn viewer_is_open(h: u64) -> i32 = "haemo_viewer_is_open";
+    fn viewer_poll_event(h: u64, mut out3: [i32]) -> i32 = "haemo_viewer_poll_event";
     fn viewer_close(h: u64) = "haemo_viewer_close";
 
     fn synth_open() -> u64 = "haemo_synth_target_open";
@@ -255,7 +256,36 @@ pub fn ipv4_loopback_nbo() -> u32 {
     0x0100007F
 }
 
-pub fn tcp_listen_loopback(port: u16) -> (u64, u16) needs { WinDll } {
+// Parse dotted IPv4 "a.b.c.d" into little-endian u32 in network byte order
+pub fn parse_ipv4_nbo(ip: str) -> Option<u32> {
+    let parts = ip.split(".")
+    if parts.len() != 4 { return .None }
+    let o0 = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let o1 = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let o2 = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let o3 = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if o0 > 255 || o1 > 255 || o2 > 255 || o3 > 255 { return .None }
+    .Some(o0.to_u32() | (o1.to_u32() << 8) | (o2.to_u32() << 16) | (o3.to_u32() << 24))
+}
+
+// Safety guard: permit ONLY loopback (127.0.0.1), Tailscale CGNAT (100.64.0.0/10), or private LAN (10/8, 172.16/12, 192.168/16).
+// Never permits 0.0.0.0 wildcard or public routable IPs!
+pub fn is_safe_bind_ipv4(ip: str) -> bool {
+    let parts = ip.split(".")
+    if parts.len() != 4 { return false }
+    let o0 = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    let o1 = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    if o0 == 127 { return true }
+    if o0 == 100 && o1 >= 64 && o1 <= 127 { return true } // Tailscale CGNAT
+    if o0 == 10 { return true }
+    if o0 == 192 && o1 == 168 { return true }
+    if o0 == 172 && o1 >= 16 && o1 <= 31 { return true }
+    false
+}
+
+pub fn tcp_listen_ipv4(ip: str, port: u16) -> (u64, u16) needs { WinDll } {
+    if !is_safe_bind_ipv4(ip) { return (0, 0) }
+    let .Some(addr_nbo) = parse_ipv4_nbo(ip) else { return (0, 0) }
     wsa_init()
     let s = WinDll.sock_create(2, 1, 6) // AF_INET, SOCK_STREAM, IPPROTO_TCP
     if s == 0 || s == std.u64.MAX { return (0, 0) }
@@ -263,7 +293,7 @@ pub fn tcp_listen_loopback(port: u16) -> (u64, u16) needs { WinDll } {
     let addr = WinSockAddrIn {
         sin_family: 2,
         sin_port: htons_u16(port),
-        sin_addr: ipv4_loopback_nbo(),
+        sin_addr: addr_nbo,
         sin_zero: 0
     }
     if WinDll.sock_bind(s, addr, 16) != 0 {
@@ -280,6 +310,10 @@ pub fn tcp_listen_loopback(port: u16) -> (u64, u16) needs { WinDll } {
     (s, htons_u16(bound.sin_port))
 }
 
+pub fn tcp_listen_loopback(port: u16) -> (u64, u16) needs { WinDll } {
+    tcp_listen_ipv4("127.0.0.1", port)
+}
+
 pub fn tcp_accept_one(listen_sock: u64) -> u64 needs { WinDll } {
     let c = WinDll.sock_accept(listen_sock, 0, 0)
     if c == 0 || c == std.u64.MAX { return 0 }
@@ -287,14 +321,15 @@ pub fn tcp_accept_one(listen_sock: u64) -> u64 needs { WinDll } {
     c
 }
 
-pub fn tcp_connect_loopback(port: u16) -> u64 needs { WinDll } {
+pub fn tcp_connect_ipv4(ip: str, port: u16) -> u64 needs { WinDll } {
+    let .Some(addr_nbo) = parse_ipv4_nbo(ip) else { return 0 }
     wsa_init()
     let s = WinDll.sock_create(2, 1, 6)
     if s == 0 || s == std.u64.MAX { return 0 }
     let addr = WinSockAddrIn {
         sin_family: 2,
         sin_port: htons_u16(port),
-        sin_addr: ipv4_loopback_nbo(),
+        sin_addr: addr_nbo,
         sin_zero: 0
     }
     if WinDll.sock_connect(s, addr, 16) != 0 {
@@ -303,6 +338,10 @@ pub fn tcp_connect_loopback(port: u16) -> u64 needs { WinDll } {
     }
     let _ = WinDll.sock_setopt_i32(s, 6, 1, 1, 4) // TCP_NODELAY
     s
+}
+
+pub fn tcp_connect_loopback(port: u16) -> u64 needs { WinDll } {
+    tcp_connect_ipv4("127.0.0.1", port)
 }
 
 pub fn tcp_set_timeout_ms(sock: u64, ms: i32) needs { WinDll } {
