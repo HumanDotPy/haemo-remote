@@ -1,5 +1,7 @@
 dist/
-node_modules/
+.blood/
+/haemo-kit
+/haemo-kit.exe
 *.local
 .env*
 *.pfx

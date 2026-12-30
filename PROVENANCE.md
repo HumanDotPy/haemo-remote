@@ -1,6 +1,6 @@
 # Origin and contributions
 
-Initial distribution contains original project text, JSON contracts and JavaScript using Node built-ins, plus the standard MIT notice. No bundled runtime, codec, third-party assets or vendored implementation. Node is an external developer prerequisite. CI actions run only during checks and are pinned in the workflow.
+The kit uses independently authored Blood source and the standard library from the pinned Blood 0.0.26 compiler release. CI downloads the official compiler and verifies the archive against its pinned SHA-256 before extraction. There are no external runtime packages. Review the compiler runtime notices before distributing executable builds.
 
 Design inputs are product requirements, implementation-neutral research and public documentation linked under docs. RustDesk is an external behavioral and benchmark reference only. No source, translations, tests, protocol constants, imagery or old prototype material are accepted from it or its derivatives.
 

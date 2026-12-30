@@ -1,0 +1,47 @@
+namespace haemokit;
+
+priv fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))?
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        e => fail e,
+    }
+}
+
+priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?.replace("\\","/")
+    let root = std.path.parent(exe) ?? "."
+    if a.len() == 1 && a[0] == "pack" { pack(root, exe)?; return 0 }
+    if (a.len() == 4 && (a[0] == "install" || a[0] == "update")) ||
+        (a.len() == 2 && (a[0] == "current" || a[0] == "rollback")) {
+        std.sys.Fs.make_dir_all(a[1])?
+        std.sys.Fs.with_lock("${a[1]}/kit.lock", .Exclusive) { manage(a)? }?
+        return 0
+    }
+    let catalog = std.json.Value.parse(read("$root/protocol/v1.json")?) catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "catalogue"),
+        e => fail e,
+    }
+    if a.len() == 1 && a[0] == "catalog" { emit(catalog.encode())?; return 0 }
+    if a.len() == 1 && a[0] == "mcp-demo" { serve(catalog, read("$root/VERSION")?.trim())?; return 0 }
+    if a.len() == 3 && a[0] == "validate" {
+        let p = std.json.Value.parse(a[2]) ?? .Null
+        if validate(catalog, a[1], p) {
+            emit("{\"method\":${std.json.encode(a[1])},\"params\":${p.encode()}}")?
+            return 0
+        }
+        emit(r#"{"error":"invalid_request"}"#)?
+        return 1
+    }
+    std.sys.Stdio.eprintln("Use catalog, validate METHOD JSON, or mcp-demo")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli(std.os.args()) catch { e => { std.sys.Stdio.eprintln(e.path); 1 } }
+    }
+}
