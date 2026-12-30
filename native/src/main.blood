@@ -126,195 +126,162 @@ priv fn sync_mesh_cua_grant_windows(mut eng: HostEngine, mpol: OwnerPolicy, peer
     (any_cua, mpol.policy_generation)
 }
 
-pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool, allow_win_title: str, allow_all_wins: bool, mesh_policy_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
-    if !is_safe_bind_ipv4(bind_ip) {
-        std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
-        return 1
+priv fn handle_one_host_connection(
+    cs: u64, id: u64, device_name: str, auto_approve: bool, trust_path: str, audit_path: str,
+    synth_hwnd: u64, allow_win_title: str, allow_all_wins: bool,
+    eff_mesh_pol: str, eff_mesh_aud: str, mesh_mu: std.sync.Mutex<MeshRuntime>
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
+    let tls = WinShim.tls_accept(cs, id, 15000)
+    if tls == 0 {
+        tcp_close(cs)
+        return
     }
-    let id = WinShim.identity_create(std.bytes.of_str(device_name), if persisted { 1 } else { 0 })
-    if id == 0 {
-        std.sys.Stdio.eprintln("error: failed to create CNG host identity")
-        return 1
+    let peer_fp = tls_peer_fp_str(tls)
+    let ver = tls_handshake_hello_server(tls)
+    if ver != 1 {
+        WinShim.tls_close(tls)
+        return
     }
-    let host_fp = identity_fp_str(id)
-    let (lsock, bound_port) = tcp_listen_ipv4(bind_ip, port)
-    if lsock == 0 {
-        WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: failed to bind $bind_ip:$port")
-        return 1
-    }
-    let synth_h: u64 = if demo_target { WinShim.synth_open() } else { 0 }
-    let synth_hwnd: u64 = if synth_h != 0 { WinShim.synth_hwnd(synth_h) } else { 0 }
-    print_out("haemo-host listening on $bind_ip:$bound_port (mTLS 1.3, device=$device_name)\n")
-    print_out("host_fingerprint=$host_fp\n")
-    if synth_hwnd != 0 { print_out("demo-target registered as logical window 'sample'\n") }
 
-    let eff_mesh_pol = if mesh_policy_path.is_empty() { default_mesh_policy_path() } else { mesh_policy_path.clone() }
-    let eff_mesh_aud = default_mesh_audit_path()
-    let mesh_rt = mesh_runtime_new(device_name.clone(), eff_mesh_pol.clone(), eff_mesh_aud)
-
-    let served: u64 = 0
-    while max_conns == 0 || served < max_conns {
-        let cs = tcp_accept_one(lsock)
-        if cs == 0 { break }
-        served += 1
-        let tls = WinShim.tls_accept(cs, id, 15000)
-        if tls == 0 {
-            tcp_close(cs)
-            continue
-        }
-        let peer_fp = tls_peer_fp_str(tls)
-        let ver = tls_handshake_hello_server(tls)
-        if ver != 1 {
-            WinShim.tls_close(tls)
-            continue
-        }
-
-        // Reload trust store & mesh policy per connection so live revocations take effect immediately!
-        let trust = trust_store_load(trust_path)
-        let mpol_conn = mesh_policy_load(eff_mesh_pol, device_name)
-        let mesh_mode_on = mpol_conn.mode == PRODUCT_MODE_OWNER_MESH && !mpol_conn.kill_switch && !mpol_conn.root_grants.is_empty()
-        let granted_scopes: Vec<str> = []
-        let enrolled = trust_lookup_active(trust, peer_fp, 0)
-        let is_enrolled = enrolled.is_some()
-        let approved = false
-        if enrolled is .Some(ep) {
-            approved = true
-            granted_scopes = ep.scopes
-            audit_record(audit_path, peer_fp, ep.actor, "allow_enrolled", "session.consent", "ok")
-        } else if mesh_mode_on {
-            // Connection admitted ONLY for CHAN_MESH (verified per-request against OwnerPolicy + CNG chain);
-            // granted_scopes remains EMPTY so attended/v1/CUA scopes are NEVER widened!
-            approved = true
-            audit_record(audit_path, peer_fp, "mesh-peer", "allow_mesh_transport", "mesh.connect", "ok")
-        } else if auto_approve {
-            approved = true
-            granted_scopes = ["connect", "view", "window", "inspect", "semantic"]
-            audit_record(audit_path, peer_fp, "attended-test", "allow_auto_test", "session.consent", "ok")
+    // Reload trust store & mesh policy per connection so live revocations take effect immediately!
+    let trust = trust_store_load(trust_path)
+    let mpol_conn = mesh_policy_load(eff_mesh_pol, device_name)
+    let mesh_mode_on = mpol_conn.mode == PRODUCT_MODE_OWNER_MESH && !mpol_conn.kill_switch && !mpol_conn.root_grants.is_empty()
+    let granted_scopes: Vec<str> = []
+    let enrolled = trust_lookup_active(trust, peer_fp, 0)
+    let is_enrolled = enrolled.is_some()
+    let approved = false
+    if enrolled is .Some(ep) {
+        approved = true
+        granted_scopes = ep.scopes
+        audit_record(audit_path, peer_fp, ep.actor, "allow_enrolled", "session.consent", "ok")
+    } else if mesh_mode_on {
+        approved = true
+        audit_record(audit_path, peer_fp, "mesh-peer", "allow_mesh_transport", "mesh.connect", "ok")
+    } else if auto_approve {
+        approved = true
+        granted_scopes = ["connect", "view", "window", "inspect", "semantic"]
+        audit_record(audit_path, peer_fp, "attended-test", "allow_auto_test", "session.consent", "ok")
+    } else {
+        approved = prompt_attended_consent(peer_fp, "connect,view")
+        if approved {
+            granted_scopes = ["connect", "view"]
+            audit_record(audit_path, peer_fp, "attended-user", "allow_attended", "session.consent", "view_only")
         } else {
-            approved = prompt_attended_consent(peer_fp, "connect,view")
-            if approved {
-                granted_scopes = ["connect", "view"] // Default view-only on attended consent!
-                audit_record(audit_path, peer_fp, "attended-user", "allow_attended", "session.consent", "view_only")
-            } else {
-                audit_record(audit_path, peer_fp, "attended-user", "deny_attended", "session.consent", "denied")
+            audit_record(audit_path, peer_fp, "attended-user", "deny_attended", "session.consent", "denied")
+        }
+    }
+
+    if !approved {
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("consent_denied"))
+        WinShim.tls_close(tls)
+        return
+    }
+
+    let eng = host_engine_new(device_name.clone(), peer_fp.clone(), "peer", audit_path.clone(), false)
+    eng.allow_all_windows = allow_all_wins
+    session_grant_scopes(mut eng.session, granted_scopes)
+    if synth_hwnd != 0 {
+        engine_register_window(mut eng, "sample", synth_hwnd)
+    }
+    if !allow_win_title.is_empty() {
+        let parts = allow_win_title.split(",")
+        let idx_w: u64 = 0
+        for pi in 0..parts.len() {
+            let sub = parts[pi].trim()
+            if sub.is_empty() { continue }
+            let (wh, wt) = find_window_by_title_substr(sub)
+            if wh != 0 {
+                let wid = if idx_w == 0 { "shared" } else { "shared${idx_w + 1}" }
+                engine_register_window(mut eng, wid.clone(), wh)
+                audit_record(audit_path, peer_fp, "host-cli", "allow_window", "window.grant", wid.clone())
+                idx_w += 1
             }
         }
+    }
+    let short_fp = if peer_fp.len() > 12 { peer_fp[0..12].clone() } else { peer_fp.clone() }
+    let banner: u64 = if !is_enrolled && !mesh_mode_on {
+        WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
+    } else { 0 }
+    eng.banner_handle = banner
+    eng.require_banner = banner != 0
+    eng.yield_local_ms = 250
+    let win_poll_out: Vec<u64> = [0]
 
-        if !approved {
-            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("consent_denied"))
-            WinShim.tls_close(tls)
-            continue
+    let dxgi: u64 = 0
+    let dxgi_mon: i32 = -1
+    let gpu_h264: u64 = 0
+    let gpu_h264_mon: i32 = -1
+    let gpu_h264_w: i32 = 0
+    let gpu_h264_h: i32 = 0
+    let h264_nal: Vec<u8> = []
+    let h264_meta2: Vec<i32> = [0, 0]
+    let h264_need_idr = true
+    let hybrid = hybrid_state_new(2)
+    let prev_bgra: Vec<u8> = []
+    let cur_bgra: Vec<u8> = []
+    let dirty: Vec<i32> = Vec.with_capacity<i32>(256)
+    for _ in 0..256 { dirty.push(0) }
+    let meta4: Vec<i32> = [0, 0, 0, 0]
+    let frame_seq: u32 = 0
+    let ctrl = adaptive_controller_new(180000)
+    let file_rx = file_recv_state_empty()
+    let audio_cap: u64 = 0
+    let audio_pcm: Vec<u8> = []
+    let cur_bitrate_bps: u32 = 4000000
+    let mesh_synth_h: u64 = 0
+
+    loop () {
+        if eng.require_banner && WinShim.banner_is_revoked(banner) != 0 {
+            file_recv_abort(mut file_rx)
+            let _ = flush_all_inputs(mut eng.input)
+            session_revoke(mut eng.session, "host_stop_button")
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
+            break
         }
-
-        let eng = host_engine_new(device_name.clone(), peer_fp.clone(), "peer", audit_path.clone(), false)
-        eng.allow_all_windows = allow_all_wins
-        session_grant_scopes(mut eng.session, granted_scopes)
-        if synth_hwnd != 0 {
-            engine_register_window(mut eng, "sample", synth_hwnd)
-        }
-        if !allow_win_title.is_empty() {
-            let parts = allow_win_title.split(",")
-            let idx_w: u64 = 0
-            for pi in 0..parts.len() {
-                let sub = parts[pi].trim()
-                if sub.is_empty() { continue }
-                let (wh, wt) = find_window_by_title_substr(sub)
-                if wh != 0 {
-                    let wid = if idx_w == 0 { "shared" } else { "shared${idx_w + 1}" }
-                    engine_register_window(mut eng, wid.clone(), wh)
-                    audit_record(audit_path, peer_fp, "host-cli", "allow_window", "window.grant", wid.clone())
-                    print_out("consented window shared as '$wid': $wt\n")
-                    idx_w += 1
-                }
+        if banner != 0 {
+            let wchg = WinShim.banner_poll_window(banner, mut win_poll_out)
+            if wchg == 1 && win_poll_out[0] != 0 {
+                engine_register_window(mut eng, "shared", win_poll_out[0])
+                audit_record(audit_path, peer_fp, "host-user", "allow_window", "window.grant", "shared")
+            } else if wchg == -1 {
+                engine_revoke_window(mut eng, "shared")
+                audit_record(audit_path, peer_fp, "host-user", "revoke_window", "window.revoke", "shared")
             }
         }
-        let short_fp = if peer_fp.len() > 12 { peer_fp[0..12].clone() } else { peer_fp.clone() }
-        // Start visible STOP/Revoke banner immediately for attended interactive approvals;
-        // for enrolled/mesh peers, start lazily on first non-CHAN_MESH frame so rapid mesh RPCs
-        // never churn Win32 GUI threads or global hotkeys while attended/desktop sessions stay 100% protected!
-        let banner: u64 = if !is_enrolled && !mesh_mode_on {
-            WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
-        } else { 0 }
-        eng.banner_handle = banner
-        eng.require_banner = banner != 0
-        eng.yield_local_ms = 250
-        let win_poll_out: Vec<u64> = [0]
-
-        let dxgi: u64 = 0
-        let dxgi_mon: i32 = -1
-        let gpu_h264: u64 = 0
-        let gpu_h264_mon: i32 = -1
-        let gpu_h264_w: i32 = 0
-        let gpu_h264_h: i32 = 0
-        let h264_nal: Vec<u8> = []
-        let h264_meta2: Vec<i32> = [0, 0]
-        let h264_need_idr = true
-        let hybrid = hybrid_state_new(2)
-        let prev_bgra: Vec<u8> = []
-        let cur_bgra: Vec<u8> = []
-        let dirty: Vec<i32> = Vec.with_capacity<i32>(256)
-        for _ in 0..256 { dirty.push(0) }
-        let meta4: Vec<i32> = [0, 0, 0, 0]
-        let frame_seq: u32 = 0
-        let ctrl = adaptive_controller_new(180000)
-        let file_rx = file_recv_state_empty()
-        let audio_cap: u64 = 0
-        let audio_pcm: Vec<u8> = []
-        let cur_bitrate_bps: u32 = 4000000
-        let mesh_synth_h: u64 = 0
-
-        loop () {
-            if eng.require_banner && WinShim.banner_is_revoked(banner) != 0 {
-                file_recv_abort(mut file_rx)
-                let _ = flush_all_inputs(mut eng.input)
-                session_revoke(mut eng.session, "host_stop_button")
-                let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
-                break
+        let f = tls_recv_frame(tls)
+        if !f.ok { break }
+        if f.channel == CHAN_CONTROL && f.kind == KIND_REVOKE {
+            file_recv_abort(mut file_rx)
+            let _ = flush_all_inputs(mut eng.input)
+            session_revoke(mut eng.session, "peer_closed")
+            break
+        }
+        if f.channel != CHAN_MESH && banner == 0 {
+            banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
+            eng.banner_handle = banner
+            eng.require_banner = banner != 0
+        }
+        if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
+            let resp = engine_dispatch_envelope(mut eng, f.payload)
+            if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp)) { break }
+        } else if f.channel == CHAN_CONTROL && f.kind == KIND_CUA_REQ {
+            let mpol_cua = mesh_policy_load(eff_mesh_pol, device_name)
+            let (mesh_cua_ok, mgen) = sync_mesh_cua_grant_windows(mut eng, mpol_cua, peer_fp, device_name, mut mesh_synth_h, win_now_unix_s())
+            let resp = cua_dispatch_envelope(mut eng, f.payload)
+            if mesh_cua_ok {
+                let req_txt = std.text.from_utf8(f.payload) catch { std.Malformed { .. } => "{}" }
+                let cmethod = extract_json_str_field(req_txt, "method")
+                let out_s = if resp.contains("\"ok\":true") { "ok" } else { "denied" }
+                let ts_u = win_now_unix_s()
+                let pshort = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
+                let audit_ln = "{\"ts\":$ts_u,\"machine\":\"${json_escape_str(device_name)}\",\"mode\":\"owner_agent_mesh\",\"gen\":$mgen,\"peer\":\"$pshort\",\"service\":\"cua\",\"resource\":\"window:Haemo Synthetic Target\",\"action\":\"${json_escape_str(cmethod)}\",\"outcome\":\"$out_s\"}"
+                mesh_audit_append(eff_mesh_aud, audit_ln)
             }
-            if banner != 0 {
-                let wchg = WinShim.banner_poll_window(banner, mut win_poll_out)
-                if wchg == 1 && win_poll_out[0] != 0 {
-                    engine_register_window(mut eng, "shared", win_poll_out[0])
-                    audit_record(audit_path, peer_fp, "host-user", "allow_window", "window.grant", "shared")
-                } else if wchg == -1 {
-                    engine_revoke_window(mut eng, "shared")
-                    audit_record(audit_path, peer_fp, "host-user", "revoke_window", "window.revoke", "shared")
-                }
-            }
-            let f = tls_recv_frame(tls)
-            if !f.ok { break }
-            if f.channel == CHAN_CONTROL && f.kind == KIND_REVOKE {
-                file_recv_abort(mut file_rx)
-                let _ = flush_all_inputs(mut eng.input)
-                session_revoke(mut eng.session, "peer_closed")
-                break
-            }
-            if f.channel != CHAN_MESH && banner == 0 {
-                banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
-                eng.banner_handle = banner
-                eng.require_banner = banner != 0
-            }
-            if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
-                let resp = engine_dispatch_envelope(mut eng, f.payload)
-                if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp)) { break }
-            } else if f.channel == CHAN_CONTROL && f.kind == KIND_CUA_REQ {
-                let mpol_cua = mesh_policy_load(eff_mesh_pol, device_name)
-                let (mesh_cua_ok, mgen) = sync_mesh_cua_grant_windows(mut eng, mpol_cua, peer_fp, device_name, mut mesh_synth_h, win_now_unix_s())
-                let resp = cua_dispatch_envelope(mut eng, f.payload)
-                if mesh_cua_ok {
-                    let req_txt = std.text.from_utf8(f.payload) catch { std.Malformed { .. } => "{}" }
-                    let cmethod = extract_json_str_field(req_txt, "method")
-                    let out_s = if resp.contains("\"ok\":true") { "ok" } else { "denied" }
-                    let ts_u = win_now_unix_s()
-                    let pshort = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
-                    let audit_ln = "{\"ts\":$ts_u,\"machine\":\"${json_escape_str(device_name)}\",\"mode\":\"owner_agent_mesh\",\"gen\":$mgen,\"peer\":\"$pshort\",\"service\":\"cua\",\"resource\":\"window:Haemo Synthetic Target\",\"action\":\"${json_escape_str(cmethod)}\",\"outcome\":\"$out_s\"}"
-                    mesh_audit_append(eff_mesh_aud, audit_ln)
-                }
-                if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_RESP, std.bytes.of_str(resp)) { break }
-            } else if f.channel == CHAN_MESH && f.kind == KIND_MESH_REQ {
-                let resp = mesh_dispatch_wire(mut mesh_rt, mut eng, peer_fp, f.payload)
-                if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_RESP, std.bytes.of_str(resp)) { break }
+            if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_RESP, std.bytes.of_str(resp)) { break }
+        } else if f.channel == CHAN_MESH && f.kind == KIND_MESH_REQ {
+            let resp = mesh_mu.with { mut rt => mesh_dispatch_wire(mut rt, mut eng, peer_fp, f.payload) }
+            if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_RESP, std.bytes.of_str(resp)) { break }
             } else if f.channel == CHAN_CONTROL && f.kind == KIND_INTERACTIVE_INPUT {
                 // Scoped rich interactive pointer (down/up drag, middle click, scroll wheel, flush)
                 if session_has_scope(eng.session, "input") {
@@ -582,21 +549,143 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
             }
         }
 
-        file_recv_abort(mut file_rx)
-        host_engine_cleanup(mut eng)
-        if mesh_synth_h != 0 { WinShim.synth_close(mesh_synth_h) }
-        if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
-        if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
-        if dxgi != 0 { WinShim.dxgi_close(dxgi) }
-        let _ = flush_all_inputs(mut eng.input)
-        if banner != 0 { WinShim.banner_stop(banner) }
-        WinShim.tls_close(tls)
+    file_recv_abort(mut file_rx)
+    host_engine_cleanup(mut eng)
+    if mesh_synth_h != 0 { WinShim.synth_close(mesh_synth_h) }
+    if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
+    if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
+    if dxgi != 0 { WinShim.dxgi_close(dxgi) }
+    let _ = flush_all_inputs(mut eng.input)
+    if banner != 0 { WinShim.banner_stop(banner) }
+    WinShim.tls_close(tls)
+}
+
+pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool, allow_win_title: str, allow_all_wins: bool, mesh_policy_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinDll, WinShim, std.Unsafe } {
+    if !is_safe_bind_ipv4(bind_ip) {
+        std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
+        return 1
     }
+    let id = WinShim.identity_create(std.bytes.of_str(device_name), if persisted { 1 } else { 0 })
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to create CNG host identity")
+        return 1
+    }
+    let host_fp = identity_fp_str(id)
+    let (lsock, bound_port) = tcp_listen_ipv4(bind_ip, port)
+    if lsock == 0 {
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: failed to bind $bind_ip:$port")
+        return 1
+    }
+    let synth_h: u64 = if demo_target { WinShim.synth_open() } else { 0 }
+    let synth_hwnd: u64 = if synth_h != 0 { WinShim.synth_hwnd(synth_h) } else { 0 }
+    print_out("haemo-host listening on $bind_ip:$bound_port (mTLS 1.3 concurrent, device=$device_name)\n")
+    print_out("host_fingerprint=$host_fp\n")
+    if synth_hwnd != 0 { print_out("demo-target registered as logical window 'sample'\n") }
+
+    let eff_mesh_pol = if mesh_policy_path.is_empty() { default_mesh_policy_path() } else { mesh_policy_path.clone() }
+    let eff_mesh_aud = default_mesh_audit_path()
+    let mesh_mu = std.sync.Mutex.new(mesh_runtime_new(device_name.clone(), eff_mesh_pol.clone(), eff_mesh_aud.clone()))
+
+    scope(max_concurrency = 16) {
+        let active = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let served: u64 = 0
+        while max_conns == 0 || served < max_conns {
+            let cs = tcp_accept_one(lsock)
+            if cs == 0 { break }
+            served += 1
+            // Reap finished connection tasks so long-running daemons stay O(active_conns)
+            let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            while active.len() > 0 {
+                let t = active.pop_linear() catch { NotFound => break }
+                if std.tasks.Task.is_finished(t) {
+                    std.tasks.Task.join_ok(move t)
+                } else {
+                    still.push_linear(move t)
+                }
+            }
+            while still.len() > 0 {
+                let t = still.pop_linear() catch { NotFound => break }
+                active.push_linear(move t)
+            }
+            still.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            let tk = fork {
+                handle_one_host_connection(cs, id, device_name, auto_approve, trust_path, audit_path, synth_hwnd, allow_win_title, allow_all_wins, eff_mesh_pol, eff_mesh_aud, mesh_mu)
+            }
+            active.push_linear(move tk)
+        }
+        active.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    let _ = std.sync.Mutex.into_inner(move mesh_mu)
 
     if synth_h != 0 { WinShim.synth_close(synth_h) }
     tcp_close(lsock)
     WinShim.identity_destroy(id)
     0
+}
+
+// Live pinned mTLS 1.3 peer telemetry probe for the pure-Blood Fleet Dashboard (`resource:sample`)
+pub fn probe_peer_mesh_telemetry(ip: str, port: u16, pin: str, local_name: str, machine_name: str) -> (bool, str, i64) needs { std.sys.Clock, WinDll, WinShim } {
+    if !is_safe_bind_ipv4(ip) || pin.len() != 64 {
+        return (false, "invalid ip or 64-hex pin", -1)
+    }
+    let t0 = std.perf.now_ns()
+    let id = WinShim.identity_create(std.bytes.of_str(local_name), 1)
+    if id == 0 { return (false, "identity error", -1) }
+    let sock = tcp_connect_ipv4(ip, port)
+    if sock == 0 { WinShim.identity_destroy(id); return (false, "offline / unreachable", -1) }
+    let tls = WinShim.tls_connect(sock, id, 6000)
+    if tls == 0 { tcp_close(sock); WinShim.identity_destroy(id); return (false, "mTLS failed", -1) }
+    let got_fp = tls_peer_fp_str(tls)
+    if got_fp != pin {
+        WinShim.tls_close(tls); WinShim.identity_destroy(id)
+        return (false, "SPKI pin mismatch", -1)
+    }
+    if tls_handshake_hello_client(tls, 1, 1) != 1 {
+        WinShim.tls_close(tls); WinShim.identity_destroy(id)
+        return (false, "handshake failed", -1)
+    }
+    let req_id = "ui-probe-${win_now_unix_s()}"
+    let env = MeshWireRequest {
+        contract_version: MESH_CONTRACT_VERSION,
+        request_id: req_id,
+        machine: machine_name.clone(),
+        service: "resource",
+        resource: "telemetry:capacity",
+        action: "sample",
+        root_grant_id: "rg-owner-1",
+        presenter_actor: local_name.clone(),
+        chain: [],
+        payload: "{}"
+    }
+    let ok_s = tls_send_frame(tls, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(env)))
+    let resp_f = if ok_s { tls_recv_frame(tls) } else { WireFrame { ok: false, channel: 0, kind: 0, payload: [] } }
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("probe_done"))
+    WinShim.tls_close(tls)
+    WinShim.identity_destroy(id)
+    let rtt_ms = ((std.perf.now_ns() - t0) / 1000000).to_i64()
+    if !resp_f.ok { return (false, "no response", rtt_ms) }
+    let body = std.text.from_utf8(resp_f.payload) catch { std.Malformed { .. } => "" }
+    if !body.contains("\"ok\":true") {
+        let err = extract_json_str_field(body, "error")
+        return (false, if err.is_empty() { "mesh denied" } else { "mesh: $err" }, rtt_ms)
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(body))
+    let d_opt = cur.get_field("data") catch { std.json.Bad { .. } => .None }
+    let gen_opt = cur.get_field("policyGeneration") catch { std.json.Bad { .. } => .None }
+    let gen_n: u64 = if gen_opt is .Some(gv) { gv.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
+    if d_opt is .Some(dc) {
+        let cores: u64 = if (dc.get_field("cpuCores") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
+        let free_c: u64 = if (dc.get_field("cpuFreeSlots") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
+        let ram_a: u64 = if (dc.get_field("ramAvailMiB") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
+        let ram_t: u64 = if (dc.get_field("ramTotalMiB") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
+        let disk_f: u64 = if (dc.get_field("diskFreeMiB") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
+        let ram_a_g = ram_a / 1024
+        let ram_t_g = ram_t / 1024
+        let disk_g = disk_f / 1024
+        return (true, "${cores}c (${free_c} free) | ${ram_a_g}/${ram_t_g} GiB RAM | ${disk_g} GiB disk | gen #$gen_n | ${rtt_ms}ms", rtt_ms)
+    }
+    (true, "online (gen #$gen_n, ${rtt_ms}ms)", rtt_ms)
 }
 
 priv fn extract_json_str_field(json_s: str, key: str) -> str {
@@ -2672,6 +2761,7 @@ pub fn main() -> u8 {
                         let allow_wt = ""
                         let peers_p = ""
                         let cname = "zerorequiem"
+                        let deleg_p = std.sys.Env.var("HAEMO_DELEGATION_FILE") ?? ""
                         let i: u64 = 1
                         while i < args.len() {
                             if args[i] == "--synthetic" { synth = true; i += 1 }
@@ -2682,6 +2772,7 @@ pub fn main() -> u8 {
                             else if args[i] == "--peers" && i + 1 < args.len() { peers_p = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--enrolled" { peers_p = default_peers_path(); i += 1 }
                             else if args[i] == "--name" && i + 1 < args.len() { cname = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--delegation-file" && i + 1 < args.len() { deleg_p = args[i + 1].clone(); i += 2 }
                             else { i += 1 }
                         }
                         let synth_h: u64 = if demo_t { WinShim.synth_open() } else { 0 }
@@ -2709,7 +2800,7 @@ pub fn main() -> u8 {
                                 }
                             }
                         }
-                        run_mcp_stdio(mut eng, peers_p, cname)
+                        run_mcp_stdio_ex(mut eng, peers_p, cname, deleg_p)
                         host_engine_cleanup(mut eng)
                         if synth_h != 0 { WinShim.synth_close(synth_h) }
                         return 0

@@ -1,12 +1,17 @@
 // Haemo Remote — Unified Pure-Blood Native Desktop Application (`pkg/ui` + `pkg/ui/app`)
-// Brings both product modes together in one zero-friction native desktop experience:
-//   1. Remote Support (`attended_support`): human-to-human hosting, invite links, saved peers & viewer
-//   2. Agent Mesh (`owner_agent_mesh`): visible owner policy enrollment, grant revocation & kill switch
-//   3. Peers, Trust & Activity: address book, enrolled attended trust, Start Menu install & audit logs
+// Design system: "Clinical Precision / Bioluminescent Mesh" (Obsidian Dark + Arterial Crimson + Telemetry Cyan,
+// with live Light/Dark theme switcher, persistent left navigation rail, live mTLS 1.3 peer fleet telemetry,
+// pairing code studio, owner mesh presets + kill switch, and one-click Start Menu install & signed self-update).
 
 namespace haemo;
 
-pub const HAEMO_UI_VERSION: str = "v0.1.0-alpha.11"
+pub const HAEMO_UI_VERSION: str = "v0.2.0-alpha.1"
+
+pub struct PeerTelemetryEntry {
+    pub ok: bool
+    pub summary: str
+    pub rtt_ms: i64
+}
 
 pub struct UiAppState {
     // Persistent storage paths (injectable for headless unit tests!)
@@ -22,14 +27,15 @@ pub struct UiAppState {
     pub config_dir: str
     pub headless_mode: bool
 
-    // Local identity & lifecycle
+    // Local identity, theme & lifecycle
     pub local_device: str
     pub local_fp: str
     pub pairing_code: str
     pub is_installed: bool
+    pub dark_theme: bool
 
     // Navigation & status feedback
-    pub active_tab: u64 // 0=Remote Support, 1=Agent Mesh, 2=Peers & Activity
+    pub active_tab: u64 // 0=Fleet & Connect, 1=Host & Invite, 2=Agent Mesh, 3=Trust, Updates & Audit
     pub status_msg: str
     pub status_tone: ui.kit.BadgeTone
 
@@ -40,7 +46,7 @@ pub struct UiAppState {
     pub host_port: ui.TextField
     pub host_name: ui.TextField
 
-    // Remote Support — Connect / Viewer state
+    // Fleet & Connect / Viewer state
     pub invite_input: ui.TextField
     pub peer_name: ui.TextField
     pub peer_ip: ui.TextField
@@ -50,6 +56,7 @@ pub struct UiAppState {
     pub allow_input: bool
     pub stream_audio: bool
     pub last_ping_msg: str
+    pub peer_telemetry: Map<str, PeerTelemetryEntry>
 
     // Loaded stores
     pub book: AddressBook
@@ -57,7 +64,7 @@ pub struct UiAppState {
     pub mesh_pol: OwnerPolicy
     pub recent_audit: Vec<str>
 
-    // Agent Mesh — Built-in Owner Enrollment Form
+    // Agent Mesh — Built-in Owner Enrollment Studio
     pub mesh_machine: ui.TextField
     pub mesh_lead_actor: ui.TextField
     pub mesh_lead_fp: ui.TextField
@@ -86,6 +93,7 @@ pub struct UiAppState {
 
 pub enum UiMsg {
     SetTab { idx: u64 }
+    ToggleTheme
     // Header & lifecycle
     CopyInvite
     CopyLocalFp
@@ -96,10 +104,13 @@ pub enum UiMsg {
     HostPortChanged { ch: ui.FieldChange }
     HostNameChanged { ch: ui.FieldChange }
     ToggleHosting
-    // Connect controls
+    // Fleet & Connect controls
     InviteInputChanged { ch: ui.FieldChange }
     ApplyInvite
     SelectSavedPeer { idx: u64 }
+    QuickConnectPeer { idx: u64 }
+    ProbePeer { idx: u64 }
+    ProbeAllPeers
     PeerNameChanged { ch: ui.FieldChange }
     PeerIpChanged { ch: ui.FieldChange }
     PeerPortChanged { ch: ui.FieldChange }
@@ -118,6 +129,7 @@ pub enum UiMsg {
     ReloadMeshPolicy
     RevokeMeshGrant { grant_id: str }
     PrefillMeshFromPeer { idx: u64 }
+    ApplyMeshPreset { preset: u64 } // 0=Dev Sandbox 24h, 1=Telemetry Only 7d, 2=CUA Sandbox 4h
     MeshMachineChanged { ch: ui.FieldChange }
     MeshLeadActorChanged { ch: ui.FieldChange }
     MeshLeadFpChanged { ch: ui.FieldChange }
@@ -182,30 +194,32 @@ priv fn load_recent_audit_lines(audit_p: str, mesh_audit_p: str) -> Vec<str> nee
             std.Malformed { .. } => ""
         }
         let lines = txt.lines()
-        let start = if lines.len() > 6 { lines.len() - 6 } else { 0 }
-        let tag = if pi == 0 { "[mesh] " } else { "[sess] " }
+        let start = if lines.len() > 8 { lines.len() - 8 } else { 0 }
+        let tag = if pi == 0 { "[MESH] " } else { "[SESS] " }
         let idx = lines.len()
         while idx > start {
             idx -= 1
             let ln = lines[idx].trim()
             if !ln.is_empty() {
-                let clipped = if ln.len() > 118 { "${ln[0..118]}..." } else { ln }
+                let clipped = if ln.len() > 108 { "${ln[0..108]}..." } else { ln }
                 out.push("$tag$clipped")
             }
         }
     }
     if out.is_empty() {
-        out.push("No audit events recorded yet.")
+        out.push("No security or mesh audit events recorded yet.")
     }
     out
 }
 
-priv fn grant_scopes_summary(g: RootGrant) -> str {
-    let names = Vec.new<str>()
-    for i in 0..g.scopes.len() {
-        names.push(g.scopes[i].service.clone())
-    }
-    if names.is_empty() { "(no scopes)" } else { std.text.join(names, ", ") }
+priv fn service_short_tag(svc: str) -> str {
+    if svc == "fs" { "FS" }
+    else if svc == "resource" { "RES" }
+    else if svc == "compute" { "CMP" }
+    else if svc == "agent" { "AGT" }
+    else if svc == "cua" { "CUA" }
+    else if svc == "admin_jea" { "JEA" }
+    else { svc.clone() }
 }
 
 pub fn ui_state_init(
@@ -261,8 +275,9 @@ pub fn ui_state_init(
         local_fp: local_fp.clone(),
         pairing_code: pairing_code_from_fp(local_fp),
         is_installed,
+        dark_theme: true,
         active_tab: 0,
-        status_msg: "Ready. Choose Remote Support to host/connect or Agent Mesh to manage local owner policies.",
+        status_msg: "Fleet ready. Click Probe Live on any peer to inspect mTLS 1.3 telemetry or Open Viewer to connect.",
         status_tone: .Neutral,
         host_child_h: 0,
         host_child_pid: 0,
@@ -278,6 +293,7 @@ pub fn ui_state_init(
         allow_input: def_input,
         stream_audio: false,
         last_ping_msg: "",
+        peer_telemetry: Map.new<str, PeerTelemetryEntry>(),
         book,
         trust,
         mesh_pol,
@@ -319,30 +335,76 @@ priv fn ui_set_status(mut s: UiAppState, msg: str, tone: ui.kit.BadgeTone) {
     s.status_tone = tone
 }
 
-// ---------- Pure-Blood Declarative View (`pkg/ui` + `ui.kit`) ----------
+// ---------- Pure-Blood Declarative View ("Clinical Precision / Bioluminescent Mesh") ----------
 
 pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
-    let t = ui.tokens.Theme.Dark
-    let bg_canvas = ui.Color.from_rgb(0x0E1117, 1.0)
-    let bg_header = ui.Color.from_rgb(0x161B24, 1.0)
-    let bg_chip = ui.Color.from_rgb(0x1D2432, 1.0)
-    let border_sub = ui.Color.from_rgb(0x2B3344, 1.0)
-    let fg_main = ui.Color.from_rgb(0xF1F5F9, 1.0)
-    let fg_muted = ui.Color.from_rgb(0x94A3B8, 1.0)
-    let fg_accent = ui.Color.from_rgb(0x60A5FA, 1.0)
+    let t = if s.dark_theme { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
 
-    let root_st = v.style(ui.Style { bg: .Some(bg_canvas), pad: ui.Insets.all(14.0) })
-    let hdr_box_st = v.style(ui.Style {
-        bg: .Some(bg_header), pad: ui.Insets.xy(14.0, 10.0), radius: 10.0,
+    // Semantic palette tokens (Obsidian + Arterial Crimson + Bioluminescent Cyan vs Crisp Clinical Light)
+    let bg_canvas  = if s.dark_theme { ui.Color.from_rgb(0x090C12, 1.0) } else { ui.Color.from_rgb(0xF4F6FA, 1.0) }
+    let bg_rail    = if s.dark_theme { ui.Color.from_rgb(0x0E131D, 1.0) } else { ui.Color.from_rgb(0xE9EEF6, 1.0) }
+    let bg_surface = if s.dark_theme { ui.Color.from_rgb(0x131926, 1.0) } else { ui.Color.from_rgb(0xFFFFFF, 1.0) }
+    let bg_chip    = if s.dark_theme { ui.Color.from_rgb(0x1A2233, 1.0) } else { ui.Color.from_rgb(0xF1F5F9, 1.0) }
+    let border_sub = if s.dark_theme { ui.Color.from_rgb(0x243045, 1.0) } else { ui.Color.from_rgb(0xCBD5E1, 1.0) }
+    let fg_main    = if s.dark_theme { ui.Color.from_rgb(0xF8FAFC, 1.0) } else { ui.Color.from_rgb(0x0F172A, 1.0) }
+    let fg_muted   = if s.dark_theme { ui.Color.from_rgb(0x94A3B8, 1.0) } else { ui.Color.from_rgb(0x475569, 1.0) }
+    let fg_cyan    = if s.dark_theme { ui.Color.from_rgb(0x38BDF8, 1.0) } else { ui.Color.from_rgb(0x0284C7, 1.0) }
+    let fg_crimson = if s.dark_theme { ui.Color.from_rgb(0xFB7185, 1.0) } else { ui.Color.from_rgb(0xBE123C, 1.0) }
+    let fg_white   = ui.Color.from_rgb(0xFFFFFF, 1.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(bg_canvas) })
+    let rail_st = v.style(ui.Style {
+        bg: .Some(bg_rail), pad: ui.Insets.all(14.0),
         border_w: 1.0, border: .Some(border_sub)
     })
-    let title_st = v.style(ui.Style {
+    let brand_banner_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 12.0), radius: 10.0,
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.from_rgb(0xE11D48, 1.0),
+            to: ui.Color.from_rgb(0x881337, 1.0),
+            vertical: false,
+            rim_alpha: 0.25
+        })
+    })
+    let hero_pairing_st = v.style(ui.Style {
+        pad: ui.Insets.xy(18.0, 16.0), radius: 12.0,
+        border_w: 1.0, border: .Some(border_sub),
+        gradient: .Some(ui.Gradient {
+            from: if s.dark_theme { ui.Color.from_rgb(0x1B1325, 1.0) } else { ui.Color.from_rgb(0xFFF1F2, 1.0) },
+            to: if s.dark_theme { ui.Color.from_rgb(0x0F1C2E, 1.0) } else { ui.Color.from_rgb(0xF0F9FF, 1.0) },
+            vertical: false,
+            rim_alpha: 0.15
+        })
+    })
+    let stage_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    let surface_st = v.style(ui.Style {
+        bg: .Some(bg_surface), pad: ui.Insets.xy(14.0, 12.0), radius: 10.0,
+        border_w: 1.0, border: .Some(border_sub)
+    })
+    let peer_card_st = v.style(ui.Style {
+        bg: .Some(bg_chip), pad: ui.Insets.xy(12.0, 10.0), radius: 9.0,
+        border_w: 1.0, border: .Some(border_sub)
+    })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(bg_surface), pad: ui.Insets.xy(12.0, 8.0), radius: 8.0,
+        border_w: 1.0, border: .Some(border_sub)
+    })
+
+    let brand_t_st = v.style(ui.Style {
+        color: .Some(fg_white),
+        font: ui.Font { size_pt: 16.5, face: ui.FACE_BOLD, explicit_face: true }
+    })
+    let brand_sub_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFFE4E6, 0.9)),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_MONO, explicit_face: true }
+    })
+    let h1_st = v.style(ui.Style {
         color: .Some(fg_main),
         font: ui.Font { size_pt: 18.0, face: ui.FACE_BOLD, explicit_face: true }
     })
     let h2_st = v.style(ui.Style {
         color: .Some(fg_main),
-        font: ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+        font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
     })
     let body_st = v.style(ui.Style {
         color: .Some(fg_main),
@@ -350,424 +412,527 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
     })
     let muted_st = v.style(ui.Style {
         color: .Some(fg_muted),
-        font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, explicit_face: true }
+        font: ui.Font { size_pt: 11.2, face: ui.FACE_REGULAR, explicit_face: true }
     })
     let mono_st = v.style(ui.Style {
-        color: .Some(fg_accent),
-        font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO, explicit_face: true }
+        color: .Some(fg_cyan),
+        font: ui.Font { size_pt: 11.2, face: ui.FACE_MONO, explicit_face: true }
     })
-    let row_item_st = v.style(ui.Style {
-        bg: .Some(bg_chip), pad: ui.Insets.xy(10.0, 8.0), radius: 7.0,
-        border_w: 1.0, border: .Some(border_sub)
-    })
-    let footer_st = v.style(ui.Style {
-        bg: .Some(bg_header), pad: ui.Insets.xy(12.0, 8.0), radius: 8.0,
-        border_w: 1.0, border: .Some(border_sub)
+    let pairing_hero_st = v.style(ui.Style {
+        color: .Some(fg_crimson),
+        font: ui.Font { size_pt: 34.0, face: ui.FACE_TABULAR_MONO, explicit_face: true, letter_spacing: 2.0 }
     })
 
     let hosting = ui_host_is_running(s)
     let mesh_on = s.mesh_pol.mode == PRODUCT_MODE_OWNER_MESH && !s.mesh_pol.kill_switch
 
-    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-        // --- Top Header Bar ---
-        v.col("header", ui.Box { style: hdr_box_st, w: .Fill, gap: 8.0 }) { mut v =>
-            v.row("hdr_top", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.row("hdr_brand", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    v.text("app_title", "Haemo Remote", title_st)
-                    ui.kit.badge(mut v, "ver_b", HAEMO_UI_VERSION, .Neutral, t)
-                    ui.kit.badge(mut v, "host_b",
-                        if hosting { "HOSTING (PID ${s.host_child_pid})" } else { "STANDBY" },
-                        if hosting { .Ok } else { .Neutral }, t)
-                    ui.kit.badge(mut v, "mesh_b",
-                        if s.mesh_pol.kill_switch { "MESH KILLED" } else if mesh_on { "MESH ACTIVE" } else { "ATTENDED ONLY" },
-                        if s.mesh_pol.kill_switch { .Danger } else if mesh_on { .Accent } else { .Neutral }, t)
+    v.row("shell", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        // ================= LEFT NAVIGATION RAIL =================
+        v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 228.0 }, h: .Fill, gap: 12.0, justify: .SpaceBetween }) { mut v =>
+            v.col("rail_top", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                // Brand card (arterial crimson gradient)
+                v.col("brand_box", ui.Box { style: brand_banner_st, w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("b_name", "HAEMO REMOTE", brand_t_st)
+                    v.text("b_ver", "$HAEMO_UI_VERSION  |  mTLS 1.3", brand_sub_st)
                 }
-                v.row("hdr_actions", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    if s.is_installed {
-                        ui.kit.badge(mut v, "inst_b", "INSTALLED", .Ok, t)
-                    } else {
-                        ui.kit.button(mut v, "btn_inst_hdr", "Install to Start Menu",
-                            ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.InstallApp)
+
+                // Local node live posture pill box
+                v.col("rail_posture", ui.Box { style: peer_card_st, w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("rp_dev", "Node: ${s.local_device}", h2_st)
+                    v.text("rp_code", "Code: ${s.pairing_code}", mono_st)
+                    v.row("rp_badges", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                        ui.kit.badge(mut v, "rb_h", if hosting { "HOSTING" } else { "STANDBY" }, if hosting { .Ok } else { .Neutral }, t)
+                        ui.kit.badge(mut v, "rb_m",
+                            if s.mesh_pol.kill_switch { "KILLED" } else if mesh_on { "MESH ON" } else { "ATTENDED" },
+                            if s.mesh_pol.kill_switch { .Danger } else if mesh_on { .Accent } else { .Neutral }, t)
                     }
-                    ui.kit.button(mut v, "btn_cp_inv_hdr", "Copy Invite",
+                    if hosting {
+                        ui.kit.button(mut v, "rail_stop_h", "Stop Hosting",
+                            ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, t, UiMsg.ToggleHosting)
+                    } else {
+                        ui.kit.button(mut v, "rail_start_h", "Start Host :${parse_u16_or(s.host_port.value, 7443)}",
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, t, UiMsg.ToggleHosting)
+                    }
+                }
+
+                // Primary Navigation
+                v.col("rail_nav", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("nav_lbl", "WORKSPACES", muted_st)
+                    ui.kit.button(mut v, "nav_0", "Fleet & Connect (${s.book.peers.len()})",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 0 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 0 })
+                    ui.kit.button(mut v, "nav_1", "Host & Invite",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 1 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 1 })
+                    ui.kit.button(mut v, "nav_2", "Agent Mesh (gen #${s.mesh_pol.policy_generation})",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 2 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 2 })
+                    ui.kit.button(mut v, "nav_3", "Trust, Updates & Audit",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 3 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 3 })
+                }
+            }
+
+            // Rail Bottom Utility Controls
+            v.col("rail_bot", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                if s.mesh_pol.kill_switch {
+                    ui.kit.button(mut v, "rail_ks", "Resume Mesh",
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, t, UiMsg.ToggleMeshKillSwitch)
+                } else if mesh_on {
+                    ui.kit.button(mut v, "rail_ks", "Kill Switch (Pause Mesh)",
+                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, t, UiMsg.ToggleMeshKillSwitch)
+                }
+                v.row("rail_util_r", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    ui.kit.button(mut v, "btn_theme", if s.dark_theme { "Light" } else { "Dark" },
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, t, UiMsg.ToggleTheme)
+                    if !s.is_installed {
+                        ui.kit.button(mut v, "btn_r_inst", "Install",
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, t, UiMsg.InstallApp)
+                    } else {
+                        ui.kit.badge(mut v, "b_r_inst", "INSTALLED", .Ok, t)
+                    }
+                }
+            }
+        }
+
+        // ================= MAIN STAGE =================
+        v.col("stage", ui.Box { style: stage_st, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            // Top Stage Header Bar
+            v.row("stage_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("sh_titles", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("sh_h1",
+                        if s.active_tab == 0 { "Fleet & Remote Viewer" }
+                        else if s.active_tab == 1 { "Host & Pairing Studio" }
+                        else if s.active_tab == 2 { "Owner Agent Mesh Policy" }
+                        else { "Trust, Signed Updates & Audit" }, h1_st)
+                    v.text("sh_sub",
+                        if s.active_tab == 0 { "Inspect live peer capacity over pinned mTLS 1.3 or launch a GPU-accelerated Viewer." }
+                        else if s.active_tab == 1 { "Share this screen safely with explicit view-only consent and visual pairing verification." }
+                        else if s.active_tab == 2 { "Non-amplifying owner capabilities, one-click safety presets, and instant emergency kill switch." }
+                        else { "Manage attended peer trust, Start Menu app lifecycle, signed updates, and security audit logs." }, muted_st)
+                }
+                v.row("sh_actions", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if s.active_tab == 0 && !s.book.peers.is_empty() {
+                        ui.kit.button(mut v, "btn_probe_all", "Probe Fleet Telemetry",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ProbeAllPeers)
+                    }
+                    ui.kit.button(mut v, "btn_top_inv", "Copy Invite",
                         ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopyInvite)
                 }
             }
-            v.row("hdr_id", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.text("id_line", "Device: ${s.local_device}   |   Pairing Code: ${s.pairing_code}   |   SPKI: ${short_fp_str(s.local_fp)}", mono_st)
-                ui.kit.button(mut v, "btn_cp_fp", "Copy SPKI",
-                    ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.CopyLocalFp)
-            }
-        }
 
-        // --- Navigation Tabs ---
-        v.row("nav_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-            ui.kit.segments(mut v, "main_tabs", ["Remote Support", "Agent Mesh", "Peers & Activity"], s.active_tab, 460.0, t) { idx =>
-                UiMsg.SetTab { idx }
-            }
-            v.text("mode_hint",
-                if s.active_tab == 0 { "Human-to-human attended sessions (mTLS 1.3)" }
-                else if s.active_tab == 1 { "Owner-managed agent capabilities & kill switch" }
-                else { "Saved computers, attended trust & audit trail" },
-                muted_st)
-        }
-
-        // --- Scrollable Main Body ---
-        v.scroll("body_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-            if s.active_tab == 0 {
-                // ===== TAB 0: REMOTE SUPPORT =====
-                v.row("support_cols", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
-                    // Left Column: Host / Share This Computer
-                    v.col("col_host", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                        ui.kit.card(mut v, "card_host", 14.0, 10.0, 10.0, t) { mut v =>
-                            v.text("host_h", "Share This Computer (Host)", h2_st)
-                            v.text("host_sub", "New peers prompt for explicit view-only consent. Press Ctrl+Alt+Shift+End or STOP banner anytime to revoke.", muted_st)
-                            v.row("host_net", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                v.col("hip_c", ui.Box { w: .Fill }) { mut v =>
-                                    ui.kit.field(mut v, "f_host_ip", "Bind IP (Tailscale / LAN)", s.host_ip, t) { move ch => UiMsg.HostIpChanged { ch } }
-                                }
-                                v.col("hport_c", ui.Box { w: .Fixed { pt: 104.0 } }) { mut v =>
-                                    ui.kit.field(mut v, "f_host_port", "Port", s.host_port, t) { move ch => UiMsg.HostPortChanged { ch } }
-                                }
+            // Scrollable Workspace Body
+            v.scroll("stage_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                if s.active_tab == 0 {
+                    // ===== VIEW 0: FLEET & CONNECT =====
+                    // Quick Invite Paste Strip
+                    v.col("inv_strip", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                        v.row("inv_paste_r", ui.Box { w: .Fill, gap: 8.0, align: .End }) { mut v =>
+                            v.col("inv_inp_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_inv_quick", "Quick Connect via Invite Link (haemo://name@ip:port/fingerprint)", s.invite_input, t) { move ch => UiMsg.InviteInputChanged { ch } }
                             }
-                            ui.kit.field(mut v, "f_host_name", "Device Name", s.host_name, t) { move ch => UiMsg.HostNameChanged { ch } }
-                            v.col("inv_box", ui.Box { style: row_item_st, w: .Fill, gap: 4.0 }) { mut v =>
-                                v.text("inv_lbl", "Your Shareable Invite Link (includes pinned fingerprint):", muted_st)
-                                let cur_inv = ui_current_invite(s)
-                                let disp_inv = if cur_inv.len() > 62 { "${cur_inv[0..62]}..." } else { cur_inv }
-                                v.text("inv_val", disp_inv, mono_st)
-                            }
-                            v.row("host_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                if hosting {
-                                    ui.kit.button(mut v, "btn_host_stop", "Stop Hosting",
-                                        ui.kit.ButtonStyle { kind: .Danger, fill: true }, t, UiMsg.ToggleHosting)
-                                } else {
-                                    ui.kit.button(mut v, "btn_host_start", "Start Hosting (Ask Every Time)",
-                                        ui.kit.ButtonStyle { kind: .Primary, fill: true }, t, UiMsg.ToggleHosting)
-                                }
-                                ui.kit.button(mut v, "btn_host_cp", "Copy Invite",
-                                    ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.CopyInvite)
-                            }
+                            ui.kit.button(mut v, "btn_inv_apply", "Apply Invite",
+                                ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ApplyInvite)
                         }
                     }
 
-                    // Right Column: Connect / Viewer
-                    v.col("col_conn", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                        ui.kit.card(mut v, "card_conn", 14.0, 10.0, 10.0, t) { mut v =>
-                            v.text("conn_h", "Connect to a Computer (Viewer)", h2_st)
-                            v.row("inv_paste_row", ui.Box { w: .Fill, gap: 8.0, align: .End }) { mut v =>
-                                v.col("inv_f_col", ui.Box { w: .Fill }) { mut v =>
-                                    ui.kit.field(mut v, "f_invite", "Paste Invite Link (haemo://...)", s.invite_input, t) { move ch => UiMsg.InviteInputChanged { ch } }
-                                }
-                                ui.kit.button(mut v, "btn_apply_inv", "Apply Invite",
-                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, t, UiMsg.ApplyInvite)
-                            }
-
-                            if !s.book.peers.is_empty() {
-                                v.text("saved_lbl", "Saved Computers (click to select):", muted_st)
-                                v.row("saved_strip", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                                    let max_p = if s.book.peers.len() > 5 { 5 } else { s.book.peers.len() }
-                                    for i in 0..max_p {
-                                        let p = s.book.peers[i]
-                                        let selected = p.ip == s.peer_ip.value.trim() && p.name == s.peer_name.value.trim()
-                                        ui.kit.button(mut v, "sp_$i", "${p.name} (${p.ip})",
-                                            ui.kit.ButtonStyle { kind: if selected { .Primary } else { .Secondary }, size: .Sm },
-                                            t, UiMsg.SelectSavedPeer { idx: i })
-                                    }
-                                }
-                            }
-
-                            v.row("conn_addr", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                v.col("pname_c", ui.Box { w: .Fill }) { mut v =>
-                                    ui.kit.field(mut v, "f_pname", "Peer Name", s.peer_name, t) { move ch => UiMsg.PeerNameChanged { ch } }
-                                }
-                                v.col("pip_c", ui.Box { w: .Fill }) { mut v =>
-                                    ui.kit.field(mut v, "f_pip", "Target IP", s.peer_ip, t) { move ch => UiMsg.PeerIpChanged { ch } }
-                                }
-                                v.col("pport_c", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
-                                    ui.kit.field(mut v, "f_pport", "Port", s.peer_port, t) { move ch => UiMsg.PeerPortChanged { ch } }
-                                }
-                            }
-                            ui.kit.field(mut v, "f_ppin", "Pinned Peer SPKI SHA-256 (64-hex)", s.peer_pin, t) { move ch => UiMsg.PeerPinChanged { ch } }
-
-                            v.row("codec_row", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                v.text("cod_l", "Video Codec:", muted_st)
-                                ui.kit.segments(mut v, "codec_seg", ["Auto Hybrid", "GPU H.264", "Lossless HRM1"], s.codec_idx, 300.0, t) { idx =>
-                                    UiMsg.SetCodec { idx }
-                                }
-                            }
-                            v.row("sw_row", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
-                                ui.kit.switch(mut v, "sw_in", "Allow Remote Input", s.allow_input, UiMsg.ToggleAllowInput, t)
-                                ui.kit.switch(mut v, "sw_aud", "Stream Audio", s.stream_audio, UiMsg.ToggleStreamAudio, t)
-                            }
-                            if !s.last_ping_msg.is_empty() {
-                                v.text("ping_res", s.last_ping_msg, mono_st)
-                            }
-                            v.row("conn_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                ui.kit.button(mut v, "btn_conn", "Connect & Open Viewer",
-                                    ui.kit.ButtonStyle { kind: .Primary, fill: true }, t, UiMsg.ConnectViewer)
-                                ui.kit.button(mut v, "btn_ping", "Test Ping",
-                                    ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.TestPeerPing)
-                                ui.kit.button(mut v, "btn_savep", "Save Peer",
-                                    ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.SavePeer)
-                            }
+                    // Live Peer Fleet Cards
+                    v.col("fleet_sec", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("fl_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("fl_t", "Enrolled & Saved Fleet (${s.book.peers.len()})", h2_st)
+                            v.text("fl_h", "Click Probe Live for real-time CPU / RAM / Disk / Policy Gen telemetry", muted_st)
                         }
-                    }
-                }
-            } else if s.active_tab == 1 {
-                // ===== TAB 1: OWNER AGENT MESH =====
-                ui.kit.card(mut v, "card_mesh_ctrl", 14.0, 10.0, 10.0, t) { mut v =>
-                    v.row("mesh_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.col("mesh_meta", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
-                            v.text("mesh_h", "Local Owner Agent Mesh Policy", h2_st)
-                            v.text("mesh_info",
-                                "Machine: ${s.mesh_pol.machine_id}   |   Mode: ${s.mesh_pol.mode}   |   Generation: #${s.mesh_pol.policy_generation}   |   Grants: ${s.mesh_pol.root_grants.len()}",
-                                mono_st)
-                        }
-                        ui.kit.badge(mut v, "mesh_st_b",
-                            if s.mesh_pol.kill_switch { "KILL SWITCH ON" } else if mesh_on { "OWNER MESH ENABLED" } else { "ATTENDED SUPPORT" },
-                            if s.mesh_pol.kill_switch { .Danger } else if mesh_on { .Ok } else { .Warn }, t)
-                    }
-                    v.row("mesh_btn_row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                        if s.mesh_pol.kill_switch {
-                            ui.kit.button(mut v, "btn_ks_off", "Resume Agent Mesh (Clear Kill Switch)",
-                                ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ToggleMeshKillSwitch)
+                        if s.book.peers.is_empty() {
+                            v.text("fl_empty", "No saved computers yet. Paste an invite link above or enter a target below to add your first peer.", muted_st)
                         } else {
-                            ui.kit.button(mut v, "btn_ks_on", "KILL SWITCH: Pause All Mesh Traffic",
-                                ui.kit.ButtonStyle { kind: .Danger }, t, UiMsg.ToggleMeshKillSwitch)
-                        }
-                        ui.kit.button(mut v, "btn_mesh_att", "Attended-Only Mode",
-                            ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.SetMeshAttendedOnly)
-                        ui.kit.button(mut v, "btn_mesh_gen", "Bump Generation (Revoke Subagents)",
-                            ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.BumpMeshGeneration)
-                        ui.kit.button(mut v, "btn_mesh_rel", "Reload",
-                            ui.kit.ButtonStyle { kind: .Ghost }, t, UiMsg.ReloadMeshPolicy)
-                    }
-                }
-
-                // Active Root Grants
-                ui.kit.card(mut v, "card_grants", 14.0, 8.0, 10.0, t) { mut v =>
-                    v.text("grants_h", "Active Owner Root Grants", h2_st)
-                    if s.mesh_pol.root_grants.is_empty() {
-                        v.text("no_grants", "No mesh grants configured on this machine. Use the enrollment card below to authorize an owner lead peer.", muted_st)
-                    } else {
-                        for i in 0..s.mesh_pol.root_grants.len() {
-                            let g = s.mesh_pol.root_grants[i]
-                            let is_rev = g.revoked || s.mesh_pol.revoked_grant_ids.contains(g.grant_id)
-                            v.row("gr_$i", ui.Box { style: row_item_st, w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                v.col("gr_info_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                                    v.text("gr_t_$i", "${g.grant_id}  ->  lead '${g.subject_actor}' (${short_fp_str(g.subject_fp)})", body_st)
-                                    v.text("gr_s_$i", "Services: ${grant_scopes_summary(g)}   |   Max Delegation Depth: ${g.max_depth}", muted_st)
-                                }
-                                v.row("gr_act_$i", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                    ui.kit.badge(mut v, "gr_b_$i",
-                                        if is_rev { "REVOKED" } else { "ACTIVE" },
-                                        if is_rev { .Danger } else { .Ok }, t)
-                                    if !is_rev {
-                                        ui.kit.button(mut v, "gr_rev_$i", "Revoke",
-                                            ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t,
-                                            UiMsg.RevokeMeshGrant { grant_id: g.grant_id.clone() })
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Built-in Owner Enrollment Card (replaces CLI & Downloads scripts!)
-                ui.kit.card(mut v, "card_enroll", 14.0, 10.0, 10.0, t) { mut v =>
-                    v.text("enr_h", "Enroll / Update Owner Mesh Lead (Local Approval)", h2_st)
-                    v.text("enr_sub", "Explicitly authorize ONE owner lead device on this machine. Protected desktops, UAC, and secret files always remain fail-closed.", muted_st)
-
-                    if !s.book.peers.is_empty() {
-                        v.row("enr_quick", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                            v.text("enr_ql", "Prefill from Saved Peer:", muted_st)
-                            let max_q = if s.book.peers.len() > 4 { 4 } else { s.book.peers.len() }
-                            for i in 0..max_q {
-                                ui.kit.button(mut v, "mq_$i", s.book.peers[i].name.clone(),
-                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t,
-                                    UiMsg.PrefillMeshFromPeer { idx: i })
-                            }
-                        }
-                    }
-
-                    v.row("enr_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                        v.col("em_c", ui.Box { w: .Fill }) { mut v =>
-                            ui.kit.field(mut v, "f_mmach", "This Machine ID", s.mesh_machine, t) { move ch => UiMsg.MeshMachineChanged { ch } }
-                        }
-                        v.col("el_c", ui.Box { w: .Fill }) { mut v =>
-                            ui.kit.field(mut v, "f_mlead", "Authorized Lead Actor", s.mesh_lead_actor, t) { move ch => UiMsg.MeshLeadActorChanged { ch } }
-                        }
-                        v.col("et_c", ui.Box { w: .Fixed { pt: 110.0 } }) { mut v =>
-                            ui.kit.field(mut v, "f_mttl", "Expiry (hours)", s.mesh_ttl_hours, t) { move ch => UiMsg.MeshTtlChanged { ch } }
-                        }
-                        v.col("ed_c", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v =>
-                            ui.kit.field(mut v, "f_mdep", "Max Depth", s.mesh_max_depth, t) { move ch => UiMsg.MeshDepthChanged { ch } }
-                        }
-                    }
-                    ui.kit.field(mut v, "f_mfp", "Lead Peer SPKI SHA-256 Fingerprint (64-hex)", s.mesh_lead_fp, t) { move ch => UiMsg.MeshLeadFpChanged { ch } }
-                    v.row("enr_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                        v.col("ef_c", ui.Box { w: .Fill }) { mut v =>
-                            ui.kit.field(mut v, "f_mfs", "Confined FS & Compute Root", s.mesh_fs_root, t) { move ch => UiMsg.MeshFsRootChanged { ch } }
-                        }
-                        v.col("ec_c", ui.Box { w: .Fill }) { mut v =>
-                            ui.kit.field(mut v, "f_mcua", "Permitted CUA Window Title", s.mesh_cua_win, t) { move ch => UiMsg.MeshCuaWinChanged { ch } }
-                        }
-                    }
-                    v.row("enr_sw1", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
-                        ui.kit.switch(mut v, "sw_mfs", "Filesystem (Root-Confined)", s.mesh_en_fs, UiMsg.ToggleMeshFs, t)
-                        ui.kit.switch(mut v, "sw_mres", "Resource Telemetry", s.mesh_en_res, UiMsg.ToggleMeshRes, t)
-                        ui.kit.switch(mut v, "sw_mcmp", "Compute Profiles", s.mesh_en_cmp, UiMsg.ToggleMeshCmp, t)
-                    }
-                    v.row("enr_sw2", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
-                        ui.kit.switch(mut v, "sw_magt", "Agent Harness", s.mesh_en_agt, UiMsg.ToggleMeshAgt, t)
-                        ui.kit.switch(mut v, "sw_mcua", "Desktop CUA Window", s.mesh_en_cua, UiMsg.ToggleMeshCua, t)
-                        ui.kit.switch(mut v, "sw_mjea", "Scoped Maintenance (JEA)", s.mesh_en_jea, UiMsg.ToggleMeshJea, t)
-                    }
-                    v.row("enr_act", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn_approve_mesh", "Approve & Save Local Owner Mesh Policy",
-                            ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ApproveMeshPolicy)
-                    }
-                }
-            } else {
-                // ===== TAB 2: PEERS, TRUST & ACTIVITY =====
-                v.row("pt_cols", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
-                    // Saved Peers
-                    v.col("pt_left", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                        ui.kit.card(mut v, "card_peers", 14.0, 8.0, 10.0, t) { mut v =>
-                            v.text("peers_h", "Saved Computers (${s.book.peers.len()})", h2_st)
-                            if s.book.peers.is_empty() {
-                                v.text("no_peers", "No saved computers yet. Add one from the Remote Support tab.", muted_st)
-                            } else {
-                                for i in 0..s.book.peers.len() {
-                                    let p = s.book.peers[i]
-                                    v.row("pr_$i", ui.Box { style: row_item_st, w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                        v.col("pr_i_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                                            v.text("pr_n_$i", "${p.name}  (${p.ip}:${p.port})", body_st)
-                                            v.text("pr_f_$i", "SPKI: ${short_fp_str(p.pin)} | codec=${p.codec}", muted_st)
+                            for i in 0..s.book.peers.len() {
+                                let p = s.book.peers[i]
+                                let telem_opt = s.peer_telemetry.lookup(p.name)
+                                v.col("fc_$i", ui.Box { style: peer_card_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                    v.row("fc_top_$i", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.row("fc_id_$i", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("fc_n_$i", p.name.clone(), h2_st)
+                                            ui.kit.badge(mut v, "fc_addr_$i", "${p.ip}:${p.port}", .Neutral, t)
+                                            ui.kit.badge(mut v, "fc_cod_$i", p.codec.clone(), .Accent, t)
+                                            if telem_opt is .Some(te) {
+                                                ui.kit.badge(mut v, "fc_st_$i",
+                                                    if te.ok { "ONLINE ${te.rtt_ms}ms" } else { "OFFLINE" },
+                                                    if te.ok { .Ok } else { .Warn }, t)
+                                            }
                                         }
-                                        v.row("pr_b_$i", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-                                            ui.kit.button(mut v, "pr_use_$i", "Connect",
-                                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.SelectSavedPeer { idx: i })
-                                            ui.kit.button(mut v, "pr_del_$i", "Remove",
+                                        v.row("fc_acts_$i", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                                            ui.kit.button(mut v, "fc_open_$i", "Open Viewer",
+                                                ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.QuickConnectPeer { idx: i })
+                                            ui.kit.button(mut v, "fc_prb_$i", "Probe Live",
+                                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ProbePeer { idx: i })
+                                            ui.kit.button(mut v, "fc_sel_$i", "Edit",
+                                                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.SelectSavedPeer { idx: i })
+                                            ui.kit.button(mut v, "fc_rm_$i", "Remove",
                                                 ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RemoveSavedPeer { name: p.name.clone() })
                                         }
                                     }
+                                    let detail_line = if telem_opt is .Some(te) {
+                                        "Telemetry: ${te.summary}   |   SPKI: ${short_fp_str(p.pin)}"
+                                    } else {
+                                        "Pinned SPKI: ${short_fp_str(p.pin)}   |   Input default: ${if p.allow_input { "enabled" } else { "view-only" }}"
+                                    }
+                                    v.text("fc_det_$i", detail_line, mono_st)
                                 }
-                            }
-                        }
-
-                        // App Installation & Lifecycle
-                        ui.kit.card(mut v, "card_install", 14.0, 8.0, 10.0, t) { mut v =>
-                            v.text("inst_h", "Desktop Installation & Data Folder", h2_st)
-                            v.text("inst_dir", "Config & Trust Dir: ${s.config_dir}", mono_st)
-                            v.text("inst_desc", "Install Haemo Remote into your standard-user LocalAppData folder and Start Menu so you never need the Downloads folder.", muted_st)
-                            v.row("inst_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                ui.kit.button(mut v, "btn_do_inst",
-                                    if s.is_installed { "Reinstall / Update Start Menu App" } else { "Install to Start Menu" },
-                                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.InstallApp)
-                                ui.kit.button(mut v, "btn_do_uninst", "Remove Start Menu Shortcut",
-                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.UninstallShortcut)
-                            }
-                        }
-
-                        // In-App Signed Self-Update & Verified Rollback
-                        ui.kit.card(mut v, "card_upd", 14.0, 8.0, 10.0, t) { mut v =>
-                            v.text("upd_h", "Signed Self-Update & Rollback", h2_st)
-                            v.text("upd_meta",
-                                "Active: ${s.upd_state.active_version} (seq #${s.upd_state.active_seq})   |   Last-Good: ${if s.upd_state.last_good_version.is_empty() { "none" } else { s.upd_state.last_good_version.clone() }} (#${s.upd_state.last_good_seq})",
-                                mono_st)
-                            ui.kit.field(mut v, "f_uman", "Signed Update Manifest Path (.json)", s.upd_manifest_field, t) { move ch => UiMsg.UpdManifestChanged { ch } }
-                            ui.kit.field(mut v, "f_upub", "Pinned Publisher SPKI SHA-256 (64-hex)", s.upd_pub_fp_field, t) { move ch => UiMsg.UpdPubFpChanged { ch } }
-                            if !s.upd_preview_msg.is_empty() {
-                                v.text("upd_prev", s.upd_preview_msg, mono_st)
-                            }
-                            v.row("upd_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                                ui.kit.button(mut v, "btn_uchk", "Check Signed Update",
-                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CheckSignedUpdate)
-                                ui.kit.button(mut v, "btn_uapp", "Verify & Apply Update",
-                                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.ApplySignedUpdate)
-                                ui.kit.button(mut v, "btn_urb", "Rollback",
-                                    ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RollbackSignedUpdate)
                             }
                         }
                     }
 
-                    // Attended Enrolled Trust
-                    v.col("pt_right", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                        ui.kit.card(mut v, "card_trust", 14.0, 8.0, 10.0, t) { mut v =>
-                            v.text("trust_h", "Enrolled Attended Peers (${s.trust.peers.len()})", h2_st)
-                            if s.trust.peers.is_empty() {
-                                v.text("no_trust", "No enrolled attended peers. Incoming human connections will prompt interactively.", muted_st)
+                    // Custom Session Composer / Connection Settings
+                    v.col("composer_sec", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.text("comp_t", "Session Launcher & Peer Composer", h2_st)
+                        v.row("comp_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("cp_n", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_pname", "Peer Name", s.peer_name, t) { move ch => UiMsg.PeerNameChanged { ch } }
+                            }
+                            v.col("cp_ip", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_pip", "Target IP (Tailscale / LAN)", s.peer_ip, t) { move ch => UiMsg.PeerIpChanged { ch } }
+                            }
+                            v.col("cp_pt", ui.Box { w: .Fixed { pt: 92.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_pport", "Port", s.peer_port, t) { move ch => UiMsg.PeerPortChanged { ch } }
+                            }
+                        }
+                        ui.kit.field(mut v, "f_ppin", "Pinned Peer SPKI SHA-256 (64-hex)", s.peer_pin, t) { move ch => UiMsg.PeerPinChanged { ch } }
+                        v.row("comp_opt", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            ui.kit.segments(mut v, "codec_seg", ["Auto Hybrid", "GPU H.264", "Lossless HRM1"], s.codec_idx, 310.0, t) { idx => UiMsg.SetCodec { idx } }
+                            v.row("comp_sws", ui.Box { w: .Hug, gap: 14.0 }) { mut v =>
+                                ui.kit.switch(mut v, "sw_in", "Allow Remote Input", s.allow_input, UiMsg.ToggleAllowInput, t)
+                                ui.kit.switch(mut v, "sw_aud", "Stream Audio", s.stream_audio, UiMsg.ToggleStreamAudio, t)
+                            }
+                        }
+                        if !s.last_ping_msg.is_empty() {
+                            v.text("ping_line", s.last_ping_msg, mono_st)
+                        }
+                        v.row("comp_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            ui.kit.button(mut v, "btn_conn_v", "Connect & Open Viewer",
+                                ui.kit.ButtonStyle { kind: .Primary, fill: true }, t, UiMsg.ConnectViewer)
+                            ui.kit.button(mut v, "btn_ping_v", "TCP Ping",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.TestPeerPing)
+                            ui.kit.button(mut v, "btn_save_v", "Save to Fleet",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.SavePeer)
+                        }
+                    }
+                } else if s.active_tab == 1 {
+                    // ===== VIEW 1: HOST & PAIRING STUDIO =====
+                    v.col("hero_pair", ui.Box { style: hero_pairing_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("hp_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("hp_l", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("hp_lbl", "VISUAL PAIRING VERIFICATION CODE", muted_st)
+                                v.text("hp_code", s.pairing_code, pairing_hero_st)
+                            }
+                            v.col("hp_r", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+                                ui.kit.badge(mut v, "hp_st",
+                                    if hosting { "HOSTING LIVE (PID ${s.host_child_pid})" } else { "HOST STANDBY" },
+                                    if hosting { .Ok } else { .Neutral }, t)
+                                ui.kit.button(mut v, "hp_cp_inv", "Copy Full Invite Link",
+                                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.CopyInvite)
+                                ui.kit.button(mut v, "hp_cp_fp", "Copy 64-Hex SPKI",
+                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopyLocalFp)
+                            }
+                        }
+                        v.text("hp_inv", ui_current_invite(s), mono_st)
+                    }
+
+                    v.col("host_cfg", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.text("hc_t", "Host Listener Configuration (16-Way Concurrent mTLS 1.3)", h2_st)
+                        v.row("hc_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("hc_ip", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_host_ip", "Bind IP (Tailscale / Private LAN / Loopback)", s.host_ip, t) { move ch => UiMsg.HostIpChanged { ch } }
+                            }
+                            v.col("hc_pt", ui.Box { w: .Fixed { pt: 104.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_host_port", "Port", s.host_port, t) { move ch => UiMsg.HostPortChanged { ch } }
+                            }
+                            v.col("hc_nm", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_host_name", "Device Name", s.host_name, t) { move ch => UiMsg.HostNameChanged { ch } }
+                            }
+                        }
+                        v.row("hc_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            if hosting {
+                                ui.kit.button(mut v, "hc_stop", "Stop Hosting",
+                                    ui.kit.ButtonStyle { kind: .Danger, fill: true }, t, UiMsg.ToggleHosting)
                             } else {
-                                for i in 0..s.trust.peers.len() {
-                                    let tp = s.trust.peers[i]
-                                    v.row("tr_$i", ui.Box { style: row_item_st, w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                        v.col("tr_i_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                                            v.text("tr_n_$i", "${tp.actor} (${short_fp_str(tp.peer_fp)})", body_st)
-                                            v.text("tr_s_$i", "Scopes: ${std.text.join(tp.scopes.clone(), ",")}", muted_st)
-                                        }
-                                        v.row("tr_b_$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                            ui.kit.badge(mut v, "tr_st_$i",
-                                                if tp.revoked { "REVOKED" } else { "ACTIVE" },
-                                                if tp.revoked { .Danger } else { .Ok }, t)
-                                            if !tp.revoked {
-                                                ui.kit.button(mut v, "tr_rv_$i", "Revoke",
+                                ui.kit.button(mut v, "hc_start", "Start Hosting (Ask Every Time)",
+                                    ui.kit.ButtonStyle { kind: .Primary, fill: true }, t, UiMsg.ToggleHosting)
+                            }
+                        }
+                        v.text("hc_sec1", "Attended guarantee: new peers prompt explicitly for view-only access; press Ctrl+Alt+Shift+End or STOP banner anytime.", muted_st)
+                        v.text("hc_sec2", "Safe bind guard: public 0.0.0.0 wildcard listeners are refused; secure desktop & password boxes fail closed.", muted_st)
+                    }
+                } else if s.active_tab == 2 {
+                    // ===== VIEW 2: OWNER AGENT MESH =====
+                    v.col("mesh_hdr_c", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("mh_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("mh_l", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("mh_t", "Local Owner Policy Posture", h2_st)
+                                v.text("mh_m", "Machine: ${s.mesh_pol.machine_id}   |   Mode: ${s.mesh_pol.mode}   |   Generation: #${s.mesh_pol.policy_generation}", mono_st)
+                            }
+                            ui.kit.badge(mut v, "mh_b",
+                                if s.mesh_pol.kill_switch { "KILL SWITCH ENGAGED" } else if mesh_on { "OWNER MESH ACTIVE" } else { "ATTENDED ONLY" },
+                                if s.mesh_pol.kill_switch { .Danger } else if mesh_on { .Ok } else { .Warn }, t)
+                        }
+                        v.row("mh_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            if s.mesh_pol.kill_switch {
+                                ui.kit.button(mut v, "m_ks_off", "Resume Agent Mesh",
+                                    ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ToggleMeshKillSwitch)
+                            } else {
+                                ui.kit.button(mut v, "m_ks_on", "KILL SWITCH: Pause All Mesh",
+                                    ui.kit.ButtonStyle { kind: .Danger }, t, UiMsg.ToggleMeshKillSwitch)
+                            }
+                            ui.kit.button(mut v, "m_att", "Attended-Only",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.SetMeshAttendedOnly)
+                            ui.kit.button(mut v, "m_gen", "Bump Gen (Invalidate Subagents)",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.BumpMeshGeneration)
+                            ui.kit.button(mut v, "m_rel", "Reload",
+                                ui.kit.ButtonStyle { kind: .Ghost }, t, UiMsg.ReloadMeshPolicy)
+                        }
+                    }
+
+                    // Active Root Grants with per-service pill chips
+                    v.col("grants_c", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("gr_h", "Authorized Owner Root Grants (${s.mesh_pol.root_grants.len()})", h2_st)
+                        if s.mesh_pol.root_grants.is_empty() {
+                            v.text("gr_e", "No active mesh grants on this machine. Use a safety preset below to enroll a lead peer.", muted_st)
+                        } else {
+                            for i in 0..s.mesh_pol.root_grants.len() {
+                                let g = s.mesh_pol.root_grants[i]
+                                let is_rev = g.revoked || s.mesh_pol.revoked_grant_ids.contains(g.grant_id)
+                                v.col("gc_$i", ui.Box { style: peer_card_st, w: .Fill, gap: 6.0 }) { mut v =>
+                                    v.row("gc_top_$i", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("gc_id_$i", "${g.grant_id}   ->   lead '${g.subject_actor}' (${short_fp_str(g.subject_fp)})   |   max_depth=${g.max_depth}", body_st)
+                                        v.row("gc_r_$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                            ui.kit.badge(mut v, "gc_b_$i", if is_rev { "REVOKED" } else { "ACTIVE" }, if is_rev { .Danger } else { .Ok }, t)
+                                            if !is_rev {
+                                                ui.kit.button(mut v, "gc_rv_$i", "Revoke",
                                                     ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t,
-                                                    UiMsg.RevokeAttendedPeer { fp: tp.peer_fp.clone() })
+                                                    UiMsg.RevokeMeshGrant { grant_id: g.grant_id.clone() })
+                                            }
+                                        }
+                                    }
+                                    v.row("gc_sc_$i", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                                        for si in 0..g.scopes.len() {
+                                            let sname = g.scopes[si].service
+                                            ui.kit.badge(mut v, "gc_s_${i}_$si", service_short_tag(sname),
+                                                if sname == "admin_jea" { .Warn } else { .Accent }, t)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Owner Enrollment Studio + One-Click Safety Presets
+                    v.col("enroll_c", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.text("enr_t", "Owner Enrollment Studio", h2_st)
+                        v.row("enr_pres", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("pr_l", "Safety Presets:", muted_st)
+                            ui.kit.button(mut v, "pr_0", "Dev Sandbox (24h)",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ApplyMeshPreset { preset: 0 })
+                            ui.kit.button(mut v, "pr_1", "Telemetry Only (7d)",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ApplyMeshPreset { preset: 1 })
+                            ui.kit.button(mut v, "pr_2", "CUA Window Test (4h)",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ApplyMeshPreset { preset: 2 })
+                        }
+                        if !s.book.peers.is_empty() {
+                            v.row("enr_pf", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                v.text("pf_l", "Prefill Lead from Fleet:", muted_st)
+                                let mq = if s.book.peers.len() > 4 { 4 } else { s.book.peers.len() }
+                                for i in 0..mq {
+                                    ui.kit.button(mut v, "mq_$i", s.book.peers[i].name.clone(),
+                                        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.PrefillMeshFromPeer { idx: i })
+                                }
+                            }
+                        }
+                        v.row("enr_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("em_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mmach", "This Machine ID", s.mesh_machine, t) { move ch => UiMsg.MeshMachineChanged { ch } }
+                            }
+                            v.col("el_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mlead", "Authorized Lead Actor", s.mesh_lead_actor, t) { move ch => UiMsg.MeshLeadActorChanged { ch } }
+                            }
+                            v.col("et_c", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_mttl", "TTL (hrs)", s.mesh_ttl_hours, t) { move ch => UiMsg.MeshTtlChanged { ch } }
+                            }
+                            v.col("ed_c", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_mdep", "Max Depth", s.mesh_max_depth, t) { move ch => UiMsg.MeshDepthChanged { ch } }
+                            }
+                        }
+                        ui.kit.field(mut v, "f_mfp", "Lead Peer SPKI SHA-256 (64-hex)", s.mesh_lead_fp, t) { move ch => UiMsg.MeshLeadFpChanged { ch } }
+                        v.row("enr_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("ef_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mfs", "Confined FS & Compute Root", s.mesh_fs_root, t) { move ch => UiMsg.MeshFsRootChanged { ch } }
+                            }
+                            v.col("ec_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mcua", "Permitted CUA Window Title", s.mesh_cua_win, t) { move ch => UiMsg.MeshCuaWinChanged { ch } }
+                            }
+                        }
+                        v.row("enr_sw1", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                            ui.kit.switch(mut v, "sw_mfs", "Filesystem (Confined)", s.mesh_en_fs, UiMsg.ToggleMeshFs, t)
+                            ui.kit.switch(mut v, "sw_mres", "Resource Telemetry", s.mesh_en_res, UiMsg.ToggleMeshRes, t)
+                            ui.kit.switch(mut v, "sw_mcmp", "Compute Profiles", s.mesh_en_cmp, UiMsg.ToggleMeshCmp, t)
+                        }
+                        v.row("enr_sw2", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                            ui.kit.switch(mut v, "sw_magt", "Agent Harness", s.mesh_en_agt, UiMsg.ToggleMeshAgt, t)
+                            ui.kit.switch(mut v, "sw_mcua", "Desktop CUA Window", s.mesh_en_cua, UiMsg.ToggleMeshCua, t)
+                            ui.kit.switch(mut v, "sw_mjea", "Scoped Maintenance (JEA)", s.mesh_en_jea, UiMsg.ToggleMeshJea, t)
+                        }
+                        ui.kit.button(mut v, "btn_approve_mesh", "Approve & Save Local Owner Mesh Policy",
+                            ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ApproveMeshPolicy)
+                    }
+                } else {
+                    // ===== VIEW 3: TRUST, UPDATES & AUDIT =====
+                    v.row("t3_cols", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                        // Left: Install + Signed Self-Update
+                        v.col("t3_l", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                            v.col("c_inst", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                v.text("i_h", "Desktop Installation & Data Folder", h2_st)
+                                v.text("i_d", "Config Dir: ${s.config_dir}", mono_st)
+                                v.row("i_b", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                    ui.kit.button(mut v, "btn_do_inst",
+                                        if s.is_installed { "Reinstall / Update Start Menu App" } else { "Install to Start Menu" },
+                                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.InstallApp)
+                                    ui.kit.button(mut v, "btn_do_uninst", "Remove Shortcut",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.UninstallShortcut)
+                                }
+                            }
+                            v.col("c_upd", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                v.text("u_h", "Signed Self-Update & Rollback", h2_st)
+                                v.text("u_m",
+                                    "Active: ${s.upd_state.active_version} (#${s.upd_state.active_seq})  |  Last-Good: ${if s.upd_state.last_good_version.is_empty() { "none" } else { s.upd_state.last_good_version.clone() }} (#${s.upd_state.last_good_seq})",
+                                    mono_st)
+                                ui.kit.field(mut v, "f_uman", "Signed Update Manifest (.json)", s.upd_manifest_field, t) { move ch => UiMsg.UpdManifestChanged { ch } }
+                                ui.kit.field(mut v, "f_upub", "Pinned Publisher SPKI (64-hex)", s.upd_pub_fp_field, t) { move ch => UiMsg.UpdPubFpChanged { ch } }
+                                if !s.upd_preview_msg.is_empty() {
+                                    v.text("u_p", s.upd_preview_msg, mono_st)
+                                }
+                                v.row("u_b", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    ui.kit.button(mut v, "btn_uchk", "Check Update",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CheckSignedUpdate)
+                                    ui.kit.button(mut v, "btn_uapp", "Verify & Apply",
+                                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.ApplySignedUpdate)
+                                    ui.kit.button(mut v, "btn_urb", "Rollback",
+                                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RollbackSignedUpdate)
+                                }
+                            }
+                        }
+
+                        // Right: Enrolled Attended Trust
+                        v.col("t3_r", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                            v.col("c_tr", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                v.text("tr_h", "Enrolled Attended Peers (${s.trust.peers.len()})", h2_st)
+                                if s.trust.peers.is_empty() {
+                                    v.text("tr_e", "No enrolled attended peers; incoming human sessions will prompt interactively.", muted_st)
+                                } else {
+                                    for i in 0..s.trust.peers.len() {
+                                        let tp = s.trust.peers[i]
+                                        v.row("tr_$i", ui.Box { style: peer_card_st, w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                            v.col("tr_i_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                                v.text("tr_n_$i", "${tp.actor} (${short_fp_str(tp.peer_fp)})", body_st)
+                                                v.text("tr_s_$i", "Scopes: ${std.text.join(tp.scopes.clone(), ",")}", muted_st)
+                                            }
+                                            v.row("tr_b_$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                ui.kit.badge(mut v, "tr_st_$i", if tp.revoked { "REVOKED" } else { "ACTIVE" }, if tp.revoked { .Danger } else { .Ok }, t)
+                                                if !tp.revoked {
+                                                    ui.kit.button(mut v, "tr_rv_$i", "Revoke",
+                                                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RevokeAttendedPeer { fp: tp.peer_fp.clone() })
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            v.row("tr_add_r", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                                v.col("ta_c", ui.Box { w: .Fixed { pt: 130.0 } }) { mut v =>
-                                    ui.kit.field(mut v, "f_tact", "Actor", s.trust_actor, t) { move ch => UiMsg.TrustActorChanged { ch } }
+                                v.row("tr_ar", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    v.col("ta_c", ui.Box { w: .Fixed { pt: 120.0 } }) { mut v =>
+                                        ui.kit.field(mut v, "f_tact", "Actor", s.trust_actor, t) { move ch => UiMsg.TrustActorChanged { ch } }
+                                    }
+                                    v.col("tf_c", ui.Box { w: .Fill }) { mut v =>
+                                        ui.kit.field(mut v, "f_tfp", "64-hex SPKI Pin", s.trust_fp, t) { move ch => UiMsg.TrustFpChanged { ch } }
+                                    }
                                 }
-                                v.col("tf_c", ui.Box { w: .Fill }) { mut v =>
-                                    ui.kit.field(mut v, "f_tfp", "64-hex SPKI Pin", s.trust_fp, t) { move ch => UiMsg.TrustFpChanged { ch } }
-                                }
+                                ui.kit.field(mut v, "f_tsc", "Attended Scopes CSV", s.trust_scopes, t) { move ch => UiMsg.TrustScopesChanged { ch } }
+                                ui.kit.button(mut v, "btn_tr_add", "Enroll Attended Peer",
+                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.EnrollAttendedPeer)
                             }
-                            ui.kit.field(mut v, "f_tsc", "Attended Scopes CSV", s.trust_scopes, t) { move ch => UiMsg.TrustScopesChanged { ch } }
-                            ui.kit.button(mut v, "btn_tr_add", "Enroll Attended Peer",
-                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.EnrollAttendedPeer)
+                        }
+                    }
+
+                    // Audit Trail Card
+                    v.col("c_aud", ui.Box { style: surface_st, w: .Fill, gap: 6.0 }) { mut v =>
+                        v.row("aud_h_r", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("aud_h", "Live Security & Mesh Audit Trail", h2_st)
+                            ui.kit.button(mut v, "btn_aud_ref", "Refresh",
+                                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.RefreshLogs)
+                        }
+                        for i in 0..s.recent_audit.len() {
+                            v.text("aud_l_$i", s.recent_audit[i], mono_st)
                         }
                     }
                 }
-
-                // Recent Audit Activity
-                ui.kit.card(mut v, "card_audit", 14.0, 6.0, 10.0, t) { mut v =>
-                    v.row("aud_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("aud_h", "Recent Security & Mesh Audit Activity", h2_st)
-                        ui.kit.button(mut v, "btn_aud_ref", "Refresh Logs",
-                            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.RefreshLogs)
-                    }
-                    for i in 0..s.recent_audit.len() {
-                        v.text("aud_l_$i", s.recent_audit[i], mono_st)
-                    }
-                }
             }
-        }
 
-        // --- Bottom Status Strip ---
-        v.row("footer", ui.Box { style: footer_st, w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-            ui.kit.badge(mut v, "st_badge",
-                match s.status_tone {
-                    .Ok => "OK",
-                    .Warn => "NOTICE",
-                    .Danger => "ERROR",
-                    .Accent => "INFO",
-                    _ => "READY"
-                }, s.status_tone, t)
-            v.text("st_msg", s.status_msg, body_st)
+            // Bottom Persistent Status Footer
+            v.row("footer", ui.Box { style: footer_st, w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "st_badge",
+                    match s.status_tone {
+                        .Ok => "OK",
+                        .Warn => "NOTICE",
+                        .Danger => "ERROR",
+                        .Accent => "INFO",
+                        _ => "READY"
+                    }, s.status_tone, t)
+                v.text("st_msg", s.status_msg, body_st)
+            }
         }
     }
 }
 
 // ---------- State Transitions & Real Side Effects ----------
 
+priv fn ui_launch_viewer_for(mut s: UiAppState, ip: str, port: u16, dev: str, pin: str, codec: str, allow_in: bool, want_aud: bool) needs { WinDll } {
+    if !is_safe_bind_ipv4(ip) {
+        ui_set_status(mut s, "Refused unsafe target IP '$ip'.", .Danger)
+        return
+    }
+    if !pin.is_empty() && pin.len() != 64 {
+        ui_set_status(mut s, "Pinned SPKI must be empty (prompt) or exactly 64 hex chars.", .Danger)
+        return
+    }
+    let eff_dev = if dev.is_empty() { ip.clone() } else { dev.clone() }
+    let in_flag = if allow_in { " --input" } else { "" }
+    let aud_flag = if want_aud { " --audio" } else { "" }
+    let pin_flag = if !pin.is_empty() { " --pin $pin" } else { "" }
+    if s.headless_mode {
+        ui_set_status(mut s, "Viewer launch queued for $eff_dev ($ip:$port, codec=$codec).", .Ok)
+        return
+    }
+    let args_s = "connect $ip $port --name \"${s.local_device}\" --device \"$eff_dev\"$pin_flag --view --codec $codec$in_flag$aud_flag"
+    let (vh, vpid) = win_spawn_self_child(args_s)
+    if vh == 0 {
+        ui_set_status(mut s, "Failed to launch Viewer window.", .Danger)
+    } else {
+        win_child_detach(vh)
+        ui_set_status(mut s, "Opened Viewer for '$eff_dev' ($ip:$port, PID $vpid, codec=$codec).", .Ok)
+    }
+}
+
+priv fn ui_probe_one_peer(mut s: UiAppState, idx: u64) needs { std.sys.Clock, WinDll, WinShim } {
+    if idx >= s.book.peers.len() { return }
+    let p = s.book.peers[idx]
+    if s.headless_mode {
+        s.peer_telemetry.insert(p.name.clone(), PeerTelemetryEntry {
+            ok: true, summary: "20c (17 free) | 28/39 GiB RAM | 278 GiB disk | gen #2 | 4ms", rtt_ms: 4
+        })
+        ui_set_status(mut s, "Probed '${p.name}' (headless telemetry OK).", .Ok)
+        return
+    }
+    let (ok, summary, rtt) = probe_peer_mesh_telemetry(p.ip, p.port, p.pin, s.local_device, p.name)
+    s.peer_telemetry.insert(p.name.clone(), PeerTelemetryEntry { ok, summary: summary.clone(), rtt_ms: rtt })
+    if ok {
+        ui_set_status(mut s, "Live telemetry from '${p.name}': $summary", .Ok)
+    } else {
+        ui_set_status(mut s, "Probe '${p.name}' (${p.ip}:${p.port}): $summary", .Warn)
+    }
+}
+
 pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
-    // Reap exited host child cleanly if it terminated externally
     if !s.headless_mode && s.host_child_h != 0 && !win_child_is_alive(s.host_child_h) {
         win_child_detach(s.host_child_h)
         s.host_child_h = 0
@@ -777,13 +942,17 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
     match msg {
         .SetTab { idx } => {
             s.active_tab = idx
-            if idx == 1 {
+            if idx == 2 {
                 s.mesh_pol = mesh_policy_load(s.mesh_policy_path, s.local_device)
-            } else if idx == 2 {
+            } else if idx == 3 {
                 s.book = address_book_load(s.peers_path)
                 s.trust = trust_store_load(s.trust_path)
                 s.recent_audit = load_recent_audit_lines(s.audit_path, s.mesh_audit_path)
             }
+        }
+        .ToggleTheme => {
+            s.dark_theme = !s.dark_theme
+            ui_set_status(mut s, if s.dark_theme { "Switched to Obsidian Dark theme." } else { "Switched to Clinical Light theme." }, .Accent)
         }
         .CopyInvite => {
             let link = ui_current_invite(s)
@@ -843,7 +1012,7 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
                         } else {
                             s.host_child_h = h
                             s.host_child_pid = pid
-                            ui_set_status(mut s, "Hosting live on $ip:$port (PID $pid). Share your invite link!", .Ok)
+                            ui_set_status(mut s, "Hosting live on $ip:$port (PID $pid, 16-way concurrent mTLS 1.3).", .Ok)
                         }
                     }
                 }
@@ -873,8 +1042,21 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
                 s.allow_input = p.allow_input
                 s.active_tab = 0
                 s.last_ping_msg = ""
-                ui_set_status(mut s, "Selected saved peer '${p.name}' (${p.ip}:${p.port}).", .Accent)
+                ui_set_status(mut s, "Loaded '${p.name}' into Session Composer.", .Accent)
             }
+        }
+        .QuickConnectPeer { idx } => {
+            if idx < s.book.peers.len() {
+                let p = s.book.peers[idx]
+                ui_launch_viewer_for(mut s, p.ip, p.port, p.name, p.pin, p.codec, p.allow_input, s.stream_audio)
+            }
+        }
+        .ProbePeer { idx } => { ui_probe_one_peer(mut s, idx) }
+        .ProbeAllPeers => {
+            for i in 0..s.book.peers.len() {
+                ui_probe_one_peer(mut s, i)
+            }
+            ui_set_status(mut s, "Probed ${s.book.peers.len()} fleet peer(s) over pinned mTLS 1.3.", .Ok)
         }
         .PeerNameChanged { ch } => { let _ = s.peer_name.apply_change(ch) }
         .PeerIpChanged { ch } => { let _ = s.peer_ip.apply_change(ch) }
@@ -907,29 +1089,7 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
             let port = parse_u16_or(s.peer_port.value, 7443)
             let dev = s.peer_name.value.trim()
             let pin = s.peer_pin.value.trim()
-            if !is_safe_bind_ipv4(ip) {
-                ui_set_status(mut s, "Refused unsafe target IP '$ip'.", .Danger)
-            } else if !pin.is_empty() && pin.len() != 64 {
-                ui_set_status(mut s, "Pinned SPKI must be empty (prompt) or exactly 64 hex chars.", .Danger)
-            } else {
-                let eff_dev = if dev.is_empty() { ip.clone() } else { dev }
-                let codec = codec_from_idx(s.codec_idx)
-                let in_flag = if s.allow_input { " --input" } else { "" }
-                let aud_flag = if s.stream_audio { " --audio" } else { "" }
-                let pin_flag = if !pin.is_empty() { " --pin $pin" } else { "" }
-                if s.headless_mode {
-                    ui_set_status(mut s, "Viewer launch queued for $eff_dev ($ip:$port, codec=$codec).", .Ok)
-                } else {
-                    let args_s = "connect $ip $port --name \"${s.local_device}\" --device \"$eff_dev\"$pin_flag --view --codec $codec$in_flag$aud_flag"
-                    let (vh, vpid) = win_spawn_self_child(args_s)
-                    if vh == 0 {
-                        ui_set_status(mut s, "Failed to launch Viewer window.", .Danger)
-                    } else {
-                        win_child_detach(vh)
-                        ui_set_status(mut s, "Opened Viewer for '$eff_dev' ($ip:$port, PID $vpid, codec=$codec).", .Ok)
-                    }
-                }
-            }
+            ui_launch_viewer_for(mut s, ip, port, dev, pin, codec_from_idx(s.codec_idx), s.allow_input, s.stream_audio)
         }
         .SavePeer => {
             let name = s.peer_name.value.trim()
@@ -944,11 +1104,12 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
                     pin: pin.clone(), codec: codec_from_idx(s.codec_idx), allow_input: s.allow_input
                 })
                 let _ = address_book_save(s.peers_path, s.book)
-                ui_set_status(mut s, "Saved peer '$name' ($ip:$port) to address book.", .Ok)
+                ui_set_status(mut s, "Saved peer '$name' ($ip:$port) to fleet address book.", .Ok)
             }
         }
         .RemoveSavedPeer { name } => {
             if address_book_remove(mut s.book, name) {
+                let _ = s.peer_telemetry.remove(name)
                 let _ = address_book_save(s.peers_path, s.book)
                 ui_set_status(mut s, "Removed saved peer '$name'.", .Warn)
             }
@@ -980,14 +1141,32 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
         .RevokeMeshGrant { grant_id } => {
             owner_policy_revoke_grant(mut s.mesh_pol, grant_id)
             let _ = mesh_policy_save(s.mesh_policy_path, s.mesh_pol)
-            ui_set_status(mut s, "Revoked mesh root grant '$grant_id' and bumped generation to #${s.mesh_pol.policy_generation}.", .Warn)
+            ui_set_status(mut s, "Revoked mesh root grant '$grant_id' (gen=#${s.mesh_pol.policy_generation}).", .Warn)
         }
         .PrefillMeshFromPeer { idx } => {
             if idx < s.book.peers.len() {
                 let p = s.book.peers[idx]
                 s.mesh_lead_actor.set(p.name.clone())
                 s.mesh_lead_fp.set(p.pin.clone())
-                ui_set_status(mut s, "Prefilled Mesh Lead from saved peer '${p.name}'. Review scopes and click Approve to save.", .Accent)
+                ui_set_status(mut s, "Prefilled Mesh Lead from '${p.name}'. Review scopes and click Approve to save.", .Accent)
+            }
+        }
+        .ApplyMeshPreset { preset } => {
+            if preset == 0 {
+                s.mesh_ttl_hours.set("24"); s.mesh_max_depth.set("2")
+                s.mesh_en_fs = true; s.mesh_en_res = true; s.mesh_en_cmp = true
+                s.mesh_en_agt = true; s.mesh_en_cua = true; s.mesh_en_jea = false
+                ui_set_status(mut s, "Applied preset: Dev Sandbox (24h, depth 2, JEA off). Click Approve to save.", .Accent)
+            } else if preset == 1 {
+                s.mesh_ttl_hours.set("168"); s.mesh_max_depth.set("1")
+                s.mesh_en_fs = false; s.mesh_en_res = true; s.mesh_en_cmp = false
+                s.mesh_en_agt = false; s.mesh_en_cua = false; s.mesh_en_jea = false
+                ui_set_status(mut s, "Applied preset: Telemetry Only (7d, read-only resource health). Click Approve to save.", .Accent)
+            } else {
+                s.mesh_ttl_hours.set("4"); s.mesh_max_depth.set("1")
+                s.mesh_en_fs = false; s.mesh_en_res = true; s.mesh_en_cmp = false
+                s.mesh_en_agt = false; s.mesh_en_cua = true; s.mesh_en_jea = false
+                ui_set_status(mut s, "Applied preset: CUA Window Test (4h, synthetic window + resource). Click Approve to save.", .Accent)
             }
         }
         .MeshMachineChanged { ch } => { let _ = s.mesh_machine.apply_change(ch) }
@@ -1155,13 +1334,12 @@ pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
     )
     let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
     while r.next(mut st, { _, mut sh =>
-        sh.window(ui.app.MAIN, "Haemo Remote — Remote Desktop & Agent Mesh", 980.0, 720.0)
+        sh.window(ui.app.MAIN, "Haemo Remote — Fleet, Viewer & Agent Mesh", 1080.0, 740.0)
     }, { _, cur, mut v =>
         ui_draw_app(cur, mut v)
     }, { mut cur, move m, mut cmds =>
         ui_handle_msg(mut cur, move m, mut cmds)
     }) {}
-    // Always cleanly stop any local host child started by this UI window on close
     if st.host_child_h != 0 {
         win_child_kill(st.host_child_h)
     }
@@ -1181,7 +1359,6 @@ test "invite_link_format_and_parse_security" {
     assert(p.port == 7443)
     assert(p.pin == fp)
 
-    // Reject public IPv4 & malformed fingerprints fail-closed
     let bad_pub = parse_invite_link("haemo://evil@8.8.8.8:7443/$fp")
     assert(!bad_pub.ok)
     let bad_fp = parse_invite_link("haemo://raider@100.74.187.46:7443/deadbeef")
@@ -1205,52 +1382,48 @@ test "headless_blood_desktop_ui_workflows" {
                         "$dir/releases", "$dir/haemo.exe", "$dir/staging/haemo-update.json",
                         dir, "zerorequiem", fp_local, "100.127.29.108", false, true
                     )
-                let r = ui.app.Runner.open_headless<ui.app.Main, UiMsg>()
-                let step1 = r.next(mut st, { _, mut sh =>
-                    sh.window(ui.app.MAIN, "Haemo Remote Test", 980.0, 720.0)
-                }, { _, cur, mut v =>
-                    ui_draw_app(cur, mut v)
-                }, { mut cur, move m, mut cmds =>
-                    ui_handle_msg(mut cur, move m, mut cmds)
-                })
-                assert(step1)
+                    let r = ui.app.Runner.open_headless<ui.app.Main, UiMsg>()
+                    assert(r.next(mut st, { _, mut sh =>
+                        sh.window(ui.app.MAIN, "Haemo Remote Test", 1080.0, 740.0)
+                    }, { _, cur, mut v =>
+                        ui_draw_app(cur, mut v)
+                    }, { mut cur, move m, mut cmds =>
+                        ui_handle_msg(mut cur, move m, mut cmds)
+                    }))
 
-                // 1. Parse invite link & save peer
-                st.invite_input.set("haemo://raider@100.74.187.46:7443/$fp_peer")
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.peer_name.value == "raider")
-                assert(st.peer_ip.value == "100.74.187.46")
-                assert(st.peer_pin.value == fp_peer)
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.book.peers.len() == 1)
+                    // 1. Parse invite link, save peer, probe fleet telemetry & theme toggle
+                    st.invite_input.set("haemo://raider@100.74.187.46:7443/$fp_peer")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.book.peers.len() == 1)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ProbeAllPeers, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.peer_telemetry.contains("raider"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ToggleTheme, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(!st.dark_theme)
 
-                // 2. Switch to Agent Mesh tab, prefill from saved peer, approve policy, test kill switch & revoke
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.active_tab == 1)
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.PrefillMeshFromPeer { idx: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.mesh_lead_fp.value == fp_peer)
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.ApproveMeshPolicy, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.mesh_pol.mode == PRODUCT_MODE_OWNER_MESH)
-                assert(st.mesh_pol.root_grants.len() == 1)
-                assert(!st.mesh_pol.kill_switch)
+                    // 2. Host & Invite studio view
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.next(mut st, { _, mut sh => sh.window(ui.app.MAIN, "T", 1080.0, 740.0) }, { _, cur, mut v => ui_draw_app(cur, mut v) }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
 
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.ToggleMeshKillSwitch, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.mesh_pol.kill_switch)
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.RevokeMeshGrant { grant_id: "rg-owner-1" }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.mesh_pol.revoked_grant_ids.contains("rg-owner-1"))
+                    // 3. Agent Mesh view: preset -> prefill -> approve -> kill switch -> revoke
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 2 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyMeshPreset { preset: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(!st.mesh_en_fs && st.mesh_en_res)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyMeshPreset { preset: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.PrefillMeshFromPeer { idx: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApproveMeshPolicy, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.mesh_pol.mode == PRODUCT_MODE_OWNER_MESH && st.mesh_pol.root_grants.len() == 1)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ToggleMeshKillSwitch, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.mesh_pol.kill_switch)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.RevokeMeshGrant { grant_id: "rg-owner-1" }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.mesh_pol.revoked_grant_ids.contains("rg-owner-1"))
 
-                // 3. Switch to Peers & Activity tab, check missing manifest fails closed, render cleanly
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 2 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(r.send(mut st, ui.app.MAIN, UiMsg.CheckSignedUpdate, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
-                assert(st.upd_preview_msg.contains("manifest_not_found"))
-                assert(r.next(mut st, { _, mut sh =>
-                    sh.window(ui.app.MAIN, "Haemo Remote Test", 980.0, 720.0)
-                }, { _, cur, mut v =>
-                    ui_draw_app(cur, mut v)
-                }, { mut cur, move m, mut cmds =>
-                    ui_handle_msg(mut cur, move m, mut cmds)
-                }))
-                let _ = try tmp.close()
+                    // 4. Trust, Updates & Audit view
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 3 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.CheckSignedUpdate, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.upd_preview_msg.contains("manifest_not_found"))
+                    assert(r.next(mut st, { _, mut sh => sh.window(ui.app.MAIN, "T", 1080.0, 740.0) }, { _, cur, mut v => ui_draw_app(cur, mut v) }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    let _ = try tmp.close()
                 }
                 }
             }

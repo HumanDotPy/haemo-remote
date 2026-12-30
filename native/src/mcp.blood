@@ -95,6 +95,7 @@ priv fn mcp_write_tool_result(id_raw: str, res_json: str) needs { std.sys.Stdio 
 pub struct RemotePeerPool {
     pub peers_path: str
     pub client_name: str
+    pub delegation_file: str
     pub id_handle: u64
     pub conns: Map<str, u64>
 }
@@ -103,6 +104,7 @@ pub fn peer_pool_new(peers_path: str, client_name: str) -> RemotePeerPool {
     RemotePeerPool {
         peers_path: peers_path.clone(),
         client_name: client_name.clone(),
+        delegation_file: "",
         id_handle: 0,
         conns: Map.new<str, u64>()
     }
@@ -207,6 +209,43 @@ pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, arg
         pool.conns.insert(machine.clone(), tls)
     }
 
+    // When a per-subagent CNG-signed delegation file is configured, route over CHAN_MESH with the attenuated chain!
+    if !pool.delegation_file.is_empty() {
+        let dtxt = std.sys.Fs.read_text(pool.delegation_file) catch {
+            std.sys.IoError { .. } => return "{\"ok\":false,\"error\":\"delegation_read_failed\"}",
+            std.Malformed { .. } => return "{\"ok\":false,\"error\":\"delegation_malformed\"}"
+        }
+        let link = std.json.decode<DelegatedLink>(dtxt) catch {
+            std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"delegation_invalid_json\"}"
+        }
+        let act_name = if tool.starts_with("cua.") { tool[4..tool.len()].clone() } else { tool.clone() }
+        let res_win = if !link.scopes.is_empty() && !link.scopes[0].resources.is_empty() {
+            link.scopes[0].resources[0].clone()
+        } else { "window:Haemo Synthetic Target" }
+        let menv = MeshWireRequest {
+            contract_version: MESH_CONTRACT_VERSION,
+            request_id: "mcp-del-${std.perf.now_ns()}",
+            machine: machine.clone(),
+            service: "cua",
+            resource: res_win,
+            action: act_name,
+            root_grant_id: link.parent_grant_id.clone(),
+            presenter_actor: link.subject_actor.clone(),
+            chain: [link],
+            payload: args_txt.clone()
+        }
+        if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(menv))) {
+            peer_pool_close_one(mut pool, machine)
+            return "{\"ok\":false,\"error\":\"disconnected\",\"detail\":\"remote connection closed during delegated send\"}"
+        }
+        let mresp = tls_recv_frame(tls)
+        if !mresp.ok || mresp.kind == KIND_REVOKE {
+            peer_pool_close_one(mut pool, machine)
+            return "{\"ok\":false,\"error\":\"revoked\",\"detail\":\"remote host revoked or closed delegated session\"}"
+        }
+        return std.text.from_utf8(mresp.payload) catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"bad_response\"}" }
+    }
+
     let env = "{\"method\":\"${json_escape_str(tool)}\",\"params\":$args_txt}"
     if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str(env)) {
         peer_pool_close_one(mut pool, machine)
@@ -235,7 +274,12 @@ priv fn inject_enrolled_machines(disc_json: str, enrolled_json: str) -> str {
 }
 
 pub fn run_mcp_stdio(mut eng: HostEngine, peers_path: str, client_name: str) needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+    run_mcp_stdio_ex(mut eng, peers_path, client_name, "")
+}
+
+pub fn run_mcp_stdio_ex(mut eng: HostEngine, peers_path: str, client_name: str, delegation_file: str) needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
     let pool = peer_pool_new(peers_path.clone(), client_name.clone())
+    pool.delegation_file = delegation_file.clone()
     let in_buf = std.bytes.Bytes.new()
     let stage: u32 = 0 // 0=init, 1=initialized_wait, 2=ready
 
@@ -272,7 +316,7 @@ pub fn run_mcp_stdio(mut eng: HostEngine, peers_path: str, client_name: str) nee
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.1.0-alpha.10\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.2.0-alpha.1\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {
@@ -396,7 +440,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.1.0-alpha.10\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.2.0-alpha.1\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {
