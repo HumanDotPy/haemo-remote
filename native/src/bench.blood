@@ -399,7 +399,7 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
 
     // 4. Semantic Action Latency vs Window Capture + Cursor/Foreground Invariance
     out.push_str("\n[4] Semantic UIA Action vs Isolated Window Capture (Real Standard-User Target Window)\n")
-    let synth = WinShim.synth_open()
+    let synth = sandbox_open()
     if synth != 0 {
         let hwnd = WinShim.synth_hwnd(synth)
         WinDll.sleep_ms(50)
@@ -456,7 +456,7 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
     let schema_json = mcp_tools_list_json()
     let cua_schema_only = cua_mcp_tools_json_fragment()
     out.push_str("  Agent-Facing MCP Schema Size: total(17 tools)=${schema_json.len()} B, cua_only(5 tools)=${cua_schema_only.len()} B\n")
-    let synth_c = WinShim.synth_open()
+    let synth_c = sandbox_open()
     if synth_c != 0 {
         let hwnd_c = WinShim.synth_hwnd(synth_c)
         WinDll.sleep_ms(60)

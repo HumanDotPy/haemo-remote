@@ -159,11 +159,18 @@ priv fn sight_view(s: UiAppState, mut v: ui.View<UiMsg>) {
                     let y = box.top.to_f32() * scale
                     let r = box.right.to_f32() * scale
                     let b = box.bottom.to_f32() * scale
-                    let pen = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(if box.focused { 0x10B981 } else { 0x0284C7 }, 1.0) }
-                    c.line(ui.canvas.Pt { x, y }, ui.canvas.Pt { x: r, y }, pen)
-                    c.line(ui.canvas.Pt { x: r, y }, ui.canvas.Pt { x: r, y: b }, pen)
-                    c.line(ui.canvas.Pt { x: r, y: b }, ui.canvas.Pt { x, y: b }, pen)
-                    c.line(ui.canvas.Pt { x, y: b }, ui.canvas.Pt { x, y }, pen)
+                    let pen = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.from_rgb(if box.focused { 0x10B981 } else { 0x38BDF8 }, 1.0) }
+                    let dx = if r - x < 16.0 { (r - x) * 0.4 } else { 7.0 }
+                    let dy = if b - y < 16.0 { (b - y) * 0.4 } else { 7.0 }
+                    for corner in 0..4 {
+                        let left = corner % 2 == 0
+                        let top = corner < 2
+                        let px = if left { x } else { r }
+                        let py = if top { y } else { b }
+                        let origin = ui.canvas.Pt { x: px, y: py }
+                        c.line(origin, ui.canvas.Pt { x: if left { px + dx } else { px - dx }, y: py }, pen)
+                        c.line(origin, ui.canvas.Pt { x: px, y: if top { py + dy } else { py - dy } }, pen)
+                    }
                 }
             })
         }

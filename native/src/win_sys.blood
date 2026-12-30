@@ -244,7 +244,7 @@ pub shareable extern service WinShim {
     fn h264_dec_present_bgra(h: u64, bgra: [u8], w: i32, h_px: i32) -> i32 = "haemo_h264_dec_present_bgra";
     fn h264_dec_close(h: u64) = "haemo_h264_dec_close";
 
-    fn synth_open() -> u64 = "haemo_synth_target_open";
+    fn synth_open(parts: [SandboxPart], labels: [u16]) -> u64 = "haemo_synth_target_open";
     fn synth_hwnd(h: u64) -> u64 = "haemo_synth_target_hwnd";
     fn synth_invokes(h: u64) -> i32 = "haemo_synth_target_invokes";
     fn synth_checked(h: u64) -> i32 = "haemo_synth_target_checked";

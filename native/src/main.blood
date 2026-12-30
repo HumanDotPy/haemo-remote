@@ -73,7 +73,7 @@ priv fn sync_mesh_cua_grant_windows(mut eng: HostEngine, mpol: OwnerPolicy, peer
                     allow_synth = true
                     let (wh, _) = find_window_by_title_substr(sub)
                     if wh == 0 {
-                        if mesh_synth_h == 0 { mesh_synth_h = WinShim.synth_open() }
+                        if mesh_synth_h == 0 { mesh_synth_h = sandbox_open() }
                         wh = if mesh_synth_h != 0 { WinShim.synth_hwnd(mesh_synth_h) } else { 0 }
                     }
                     if wh != 0 {
@@ -580,7 +580,7 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
         std.sys.Stdio.eprintln("error: failed to bind $bind_ip:$port")
         return 1
     }
-    let synth_h: u64 = if demo_target { WinShim.synth_open() } else { 0 }
+    let synth_h: u64 = if demo_target { sandbox_open() } else { 0 }
     let synth_hwnd: u64 = if synth_h != 0 { WinShim.synth_hwnd(synth_h) } else { 0 }
     print_out("haemo-host listening on $bind_ip:$bound_port (mTLS 1.3 concurrent, device=$device_name)\n")
     print_out("host_fingerprint=$host_fp\n")
@@ -1216,7 +1216,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
     else { failed += 1; print_out("[FAIL] 2. mTLS 1.3 integration (proto=$tls_proto open=$r_open_s dup=$r_dup_s rev=$r_rev_s)\n") }
 
     // Test 3: Real Standard-User Target Window — Isolated Window Capture, UIA Tree + Password Redaction, Background Invoke/Toggle + Cursor & Foreground Invariance!
-    let synth = WinShim.synth_open()
+    let synth = sandbox_open()
     let t3_ok = false
     if synth != 0 {
         let hwnd = WinShim.synth_hwnd(synth)
@@ -1234,7 +1234,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
         let tree_res = engine_dispatch(mut eng, "tree.read", std.bytes.of_str("{\"version\":\"1\",\"id\":\"w2\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"target_win\"}}"), std.perf.now_ns())
         let pwd_redacted = tree_res.contains("[REDACTED]") && !tree_res.contains("TopSecretPassword123!")
 
-        // Background control.act (invoke Submit + toggle EnableSync) -> verify cursor & foreground HWND unchanged!
+        // Background control.act (invoke Submit + toggle Enable sync) -> verify cursor & foreground HWND unchanged!
         let fg0 = get_foreground_hwnd()
         let (cx0, cy0) = get_cursor_xy()
         let rev = eng.tree_revision
@@ -1381,7 +1381,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
 
     // Test 7: Remote mTLS 1.3 Window/UIA Computer-Use, Scope Isolation, Password Redaction & Live Window Revocation!
     let t7_ok = false
-    let synth7 = WinShim.synth_open()
+    let synth7 = sandbox_open()
     let id_h7 = WinShim.identity_create(std.bytes.of_str("uia-host"), 0)
     let id_c7 = WinShim.identity_create(std.bytes.of_str("uia-cli"), 0)
     let (ls7, port7) = tcp_listen_loopback(0)
@@ -1671,7 +1671,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
 
     // Test 11: Resident Blood-Native CUA (Discover, Observe Tree+PNG+Diff+Redaction, Bg Act+Verify, SetValue, Foreground Lease Gate & Remote mTLS 1.3 Parity)
     let t11_ok = false
-    let synth11 = WinShim.synth_open()
+    let synth11 = sandbox_open()
     let id_h11 = WinShim.identity_create(std.bytes.of_str("cua-host"), 0)
     let id_c11 = WinShim.identity_create(std.bytes.of_str("cua-cli"), 0)
     let (ls11, port11) = tcp_listen_loopback(0)
@@ -1803,7 +1803,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
     let t12_ok = false
     let id_h12 = WinShim.identity_create(std.bytes.of_str("cua12-host"), 0)
     let (ls12, p12) = tcp_listen_loopback(0)
-    let synth12 = WinShim.synth_open()
+    let synth12 = sandbox_open()
     let sh12 = if synth12 != 0 { WinShim.synth_hwnd(synth12) } else { 0 }
     if id_h12 != 0 && ls12 != 0 && sh12 != 0 {
         let hfp12 = identity_fp_str(id_h12)
@@ -1961,7 +1961,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
     let id_lead14 = WinShim.identity_create(std.bytes.of_str("mesh14-lead"), 0)
     let id_sub14 = WinShim.identity_create(std.bytes.of_str("mesh14-sub"), 0)
     let (ls14, p14) = tcp_listen_loopback(0)
-    let synth14 = WinShim.synth_open()
+    let synth14 = sandbox_open()
     let sh14 = if synth14 != 0 { WinShim.synth_hwnd(synth14) } else { 0 }
     if id_h14 != 0 && id_lead14 != 0 && id_sub14 != 0 && ls14 != 0 && sh14 != 0 {
         let fp_lead14 = identity_fp_str(id_lead14)
@@ -2801,7 +2801,7 @@ pub fn main() -> u8 {
                             else if args[i] == "--delegation-file" && i + 1 < args.len() { deleg_p = args[i + 1].clone(); i += 2 }
                             else { i += 1 }
                         }
-                        let synth_h: u64 = if demo_t { WinShim.synth_open() } else { 0 }
+                        let synth_h: u64 = if demo_t { sandbox_open() } else { 0 }
                         if synth_h != 0 { WinDll.sleep_ms(60) }
                         let eng = host_engine_new("local", "local-stdio", "mcp-client", "", synth)
                         eng.allow_all_windows = allow_all_w

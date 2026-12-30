@@ -634,81 +634,227 @@ void haemo_viewer_close(uint64_t h) {
 #define ID_SYNTH_NOTE   5004
 #define ID_SYNTH_STATUS 5005
 
+#define ID_SYNTH_CLOSE 5006
+typedef struct SandboxPart {
+    int32_t id, x, y, w, h, radius;
+    uint32_t fill, ink;
+    int32_t font, weight;
+    uint32_t text;
+} SandboxPart;
+
 typedef struct HaemoSynthTarget {
-    HWND hwnd; HWND h_status; HANDLE thread; HANDLE ready_evt;
-    volatile LONG invoke_count; volatile LONG check_state;
+    HWND hwnd, h_status;
+    HANDLE thread, ready_evt;
+    volatile LONG invoke_count, check_state, refs, closing;
+    SandboxPart parts[32];
+    size_t count;
+    wchar_t text[512], *labels[32];
+    HFONT fonts[32];
+    HBRUSH brushes[32];
+    HICON icon;
 } HaemoSynthTarget;
 
-static LRESULT CALLBACK synth_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    HaemoSynthTarget *t = (HaemoSynthTarget *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    switch (msg) {
-        case WM_CREATE: {
-            t = (HaemoSynthTarget *)((CREATESTRUCTW *)lp)->lpCreateParams;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)t);
-            CreateWindowExW(0, L"BUTTON", L"Submit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                            20, 16, 120, 30, hwnd, (HMENU)(uintptr_t)ID_SYNTH_SUBMIT, NULL, NULL);
-            CreateWindowExW(0, L"BUTTON", L"EnableSync", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                            20, 54, 160, 26, hwnd, (HMENU)(uintptr_t)ID_SYNTH_CHECK, NULL, NULL);
-            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"TopSecretPassword123!",
-                            WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
-                            20, 88, 240, 24, hwnd, (HMENU)(uintptr_t)ID_SYNTH_PWD, NULL, NULL);
-            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"initial-note",
-                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                            20, 120, 240, 24, hwnd, (HMENU)(uintptr_t)ID_SYNTH_NOTE, NULL, NULL);
-            t->h_status = CreateWindowExW(0, L"STATIC", L"Ready",
-                            WS_CHILD | WS_VISIBLE | SS_LEFT,
-                            160, 20, 200, 24, hwnd, (HMENU)(uintptr_t)ID_SYNTH_STATUS, NULL, NULL);
-            return 0;
-        }
-        case WM_COMMAND:
-            if (LOWORD(wp) == ID_SYNTH_SUBMIT && t) {
-                LONG cnt = InterlockedIncrement(&t->invoke_count);
-                wchar_t st[64]; swprintf(st, 64, L"Submitted %ld", cnt);
-                if (t->h_status) SetWindowTextW(t->h_status, st);
-            } else if (LOWORD(wp) == ID_SYNTH_CHECK && t) {
-                LRESULT st = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0);
-                InterlockedExchange(&t->check_state, (LONG)(st == BST_CHECKED ? 1 : 0));
-            }
-            return 0;
-        case WM_PAINT: {
-            PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
-            RECT r = { 20, 148, 360, 240 };
-            HBRUSH br = CreateSolidBrush(RGB(28, 72, 128));
-            FillRect(hdc, &r, br); DeleteObject(br);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        case WM_CLOSE: DestroyWindow(hwnd); return 0;
-        case WM_DESTROY: PostQuitMessage(0); return 0;
+static COLORREF synth_color(uint32_t rgb) {
+    return RGB(rgb >> 16, (rgb >> 8) & 255, rgb & 255);
+}
+
+static void synth_rect(HDC dc, RECT r, int radius, COLORREF color) {
+    HGDIOBJ old = SelectObject(dc, GetStockObject(DC_BRUSH));
+    HGDIOBJ pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, color);
+    if (radius) RoundRect(dc, r.left, r.top, r.right, r.bottom, radius*2, radius*2);
+    else FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    SelectObject(dc, pen);
+    SelectObject(dc, old);
+}
+
+// Paint the native BUTTON without changing its control type, accessibility
+// provider or message handling. PrintWindow must see the same pixels as the user.
+static LRESULT CALLBACK synth_button(HWND child, UINT msg, WPARAM wp, LPARAM lp) {
+    WNDPROC original = (WNDPROC)GetWindowLongPtrW(child, GWLP_USERDATA);
+    if (msg != WM_PRINTCLIENT && msg != WM_PAINT) {
+        LRESULT result = CallWindowProcW(original, child, msg, wp, lp);
+        if (msg == BM_SETCHECK || msg == BM_SETSTATE || msg == WM_ENABLE) InvalidateRect(child, NULL, FALSE);
+        return result;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    HaemoSynthTarget *t = (HaemoSynthTarget *)GetWindowLongPtrW(GetParent(child), GWLP_USERDATA);
+    PAINTSTRUCT ps;
+    HDC dc = wp ? (HDC)wp : BeginPaint(child, &ps);
+    int saved = SaveDC(dc);
+    RECT r;
+    GetClientRect(child, &r);
+    FillRect(dc, &r, t->brushes[1]);
+    for (size_t i=0; i<t->count; ++i) {
+        SandboxPart *p = &t->parts[i];
+        if (p->id != GetDlgCtrlID(child)) continue;
+        int check = p->id == ID_SYNTH_CHECK;
+        int down = (SendMessageW(child, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0;
+        synth_rect(dc, r, p->radius, down ? RGB(136,19,55) : synth_color(p->fill));
+        if (check) {
+            int on = SendMessageW(child, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            synth_rect(dc, (RECT){0,7,38,29}, 11, on ? RGB(2,132,199) : RGB(58,72,93));
+            int x = on ? 19 : 3;
+            synth_rect(dc, (RECT){x,10,x+16,26}, 8, RGB(248,250,252));
+            r.left += 48;
+        }
+        SelectObject(dc, t->fonts[i]);
+        SetTextColor(dc, synth_color(p->ink));
+        SetBkMode(dc, TRANSPARENT);
+        if (check) TextOutW(dc, r.left, 8, t->labels[p->text], lstrlenW(t->labels[p->text]));
+        else DrawTextW(dc, t->labels[p->text], -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        break;
+    }
+    RestoreDC(dc, saved);
+    if (!wp) EndPaint(child, &ps);
+    return 0;
+}
+
+static LRESULT CALLBACK synth_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        t = ((CREATESTRUCTW *)lp)->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)t);
+        t->icon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, 40, 40, LR_SHARED);
+        for (size_t i=0; i<t->count; ++i) {
+            SandboxPart *p = &t->parts[i];
+            t->brushes[i] = CreateSolidBrush(synth_color(p->fill));
+            if (p->text)
+                t->fonts[i] = CreateFontW(-p->font,0,0,0,p->weight,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+            if (p->id <= 0) continue;
+            DWORD flags = WS_CHILD | WS_VISIBLE;
+            const wchar_t *cls = L"BUTTON";
+            if (p->id == ID_SYNTH_STATUS) { cls = L"STATIC"; flags |= SS_CENTER | SS_CENTERIMAGE; }
+            else if (p->id == ID_SYNTH_NOTE || p->id == ID_SYNTH_PWD) {
+                cls = L"EDIT";
+                flags |= WS_TABSTOP | ES_AUTOHSCROLL | (p->id == ID_SYNTH_PWD ? ES_PASSWORD : 0);
+            } else flags |= WS_TABSTOP | (p->id == ID_SYNTH_CHECK ? BS_AUTOCHECKBOX : BS_PUSHBUTTON);
+            HWND child = CreateWindowExW(0, cls, t->labels[p->text], flags, p->x,p->y,p->w,p->h,
+                                         hwnd,(HMENU)(uintptr_t)p->id,NULL,NULL);
+            if (!child) return -1;
+            SendMessageW(child, WM_SETFONT, (WPARAM)t->fonts[i], FALSE);
+            if (p->id == ID_SYNTH_STATUS) t->h_status = child;
+            if (p->id == ID_SYNTH_PWD) SendMessageW(child, EM_SETPASSWORDCHAR, 0x2022, 0);
+            if (p->id == ID_SYNTH_CHECK || p->id == ID_SYNTH_SUBMIT || p->id == ID_SYNTH_CLOSE) {
+                SetWindowLongPtrW(child, GWLP_USERDATA, GetWindowLongPtrW(child, GWLP_WNDPROC));
+                SetWindowLongPtrW(child, GWLP_WNDPROC, (LONG_PTR)synth_button);
+            }
+        }
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+        if (t) for (size_t i=0; i<t->count; ++i) {
+            SandboxPart *p = &t->parts[i];
+            if (p->id != GetDlgCtrlID((HWND)lp)) continue;
+            SetBkColor((HDC)wp, synth_color(p->fill));
+            SetTextColor((HDC)wp, synth_color(p->ink));
+            return (LRESULT)t->brushes[i];
+        }
+        break;
+    case WM_COMMAND:
+        if (HIWORD(wp) != BN_CLICKED || !t) return 0;
+        if (LOWORD(wp) == ID_SYNTH_SUBMIT) {
+            wchar_t st[64];
+            swprintf(st, 64, L"Submitted %ld", InterlockedIncrement(&t->invoke_count));
+            SetWindowTextW(t->h_status, st);
+        } else if (LOWORD(wp) == ID_SYNTH_CHECK) {
+            InterlockedExchange(&t->check_state, SendMessageW((HWND)lp,BM_GETCHECK,0,0) == BST_CHECKED);
+        } else if (LOWORD(wp) == ID_SYNTH_CLOSE) PostMessageW(hwnd,WM_CLOSE,0,0);
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (HIWORD(lp) < 74) SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, GetMessagePos());
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PRINTCLIENT:
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = wp ? (HDC)wp : BeginPaint(hwnd, &ps);
+        int saved = SaveDC(dc);
+        SetBkMode(dc, TRANSPARENT);
+        for (size_t i=0; i<t->count; ++i) {
+            SandboxPart *p = &t->parts[i];
+            if (p->id > 0) continue;
+            RECT r = {p->x,p->y,p->x+p->w,p->y+p->h};
+            synth_rect(dc,r,p->radius,synth_color(p->fill));
+            if (p->id < 0 && t->icon) DrawIconEx(dc,p->x,p->y,t->icon,p->w,p->h,0,NULL,DI_NORMAL);
+            if (p->text) {
+                SelectObject(dc,t->fonts[i]);
+                SetTextColor(dc,synth_color(p->ink));
+                DrawTextW(dc,t->labels[p->text],-1,&r,DT_SINGLELINE|DT_VCENTER|DT_LEFT);
+            }
+        }
+        RestoreDC(dc,saved);
+        if (!wp) EndPaint(hwnd,&ps);
+        return 0;
+    }
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: if (t) t->hwnd = NULL; PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+static void synth_release(HaemoSynthTarget *t) {
+    if (InterlockedDecrement(&t->refs) == 0) {
+        CloseHandle(t->ready_evt);
+        free(t);
+    }
 }
 
 static DWORD WINAPI synth_thread(LPVOID p) {
-    HaemoSynthTarget *t = (HaemoSynthTarget *)p;
+    HaemoSynthTarget *t = p;
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = synth_proc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = L"HaemoSynthTargetClass";
     RegisterClassExW(&wc);
     t->hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Haemo Synthetic Target",
-                              WS_OVERLAPPEDWINDOW, 60, 60, 420, 300, NULL, NULL, wc.hInstance, t);
-    ShowWindow(t->hwnd, SW_SHOWNOACTIVATE);
-    UpdateWindow(t->hwnd);
+                             WS_POPUP | WS_CLIPCHILDREN, 60, 60, t->parts[0].w, t->parts[0].h,
+                             NULL, NULL, wc.hInstance, t);
+    if (t->hwnd) {
+        ShowWindow(t->hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(t->hwnd);
+    }
     SetEvent(t->ready_evt);
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    if (t->hwnd && InterlockedCompareExchange(&t->closing,0,0)) DestroyWindow(t->hwnd);
+    while (t->hwnd && GetMessageW(&msg,NULL,0,0)>0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    for (size_t i=0; i<t->count; ++i) {
+        if (t->fonts[i]) DeleteObject(t->fonts[i]);
+        DeleteObject(t->brushes[i]);
+    }
+    synth_release(t);
     return 0;
 }
 
-uint64_t haemo_synth_target_open(void) {
-    HaemoSynthTarget *t = (HaemoSynthTarget *)calloc(1, sizeof(HaemoSynthTarget));
+uint64_t haemo_synth_target_open(const SandboxPart *parts, size_t count, const wchar_t *labels, size_t len) {
+    if (!parts || count<2 || count>32 || !labels || !len || len>512 || labels[len-1]) return 0;
+    HaemoSynthTarget *t = calloc(1,sizeof(*t));
     if (!t) return 0;
-    t->ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
-    t->thread = CreateThread(NULL, 0, synth_thread, t, 0, NULL);
-    if (t->thread) WaitForSingleObject(t->ready_evt, 2000);
+    memcpy(t->parts,parts,count*sizeof(*parts));
+    t->count = count;
+    memcpy(t->text,labels,len*sizeof(*labels));
+    size_t n = 1;
+    t->labels[n] = t->text;
+    for (size_t i=0; i<len; ++i) if (t->text[i] == L'|') {
+        if (n+1 >= 32) { free(t); return 0; }
+        t->text[i] = 0;
+        t->labels[++n] = &t->text[i+1];
+    }
+    for (size_t i=0; i<count; ++i) if (parts[i].text > n) { free(t); return 0; }
+    t->ready_evt = CreateEventW(NULL,TRUE,FALSE,NULL);
+    if (!t->ready_evt) { free(t); return 0; }
+    t->refs = 2;
+    t->thread = CreateThread(NULL,0,synth_thread,t,0,NULL);
+    if (!t->thread) { CloseHandle(t->ready_evt); free(t); return 0; }
+    if (WaitForSingleObject(t->ready_evt,2000) != WAIT_OBJECT_0 || !t->hwnd) {
+        InterlockedExchange(&t->closing,1);
+        if (t->hwnd) PostMessageW(t->hwnd,WM_CLOSE,0,0);
+        CloseHandle(t->thread);
+        synth_release(t);
+        return 0;
+    }
     return (uint64_t)(uintptr_t)t;
 }
 uint64_t haemo_synth_target_hwnd(uint64_t h) {
@@ -728,8 +874,7 @@ void haemo_synth_target_close(uint64_t h) {
     if (!t) return;
     if (t->hwnd && IsWindow(t->hwnd)) PostMessageW(t->hwnd, WM_CLOSE, 0, 0);
     if (t->thread) { WaitForSingleObject(t->thread, 2000); CloseHandle(t->thread); }
-    if (t->ready_evt) CloseHandle(t->ready_evt);
-    free(t);
+    synth_release(t);
 }
 
 // Accessible Win32 Host/Connect Launcher Dialog (when haemo.exe is double-clicked with no CLI args)
