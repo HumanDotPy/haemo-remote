@@ -36,6 +36,7 @@ priv fn handle(mut s: Server, catalog: std.json.Value, line: str, version: str) 
         return problem("null", -32600, "Invalid Request")
     }
     let .Some(token) = request.get_view("id") else {
+        if method == "notifications/haemo/revoke" { s.demo.revoke() }
         if s.stage == 1 && method == "notifications/initialized" { s.stage = 2 }
         return ""
     }
