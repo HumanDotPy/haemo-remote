@@ -203,8 +203,7 @@ priv fn handle_one_host_connection(
     let banner: u64 = if !is_enrolled && !mesh_mode_on {
         WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
     } else { 0 }
-    eng.banner_handle = banner
-    eng.require_banner = banner != 0
+    eng.banner = if is_enrolled || mesh_mode_on { BannerPolicy.MeshOnly } else { BannerPolicy.Attended { handle: banner } }
     eng.yield_local_ms = 250
     let win_poll_out: Vec<u64> = [0]
 
@@ -232,10 +231,7 @@ priv fn handle_one_host_connection(
     let mesh_synth_h: u64 = 0
 
     loop () {
-        if eng.require_banner && WinShim.banner_is_revoked(banner) != 0 {
-            file_recv_abort(mut file_rx)
-            let _ = flush_all_inputs(mut eng.input)
-            session_revoke(mut eng.session, "host_stop_button")
+        if !require_visibility(mut eng, true) {
             let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
             break
         }
@@ -257,10 +253,14 @@ priv fn handle_one_host_connection(
             session_revoke(mut eng.session, "peer_closed")
             break
         }
-        if f.channel != CHAN_MESH && banner == 0 {
+        if f.channel != CHAN_MESH && eng.banner is .MeshOnly {
             banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
-            eng.banner_handle = banner
-            eng.require_banner = banner != 0
+            eng.banner = .Attended { handle: banner }
+        }
+        // Receive may have blocked while the user pressed STOP.
+        if !require_visibility(mut eng, f.channel == CHAN_MESH) {
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
+            break
         }
         if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
             let resp = engine_dispatch_envelope(mut eng, f.payload)

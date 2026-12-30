@@ -52,15 +52,7 @@ priv fn cua_ensure_uia(mut eng: HostEngine) -> u64 needs { WinShim } {
 }
 
 priv fn cua_check_banner_and_session(mut eng: HostEngine, req_session: str) -> str needs { std.sys.Fs, WinDll, WinShim } {
-    if eng.require_banner && eng.banner_handle != 0 {
-        if WinShim.banner_is_revoked(eng.banner_handle) != 0 {
-            let _ = flush_all_inputs(mut eng.input)
-            eng.fg_lease_window = ""
-            eng.fg_lease_expires_ns = 0
-            session_revoke(mut eng.session, "host_banner_revoked")
-            return "denied"
-        }
-    }
+    if !require_visibility(mut eng, false) { return "denied" }
     if eng.session.revoked { return "denied" }
     if !eng.session.active {
         // Local stdio MCP auto-opens an authenticated session only if not revoked and no session token demanded

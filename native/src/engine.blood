@@ -5,6 +5,34 @@
 
 namespace haemo;
 
+// Mesh-only authorization ends before the first desktop frame. A zero or
+// invalid attended handle is a denial, never a transition to a local engine.
+@derive(Copy)
+priv enum BannerPolicy {
+    Local
+    MeshOnly
+    Attended { handle: u64 }
+}
+
+priv fn visible_for(policy: BannerPolicy, mesh: bool, revoked: u64 -> bool) -> bool {
+    match policy {
+        .Local => true
+        .MeshOnly => mesh
+        .Attended { handle } => handle != 0 && !revoked(handle)
+    }
+}
+
+priv fn require_visibility(mut eng: HostEngine, mesh: bool) -> bool needs { WinShim, WinDll, std.sys.Fs } {
+    if visible_for(eng.banner, mesh, { h => WinShim.banner_is_revoked(h) != 0 }) { return true }
+    if !eng.session.revoked {
+        let _ = flush_all_inputs(mut eng.input)
+        eng.fg_lease_window = ""
+        eng.fg_lease_expires_ns = 0
+        session_revoke(mut eng.session, "host_banner_unavailable")
+    }
+    false
+}
+
 pub struct HostEngine {
     pub session: SessionState
     pub trust: TrustStore
@@ -15,8 +43,7 @@ pub struct HostEngine {
     pub window_map: Map<str, u64> // Approved logical window handle -> live HWND
     pub active_stream_id: str
     pub active_stream_mon: i32
-    pub banner_handle: u64
-    pub require_banner: bool
+    priv banner: BannerPolicy
     pub yield_local_ms: u32
     pub offer_seq: u64
     pub art_seq: u64
@@ -50,8 +77,7 @@ pub fn host_engine_new(device_name: str, peer_fp: str, actor: str, audit_path: s
         window_map: Map.new<str, u64>(),
         active_stream_id: "",
         active_stream_mon: -1,
-        banner_handle: 0,
-        require_banner: false,
+        banner: .Local,
         yield_local_ms: 0, // Set >0 (e.g. 500) in attended live desktop sessions to yield to human input
         offer_seq: 0,
         art_seq: 0,
@@ -120,14 +146,7 @@ pub fn engine_dispatch(mut eng: HostEngine, method: str, params_json: [u8], rece
         .Err(e) => return err_response_json("", e)
     }
 
-    // Fail closed if visible host status banner was closed/revoked!
-    if eng.require_banner && eng.banner_handle != 0 {
-        if WinShim.banner_is_revoked(eng.banner_handle) != 0 {
-            let _ = flush_all_inputs(mut eng.input)
-            session_revoke(mut eng.session, "host_banner_revoked")
-            return err_response_json(call.id, "denied")
-        }
-    }
+    if !require_visibility(mut eng, false) { return err_response_json(call.id, "denied") }
 
     let now_ns = std.perf.now_ns()
     let gate_err = session_check_and_record_call(mut eng.session, call, received_ns, now_ns)
@@ -372,4 +391,34 @@ pub fn find_json_obj_end(src: [u8], start: u64) -> u64 {
         }
     }
     0
+}
+
+test "only mesh traffic is exempt and attended visibility is checked every frame" {
+    assert visible_for(.MeshOnly, true, { _ => true })
+    assert !visible_for(.MeshOnly, false, { _ => false })
+    assert !visible_for(.Attended { handle: 0 }, true, { _ => false })
+    assert visible_for(.Attended { handle: 12 }, false, { h => h != 12 })
+    assert !visible_for(.Attended { handle: 12 }, false, { _ => true })
+}
+
+test "failed banner denies session.open and CUA before local auto-open" {
+    provide { std.sys.MemFs } {
+        provide { WinDll } {
+            provide { WinShim } {
+                let eng = host_engine_new("demo", "fp", "tester", "/audit", true)
+                eng.banner = .Attended { handle: 0 }
+                eng.fg_lease_window = "shared"
+                session_grant_scopes(mut eng.session, ["connect", "view"])
+                let params = r#"{"version":"1","id":"a1","ttlMs":5000,"args":{"device":"demo"}}"#
+                assert engine_dispatch(mut eng, "session.open", params, std.perf.now_ns()) == err_response_json("a1", "denied")
+                assert eng.session.revoked && !eng.session.active && eng.fg_lease_window.is_empty()
+                assert (std.sys.Fs.read_text("/audit") ?? "").contains("host_banner_unavailable")
+                let cua = host_engine_new("demo", "fp", "tester", "", true)
+                cua.banner = .Attended { handle: 0 }
+                session_grant_scopes(mut cua.session, ["connect"])
+                assert cua_check_banner_and_session(mut cua, "") == "denied"
+                assert cua.session.revoked && !cua.session.active
+            }
+        }
+    }
 }
