@@ -10,6 +10,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include <windows.h>
+#include <commdlg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,18 +266,31 @@ void haemo_ui_banner_stop(uint64_t h) {
     free(b);
 }
 
+#define IDM_SESS_TOGGLE_IN  7001
+#define IDM_SESS_FLUSH_KEYS 7002
+#define IDM_SESS_DISCONNECT 7003
+#define IDM_VIEW_NEXT_MON   7010
+#define IDM_VIEW_FIT_TOGGLE 7011
+#define IDM_CODEC_AUTO      7020
+#define IDM_CODEC_H264      7021
+#define IDM_CODEC_HRM1      7022
+#define IDM_XFER_CLIP_SEND  7030
+#define IDM_XFER_CLIP_GET   7031
+#define IDM_XFER_FILE_SEND  7032
+#define IDM_AUDIO_TOGGLE    7040
+
 typedef struct HaemoViewerEvent {
-    int32_t kind; // 1=move, 2=left_click, 3=right_click, 4=key_down, 5=key_up
-    int32_t a;    // remote x or scan code
-    int32_t b;    // remote y or 0
+    int32_t kind;
+    int32_t a;
+    int32_t b;
 } HaemoViewerEvent;
 
-#define VIEWER_EVT_CAP 64
+#define VIEWER_EVT_CAP 128
 
 typedef struct HaemoViewer {
     HWND hwnd; HANDLE thread; HANDLE ready_evt;
     CRITICAL_SECTION cs;
-    uint8_t *fb; int32_t fb_w, fb_h, fit_mode, gpu_mode;
+    uint8_t *fb; int32_t fb_w, fb_h, rem_w, rem_h, fit_mode, gpu_mode;
     volatile LONG closed;
     wchar_t title[256];
     HaemoViewerEvent evts[VIEWER_EVT_CAP];
@@ -296,19 +310,73 @@ static void viewer_push_evt(HaemoViewer *v, int32_t kind, int32_t a, int32_t b) 
     LeaveCriticalSection(&v->cs);
 }
 
-static void viewer_map_xy(HaemoViewer *v, HWND hwnd, LPARAM lp, int32_t *ox, int32_t *oy) {
-    int32_t mx = (int32_t)(short)LOWORD(lp);
-    int32_t my = (int32_t)(short)HIWORD(lp);
+static void viewer_fit_rect(int32_t cw, int32_t ch, int32_t rw, int32_t rh, int32_t *dx, int32_t *dy, int32_t *dw, int32_t *dh) {
+    if (cw <= 0 || ch <= 0 || rw <= 0 || rh <= 0) { *dx = 0; *dy = 0; *dw = cw; *dh = ch; return; }
+    if ((int64_t)cw * (int64_t)rh > (int64_t)ch * (int64_t)rw) {
+        *dh = ch;
+        *dw = (int32_t)(((int64_t)ch * (int64_t)rw) / (int64_t)rh);
+        *dx = (cw - *dw) / 2;
+        *dy = 0;
+    } else {
+        *dw = cw;
+        *dh = (int32_t)(((int64_t)cw * (int64_t)rh) / (int64_t)rw);
+        *dx = 0;
+        *dy = (ch - *dh) / 2;
+    }
+}
+
+static void viewer_map_xy(HaemoViewer *v, HWND hwnd, int32_t mx, int32_t my, int32_t *ox, int32_t *oy) {
     RECT cr; GetClientRect(hwnd, &cr);
     int32_t cw = cr.right - cr.left, ch = cr.bottom - cr.top;
-    if (v->fit_mode && cw > 0 && ch > 0 && v->fb_w > 0 && v->fb_h > 0) {
-        *ox = (int32_t)(((int64_t)mx * v->fb_w) / cw);
-        *oy = (int32_t)(((int64_t)my * v->fb_h) / ch);
+    int32_t rw = v->rem_w > 0 ? v->rem_w : v->fb_w;
+    int32_t rh = v->rem_h > 0 ? v->rem_h : v->fb_h;
+    if (v->fit_mode && cw > 0 && ch > 0 && rw > 0 && rh > 0) {
+        int32_t dx = 0, dy = 0, dw = cw, dh = ch;
+        viewer_fit_rect(cw, ch, rw, rh, &dx, &dy, &dw, &dh);
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        *ox = (int32_t)(((int64_t)(mx - dx) * rw) / dw);
+        *oy = (int32_t)(((int64_t)(my - dy) * rh) / dh);
     } else {
         *ox = mx; *oy = my;
     }
     if (*ox < 0) *ox = 0;
     if (*oy < 0) *oy = 0;
+    if (rw > 0 && *ox >= rw) *ox = rw - 1;
+    if (rh > 0 && *oy >= rh) *oy = rh - 1;
+}
+
+static HMENU create_viewer_menu(void) {
+    HMENU bar = CreateMenu();
+    HMENU m_sess = CreatePopupMenu();
+    AppendMenuW(m_sess, MF_STRING, IDM_SESS_TOGGLE_IN, L"Toggle Input Control\tF8");
+    AppendMenuW(m_sess, MF_STRING, IDM_SESS_FLUSH_KEYS, L"Release Stuck Keys/Buttons");
+    AppendMenuW(m_sess, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_sess, MF_STRING, IDM_SESS_DISCONNECT, L"Disconnect");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_sess, L"&Session");
+
+    HMENU m_view = CreatePopupMenu();
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_NEXT_MON, L"Next Monitor\tF9");
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_FIT_TOGGLE, L"Toggle Aspect Fit / 1:1\tF11");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_view, L"&View");
+
+    HMENU m_codec = CreatePopupMenu();
+    AppendMenuW(m_codec, MF_STRING, IDM_CODEC_AUTO, L"Hybrid Auto (H.264 + Lossless Text)\tF10");
+    AppendMenuW(m_codec, MF_STRING, IDM_CODEC_H264, L"GPU H.264 (Low Bandwidth)");
+    AppendMenuW(m_codec, MF_STRING, IDM_CODEC_HRM1, L"Lossless HRM1 Tiles");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_codec, L"&Codec");
+
+    HMENU m_xfer = CreatePopupMenu();
+    AppendMenuW(m_xfer, MF_STRING, IDM_XFER_CLIP_SEND, L"Send Local Clipboard\tCtrl+Shift+V");
+    AppendMenuW(m_xfer, MF_STRING, IDM_XFER_CLIP_GET, L"Get Remote Clipboard\tCtrl+Shift+G");
+    AppendMenuW(m_xfer, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_xfer, MF_STRING, IDM_XFER_FILE_SEND, L"Send File...\tCtrl+Shift+F");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_xfer, L"&Transfer");
+
+    HMENU m_aud = CreatePopupMenu();
+    AppendMenuW(m_aud, MF_STRING, IDM_AUDIO_TOGGLE, L"Toggle Remote Audio\tF7");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_aud, L"&Audio");
+    return bar;
 }
 
 static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -317,30 +385,80 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)((CREATESTRUCTW *)lp)->lpCreateParams);
             return 0;
+        case WM_COMMAND:
+            if (!v) return 0;
+            switch (LOWORD(wp)) {
+                case IDM_SESS_TOGGLE_IN: viewer_push_evt(v, 21, 0, 0); break;
+                case IDM_SESS_FLUSH_KEYS: viewer_push_evt(v, 22, 0, 0); break;
+                case IDM_SESS_DISCONNECT: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
+                case IDM_VIEW_NEXT_MON: viewer_push_evt(v, 6, 0, 0); break;
+                case IDM_VIEW_FIT_TOGGLE: v->fit_mode = !v->fit_mode; InvalidateRect(hwnd, NULL, TRUE); break;
+                case IDM_CODEC_AUTO: viewer_push_evt(v, 20, 1, 0); break;
+                case IDM_CODEC_H264: viewer_push_evt(v, 20, 2, 0); break;
+                case IDM_CODEC_HRM1: viewer_push_evt(v, 20, 3, 0); break;
+                case IDM_XFER_CLIP_SEND: viewer_push_evt(v, 23, 0, 0); break;
+                case IDM_XFER_CLIP_GET: viewer_push_evt(v, 24, 0, 0); break;
+                case IDM_XFER_FILE_SEND: viewer_push_evt(v, 25, 0, 0); break;
+                case IDM_AUDIO_TOGGLE: viewer_push_evt(v, 26, 0, 0); break;
+            }
+            return 0;
         case WM_KEYDOWN:
-            if (wp == VK_F11 && v) { v->fit_mode = !v->fit_mode; InvalidateRect(hwnd, NULL, FALSE); }
-            else if (wp == VK_F9 && v) { viewer_push_evt(v, 6, 0, 0); }
-            else if (v) {
+            if (!v) return 0;
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+                if (wp == 'V') { viewer_push_evt(v, 23, 0, 0); return 0; }
+                if (wp == 'G') { viewer_push_evt(v, 24, 0, 0); return 0; }
+                if (wp == 'F') { viewer_push_evt(v, 25, 0, 0); return 0; }
+            }
+            if (wp == VK_F11) { v->fit_mode = !v->fit_mode; InvalidateRect(hwnd, NULL, TRUE); }
+            else if (wp == VK_F10) { viewer_push_evt(v, 20, 0, 0); }
+            else if (wp == VK_F9) { viewer_push_evt(v, 6, 0, 0); }
+            else if (wp == VK_F8) { viewer_push_evt(v, 21, 0, 0); }
+            else if (wp == VK_F7) { viewer_push_evt(v, 26, 0, 0); }
+            else {
                 int32_t sc = (int32_t)((lp >> 16) & 0xFF);
                 if (lp & (1 << 24)) sc |= 0xE000;
                 viewer_push_evt(v, 4, sc, 0);
             }
             return 0;
         case WM_KEYUP:
-            if (v && wp != VK_F11 && wp != VK_F9) {
+            if (v && wp != VK_F11 && wp != VK_F10 && wp != VK_F9 && wp != VK_F8 && wp != VK_F7) {
                 int32_t sc = (int32_t)((lp >> 16) & 0xFF);
                 if (lp & (1 << 24)) sc |= 0xE000;
                 viewer_push_evt(v, 5, sc, 0);
             }
             return 0;
         case WM_LBUTTONDOWN:
-            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, lp, &rx, &ry); viewer_push_evt(v, 2, rx, ry); }
+            if (v) { SetCapture(hwnd); int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, (short)LOWORD(lp), (short)HIWORD(lp), &rx, &ry); viewer_push_evt(v, 2, rx, ry); }
+            return 0;
+        case WM_LBUTTONUP:
+            if (v) { ReleaseCapture(); int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, (short)LOWORD(lp), (short)HIWORD(lp), &rx, &ry); viewer_push_evt(v, 3, rx, ry); }
             return 0;
         case WM_RBUTTONDOWN:
-            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, lp, &rx, &ry); viewer_push_evt(v, 3, rx, ry); }
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, (short)LOWORD(lp), (short)HIWORD(lp), &rx, &ry); viewer_push_evt(v, 7, rx, ry); }
+            return 0;
+        case WM_RBUTTONUP:
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, (short)LOWORD(lp), (short)HIWORD(lp), &rx, &ry); viewer_push_evt(v, 8, rx, ry); }
+            return 0;
+        case WM_MBUTTONDOWN:
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, (short)LOWORD(lp), (short)HIWORD(lp), &rx, &ry); viewer_push_evt(v, 9, rx, ry); }
+            return 0;
+        case WM_MBUTTONUP:
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, (short)LOWORD(lp), (short)HIWORD(lp), &rx, &ry); viewer_push_evt(v, 10, rx, ry); }
             return 0;
         case WM_MOUSEMOVE:
-            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, lp, &rx, &ry); viewer_push_evt(v, 1, rx, ry); }
+            if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, (short)LOWORD(lp), (short)HIWORD(lp), &rx, &ry); viewer_push_evt(v, 1, rx, ry); }
+            return 0;
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+            if (v) {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                ScreenToClient(hwnd, &pt);
+                int32_t rx = 0, ry = 0;
+                viewer_map_xy(v, hwnd, pt.x, pt.y, &rx, &ry);
+                int32_t packed = (rx & 0xFFFF) | ((ry & 0xFFFF) << 16);
+                int32_t delta = (int32_t)(short)HIWORD(wp);
+                viewer_push_evt(v, msg == WM_MOUSEWHEEL ? 11 : 12, packed, delta);
+            }
             return 0;
         case WM_PAINT: {
             if (v && v->gpu_mode) { ValidateRect(hwnd, NULL); return 0; }
@@ -349,14 +467,19 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 EnterCriticalSection(&v->cs);
                 if (v->fb && v->fb_w > 0 && v->fb_h > 0) {
                     RECT cr; GetClientRect(hwnd, &cr);
+                    int32_t cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+                    int32_t dx = 0, dy = 0, dw = v->fb_w, dh = v->fb_h;
+                    if (v->fit_mode) viewer_fit_rect(cw, ch, v->fb_w, v->fb_h, &dx, &dy, &dw, &dh);
+                    if (dx > 0 || dy > 0) {
+                        HBRUSH blk = (HBRUSH)GetStockObject(BLACK_BRUSH);
+                        FillRect(hdc, &cr, blk);
+                    }
                     BITMAPINFO bmi; memset(&bmi, 0, sizeof(bmi));
                     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
                     bmi.bmiHeader.biWidth = v->fb_w; bmi.bmiHeader.biHeight = -v->fb_h;
                     bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
                     SetStretchBltMode(hdc, HALFTONE);
-                    StretchDIBits(hdc, 0, 0, v->fit_mode ? (cr.right - cr.left) : v->fb_w,
-                                  v->fit_mode ? (cr.bottom - cr.top) : v->fb_h,
-                                  0, 0, v->fb_w, v->fb_h, v->fb, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                    StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, v->fb_w, v->fb_h, v->fb, &bmi, DIB_RGB_COLORS, SRCCOPY);
                 }
                 LeaveCriticalSection(&v->cs);
             }
@@ -381,8 +504,9 @@ static DWORD WINAPI viewer_thread(LPVOID p) {
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"HaemoViewerWindowClass";
     RegisterClassExW(&wc);
+    HMENU menu = create_viewer_menu();
     v->hwnd = CreateWindowExW(0, wc.lpszClassName, v->title, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, NULL, NULL, wc.hInstance, v);
+                              CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, NULL, menu, wc.hInstance, v);
     SetEvent(v->ready_evt);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
@@ -434,6 +558,28 @@ uint64_t haemo_viewer_hwnd(uint64_t h) {
 void haemo_viewer_set_gpu_mode(uint64_t h, int32_t enabled) {
     HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
     if (v) v->gpu_mode = enabled ? 1 : 0;
+}
+
+void haemo_viewer_set_remote_dims(uint64_t h, int32_t w, int32_t h_px) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    if (v && w > 0 && h_px > 0) { v->rem_w = w; v->rem_h = h_px; }
+}
+
+// Native Windows File Open dialog (for Transfer -> Send File...)
+int32_t haemo_ui_pick_file_open(uint8_t *out_path, size_t cap) {
+    if (!out_path || cap == 0) return 0;
+    wchar_t wpath[1024] = {0};
+    OPENFILENAMEW ofn; memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = wpath;
+    ofn.nMaxFile = 1023;
+    ofn.lpstrTitle = L"Haemo Remote — Select File to Send";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, (char *)out_path, (int)cap - 1, NULL, NULL);
+    if (n <= 1) return 0;
+    return n - 1;
 }
 
 void haemo_viewer_set_title(uint64_t h, const uint8_t *title, size_t len) {
@@ -672,6 +818,407 @@ int32_t haemo_ui_launcher(const uint8_t *local_fp, size_t fp_len, uint8_t *out_c
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Haemo Remote — Host or Connect",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 490, 300, NULL, NULL, wc.hInstance, &st);
+    if (!hwnd) return 0;
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    if (st.action > 0 && out_cfg && out_cap > 0) {
+        size_t rlen = strlen(st.result);
+        if (rlen > out_cap) rlen = out_cap;
+        memcpy(out_cfg, st.result, rlen);
+    }
+    return st.action;
+}
+
+// ---------- Polished Segoe UI Launcher v2: Address Book + Pairing Code + Trusted Peers Manager ----------
+
+#define ID_V2_COPY_ID  6101
+#define ID_V2_PEERS    6102
+#define ID_V2_SAVE_P   6103
+#define ID_V2_DEL_P    6104
+#define ID_V2_IP       6105
+#define ID_V2_PORT     6106
+#define ID_V2_DEV      6107
+#define ID_V2_PIN      6108
+#define ID_V2_CODEC    6109
+#define ID_V2_INPUT    6110
+#define ID_V2_AUDIO    6111
+#define ID_V2_HOST     6112
+#define ID_V2_CONN     6113
+#define ID_V2_TRUST_BT 6114
+
+#define ID_TM_LIST     6201
+#define ID_TM_FP       6202
+#define ID_TM_ACTOR    6203
+#define ID_TM_SC_IN    6204
+#define ID_TM_SC_WIN   6205
+#define ID_TM_SC_CLIP  6206
+#define ID_TM_SC_FILE  6207
+#define ID_TM_SC_AUD   6208
+#define ID_TM_ENROLL   6209
+#define ID_TM_REVOKE   6210
+#define ID_TM_CLOSE    6211
+
+typedef struct SavedPeerRow {
+    char name[64], ip[64], port[16], pin[80], codec[16];
+    int  allow_in;
+} SavedPeerRow;
+
+typedef struct TrustRow {
+    char actor[64], fp[80], scopes[128];
+    int  revoked;
+} TrustRow;
+
+typedef struct TrustMgrState {
+    TrustRow rows[64];
+    int      count;
+    int32_t  action; // 0=close, 6=enroll, 7=revoke
+    char     result[512];
+    HFONT    font;
+    HWND     h_list, h_fp, h_actor, h_in, h_win, h_clip, h_file, h_aud;
+} TrustMgrState;
+
+static void apply_ui_font(HWND h, HFONT f) {
+    if (h && f) SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
+}
+
+static void set_ctrl_utf8(HWND h, const char *s) {
+    wchar_t w[256];
+    int n = MultiByteToWideChar(CP_UTF8, 0, s ? s : "", -1, w, 255);
+    w[n > 0 ? n - 1 : 0] = 0;
+    SetWindowTextW(h, w);
+}
+
+static void copy_utf8_to_clipboard(HWND hwnd, const char *s) {
+    if (!s || !*s) return;
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    size_t len = strlen(s) + 1;
+    HGLOBAL hm = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (hm) {
+        void *p = GlobalLock(hm);
+        if (p) { memcpy(p, s, len); GlobalUnlock(hm); SetClipboardData(CF_TEXT, hm); }
+    }
+    CloseClipboard();
+}
+
+static LRESULT CALLBACK trust_mgr_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    TrustMgrState *t = (TrustMgrState *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            t = (TrustMgrState *)((CREATESTRUCTW *)lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)t);
+            HWND h;
+            h = CreateWindowExW(0, L"STATIC", L"Enrolled Trusted Peers (trust.json):", WS_CHILD | WS_VISIBLE, 14, 12, 340, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, t->font);
+            t->h_list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL, WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP, 14, 34, 550, 120, hwnd, (HMENU)(uintptr_t)ID_TM_LIST, NULL, NULL); apply_ui_font(t->h_list, t->font);
+            for (int i = 0; i < t->count; i++) {
+                char line[320];
+                snprintf(line, sizeof(line), "%s | %.16s... | %s | [%s]", t->rows[i].actor, t->rows[i].fp, t->rows[i].revoked ? "REVOKED" : "ACTIVE", t->rows[i].scopes);
+                wchar_t wline[320];
+                MultiByteToWideChar(CP_UTF8, 0, line, -1, wline, 319);
+                SendMessageW(t->h_list, LB_ADDSTRING, 0, (LPARAM)wline);
+            }
+            h = CreateWindowExW(0, L"BUTTON", L"Revoke Selected Peer", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 14, 160, 175, 28, hwnd, (HMENU)(uintptr_t)ID_TM_REVOKE, NULL, NULL); apply_ui_font(h, t->font);
+
+            h = CreateWindowExW(0, L"STATIC", L"Enroll New Trusted Peer (64-hex SPKI SHA-256):", WS_CHILD | WS_VISIBLE, 14, 200, 380, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, t->font);
+            t->h_fp = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 14, 222, 550, 24, hwnd, (HMENU)(uintptr_t)ID_TM_FP, NULL, NULL); apply_ui_font(t->h_fp, t->font);
+            h = CreateWindowExW(0, L"STATIC", L"Peer Label:", WS_CHILD | WS_VISIBLE, 14, 254, 80, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, t->font);
+            t->h_actor = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"my-device", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 96, 252, 200, 24, hwnd, (HMENU)(uintptr_t)ID_TM_ACTOR, NULL, NULL); apply_ui_font(t->h_actor, t->font);
+
+            h = CreateWindowExW(0, L"STATIC", L"Granted Scopes (connect + view always included):", WS_CHILD | WS_VISIBLE, 14, 284, 380, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, t->font);
+            t->h_in   = CreateWindowExW(0, L"BUTTON", L"Input Control", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 14, 306, 110, 22, hwnd, (HMENU)(uintptr_t)ID_TM_SC_IN, NULL, NULL); apply_ui_font(t->h_in, t->font);
+            t->h_win  = CreateWindowExW(0, L"BUTTON", L"Window/UIA", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 128, 306, 110, 22, hwnd, (HMENU)(uintptr_t)ID_TM_SC_WIN, NULL, NULL); apply_ui_font(t->h_win, t->font);
+            t->h_clip = CreateWindowExW(0, L"BUTTON", L"Clipboard", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 242, 306, 95, 22, hwnd, (HMENU)(uintptr_t)ID_TM_SC_CLIP, NULL, NULL); apply_ui_font(t->h_clip, t->font);
+            t->h_file = CreateWindowExW(0, L"BUTTON", L"File Transfer", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 342, 306, 110, 22, hwnd, (HMENU)(uintptr_t)ID_TM_SC_FILE, NULL, NULL); apply_ui_font(t->h_file, t->font);
+            t->h_aud  = CreateWindowExW(0, L"BUTTON", L"Audio", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 456, 306, 80, 22, hwnd, (HMENU)(uintptr_t)ID_TM_SC_AUD, NULL, NULL); apply_ui_font(t->h_aud, t->font);
+
+            h = CreateWindowExW(0, L"BUTTON", L"Enroll Peer", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 326, 344, 115, 30, hwnd, (HMENU)(uintptr_t)ID_TM_ENROLL, NULL, NULL); apply_ui_font(h, t->font);
+            h = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 450, 344, 114, 30, hwnd, (HMENU)(uintptr_t)ID_TM_CLOSE, NULL, NULL); apply_ui_font(h, t->font);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (!t) return 0;
+            if (LOWORD(wp) == ID_TM_REVOKE) {
+                LRESULT sel = SendMessageW(t->h_list, LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < t->count) {
+                    t->action = 7;
+                    snprintf(t->result, sizeof(t->result), "%s", t->rows[sel].fp);
+                    DestroyWindow(hwnd);
+                }
+            } else if (LOWORD(wp) == ID_TM_ENROLL) {
+                char fp[80], actor[64], sc[128] = "connect,view";
+                get_ctrl_utf8(t->h_fp, fp, sizeof(fp));
+                get_ctrl_utf8(t->h_actor, actor, sizeof(actor));
+                if (strlen(fp) == 64) {
+                    if (SendMessageW(t->h_in, BM_GETCHECK, 0, 0) == BST_CHECKED) strcat(sc, ",input");
+                    if (SendMessageW(t->h_win, BM_GETCHECK, 0, 0) == BST_CHECKED) strcat(sc, ",window,inspect,semantic");
+                    if (SendMessageW(t->h_clip, BM_GETCHECK, 0, 0) == BST_CHECKED) strcat(sc, ",clipboard");
+                    if (SendMessageW(t->h_file, BM_GETCHECK, 0, 0) == BST_CHECKED) strcat(sc, ",file");
+                    if (SendMessageW(t->h_aud, BM_GETCHECK, 0, 0) == BST_CHECKED) strcat(sc, ",audio");
+                    t->action = 6;
+                    snprintf(t->result, sizeof(t->result), "%s|%s|%s", fp, actor[0] ? actor : "owner", sc);
+                    DestroyWindow(hwnd);
+                } else {
+                    MessageBoxW(hwnd, L"Please enter a valid 64-character hex SPKI SHA-256 fingerprint.", L"Haemo Remote", MB_OK | MB_ICONWARNING);
+                }
+            } else if (LOWORD(wp) == ID_TM_CLOSE) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+typedef struct LauncherV2State {
+    int32_t      action;
+    char         result[512];
+    char         local_fp[80];
+    char         pair_code[32];
+    SavedPeerRow peers[64];
+    int          peer_count;
+    TrustRow     trusts[64];
+    int          trust_count;
+    HFONT        font, font_bold;
+    HWND         h_peers, h_ip, h_port, h_dev, h_pin, h_codec, h_inp, h_aud;
+} LauncherV2State;
+
+static void parse_peers_lines(LauncherV2State *st, const uint8_t *buf, size_t len) {
+    if (!buf || len == 0) return;
+    size_t i = 0;
+    while (i < len && st->peer_count < 64) {
+        size_t s = i;
+        while (i < len && buf[i] != '\n') i++;
+        char line[320];
+        size_t ln = i - s;
+        if (ln > sizeof(line) - 1) ln = sizeof(line) - 1;
+        memcpy(line, buf + s, ln); line[ln] = 0;
+        if (i < len && buf[i] == '\n') i++;
+        if (ln < 5) continue;
+        SavedPeerRow *r = &st->peers[st->peer_count];
+        memset(r, 0, sizeof(*r));
+        char *p = line, *f[6] = {0};
+        for (int k = 0; k < 6 && p; k++) {
+            f[k] = p;
+            char *bar = strchr(p, '|');
+            if (bar) { *bar = 0; p = bar + 1; } else p = NULL;
+        }
+        if (f[0] && f[1] && f[2]) {
+            strncpy(r->name, f[0], 63);
+            strncpy(r->ip, f[1], 63);
+            strncpy(r->port, f[2], 15);
+            if (f[3]) strncpy(r->pin, f[3], 79);
+            strncpy(r->codec, (f[4] && f[4][0]) ? f[4] : "auto", 15);
+            r->allow_in = (f[5] && f[5][0] == '1') ? 1 : 0;
+            st->peer_count++;
+        }
+    }
+}
+
+static void parse_trust_lines(LauncherV2State *st, const uint8_t *buf, size_t len) {
+    if (!buf || len == 0) return;
+    size_t i = 0;
+    while (i < len && st->trust_count < 64) {
+        size_t s = i;
+        while (i < len && buf[i] != '\n') i++;
+        char line[320];
+        size_t ln = i - s;
+        if (ln > sizeof(line) - 1) ln = sizeof(line) - 1;
+        memcpy(line, buf + s, ln); line[ln] = 0;
+        if (i < len && buf[i] == '\n') i++;
+        if (ln < 5) continue;
+        TrustRow *r = &st->trusts[st->trust_count];
+        memset(r, 0, sizeof(*r));
+        char *p = line, *f[4] = {0};
+        for (int k = 0; k < 4 && p; k++) {
+            f[k] = p;
+            char *bar = strchr(p, '|');
+            if (bar) { *bar = 0; p = bar + 1; } else p = NULL;
+        }
+        if (f[0] && f[1]) {
+            strncpy(r->actor, f[0], 63);
+            strncpy(r->fp, f[1], 79);
+            r->revoked = (f[2] && f[2][0] == '1') ? 1 : 0;
+            if (f[3]) strncpy(r->scopes, f[3], 127);
+            st->trust_count++;
+        }
+    }
+}
+
+static const char *codec_from_combo(HWND h) {
+    LRESULT idx = SendMessageW(h, CB_GETCURSEL, 0, 0);
+    if (idx == 1) return "h264";
+    if (idx == 2) return "hrm1";
+    return "auto";
+}
+
+static LRESULT CALLBACK launcher_v2_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    LauncherV2State *st = (LauncherV2State *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            st = (LauncherV2State *)((CREATESTRUCTW *)lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)st);
+            st->font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            st->font_bold = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            HWND h;
+
+            // Top Identity Card
+            char id_hdr[128];
+            snprintf(id_hdr, sizeof(id_hdr), "This Device  |  Check Code: %s  (mTLS 1.3 SPKI SHA-256)", st->pair_code[0] ? st->pair_code : "000-000");
+            wchar_t whdr[128]; MultiByteToWideChar(CP_UTF8, 0, id_hdr, -1, whdr, 127);
+            h = CreateWindowExW(0, L"STATIC", whdr, WS_CHILD | WS_VISIBLE, 18, 14, 620, 22, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font_bold);
+            wchar_t wfp[128]; MultiByteToWideChar(CP_UTF8, 0, st->local_fp, -1, wfp, 127);
+            h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", wfp, WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, 18, 40, 590, 26, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font);
+            h = CreateWindowExW(0, L"BUTTON", L"Copy ID", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 616, 39, 108, 28, hwnd, (HMENU)(uintptr_t)ID_V2_COPY_ID, NULL, NULL); apply_ui_font(h, st->font);
+
+            // Left Pane: Saved Computers
+            h = CreateWindowExW(0, L"STATIC", L"Saved Computers", WS_CHILD | WS_VISIBLE, 18, 82, 240, 22, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font_bold);
+            st->h_peers = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL, WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP, 18, 108, 270, 250, hwnd, (HMENU)(uintptr_t)ID_V2_PEERS, NULL, NULL); apply_ui_font(st->h_peers, st->font);
+            for (int i = 0; i < st->peer_count; i++) {
+                char row[192];
+                snprintf(row, sizeof(row), "%s  (%s:%s) [%s]", st->peers[i].name, st->peers[i].ip, st->peers[i].port, st->peers[i].codec);
+                wchar_t wrow[192]; MultiByteToWideChar(CP_UTF8, 0, row, -1, wrow, 191);
+                SendMessageW(st->h_peers, LB_ADDSTRING, 0, (LPARAM)wrow);
+            }
+            h = CreateWindowExW(0, L"BUTTON", L"Save Current", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 18, 366, 130, 30, hwnd, (HMENU)(uintptr_t)ID_V2_SAVE_P, NULL, NULL); apply_ui_font(h, st->font);
+            h = CreateWindowExW(0, L"BUTTON", L"Delete Saved", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 158, 366, 130, 30, hwnd, (HMENU)(uintptr_t)ID_V2_DEL_P, NULL, NULL); apply_ui_font(h, st->font);
+
+            // Right Pane: Connect / Host Controls
+            h = CreateWindowExW(0, L"STATIC", L"Session Target", WS_CHILD | WS_VISIBLE, 312, 82, 240, 22, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font_bold);
+            h = CreateWindowExW(0, L"STATIC", L"IPv4 (Loopback / Tailscale / LAN):", WS_CHILD | WS_VISIBLE, 312, 112, 220, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font);
+            st->h_ip = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"127.0.0.1", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 312, 134, 290, 26, hwnd, (HMENU)(uintptr_t)ID_V2_IP, NULL, NULL); apply_ui_font(st->h_ip, st->font);
+            h = CreateWindowExW(0, L"STATIC", L"Port:", WS_CHILD | WS_VISIBLE, 612, 112, 60, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font);
+            st->h_port = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"7443", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, 612, 134, 112, 26, hwnd, (HMENU)(uintptr_t)ID_V2_PORT, NULL, NULL); apply_ui_font(st->h_port, st->font);
+
+            h = CreateWindowExW(0, L"STATIC", L"Device Name:", WS_CHILD | WS_VISIBLE, 312, 168, 120, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font);
+            st->h_dev = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"local-host", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 312, 190, 200, 26, hwnd, (HMENU)(uintptr_t)ID_V2_DEV, NULL, NULL); apply_ui_font(st->h_dev, st->font);
+            h = CreateWindowExW(0, L"STATIC", L"Video Codec:", WS_CHILD | WS_VISIBLE, 522, 168, 120, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font);
+            st->h_codec = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP, 522, 190, 202, 120, hwnd, (HMENU)(uintptr_t)ID_V2_CODEC, NULL, NULL); apply_ui_font(st->h_codec, st->font);
+            SendMessageW(st->h_codec, CB_ADDSTRING, 0, (LPARAM)L"Hybrid Auto (Recommended)");
+            SendMessageW(st->h_codec, CB_ADDSTRING, 0, (LPARAM)L"GPU H.264 (Low Bandwidth)");
+            SendMessageW(st->h_codec, CB_ADDSTRING, 0, (LPARAM)L"Lossless HRM1 Tiles");
+            SendMessageW(st->h_codec, CB_SETCURSEL, 0, 0);
+
+            h = CreateWindowExW(0, L"STATIC", L"Host SPKI Pin (64-hex, recommended for remote peers):", WS_CHILD | WS_VISIBLE, 312, 224, 400, 20, hwnd, NULL, NULL, NULL); apply_ui_font(h, st->font);
+            st->h_pin = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 312, 246, 412, 26, hwnd, (HMENU)(uintptr_t)ID_V2_PIN, NULL, NULL); apply_ui_font(st->h_pin, st->font);
+
+            st->h_inp = CreateWindowExW(0, L"BUTTON", L"Request Remote Control (default: View-Only)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 312, 282, 412, 22, hwnd, (HMENU)(uintptr_t)ID_V2_INPUT, NULL, NULL); apply_ui_font(st->h_inp, st->font);
+            st->h_aud = CreateWindowExW(0, L"BUTTON", L"Enable Remote Audio Stream (WASAPI Loopback)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 312, 308, 412, 22, hwnd, (HMENU)(uintptr_t)ID_V2_AUDIO, NULL, NULL); apply_ui_font(st->h_aud, st->font);
+
+            h = CreateWindowExW(0, L"BUTTON", L"Connect Viewer", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 312, 344, 200, 36, hwnd, (HMENU)(uintptr_t)ID_V2_CONN, NULL, NULL); apply_ui_font(h, st->font_bold);
+            h = CreateWindowExW(0, L"BUTTON", L"Start Hosting (Attended)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 524, 344, 200, 36, hwnd, (HMENU)(uintptr_t)ID_V2_HOST, NULL, NULL); apply_ui_font(h, st->font);
+
+            h = CreateWindowExW(0, L"BUTTON", L"Manage Trusted Peers (Enroll / Revoke)...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 312, 390, 412, 30, hwnd, (HMENU)(uintptr_t)ID_V2_TRUST_BT, NULL, NULL); apply_ui_font(h, st->font);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (!st) return 0;
+            if (LOWORD(wp) == ID_V2_COPY_ID) {
+                copy_utf8_to_clipboard(hwnd, st->local_fp);
+            } else if (LOWORD(wp) == ID_V2_PEERS && (HIWORD(wp) == LBN_SELCHANGE || HIWORD(wp) == LBN_DBLCLK)) {
+                LRESULT sel = SendMessageW(st->h_peers, LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < st->peer_count) {
+                    SavedPeerRow *r = &st->peers[sel];
+                    set_ctrl_utf8(st->h_ip, r->ip);
+                    set_ctrl_utf8(st->h_port, r->port);
+                    set_ctrl_utf8(st->h_dev, r->name);
+                    set_ctrl_utf8(st->h_pin, r->pin);
+                    int ci = strcmp(r->codec, "h264") == 0 ? 1 : (strcmp(r->codec, "hrm1") == 0 ? 2 : 0);
+                    SendMessageW(st->h_codec, CB_SETCURSEL, ci, 0);
+                    SendMessageW(st->h_inp, BM_SETCHECK, r->allow_in ? BST_CHECKED : BST_UNCHECKED, 0);
+                    if (HIWORD(wp) == LBN_DBLCLK) PostMessageW(hwnd, WM_COMMAND, ID_V2_CONN, 0);
+                }
+            } else if (LOWORD(wp) == ID_V2_SAVE_P) {
+                char ip[64], port[16], dev[64], pin[80];
+                get_ctrl_utf8(st->h_ip, ip, sizeof(ip));
+                get_ctrl_utf8(st->h_port, port, sizeof(port));
+                get_ctrl_utf8(st->h_dev, dev, sizeof(dev));
+                get_ctrl_utf8(st->h_pin, pin, sizeof(pin));
+                int want_in = (SendMessageW(st->h_inp, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                st->action = 4;
+                snprintf(st->result, sizeof(st->result), "%s|%s|%s|%s|%s|%d", dev, ip, port, pin, codec_from_combo(st->h_codec), want_in);
+                DestroyWindow(hwnd);
+            } else if (LOWORD(wp) == ID_V2_DEL_P) {
+                LRESULT sel = SendMessageW(st->h_peers, LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < st->peer_count) {
+                    st->action = 5;
+                    snprintf(st->result, sizeof(st->result), "%s", st->peers[sel].name);
+                    DestroyWindow(hwnd);
+                }
+            } else if (LOWORD(wp) == ID_V2_TRUST_BT) {
+                TrustMgrState tm; memset(&tm, 0, sizeof(tm));
+                tm.font = st->font;
+                tm.count = st->trust_count;
+                memcpy(tm.rows, st->trusts, sizeof(tm.rows));
+                WNDCLASSEXW wc = { sizeof(wc) };
+                wc.lpfnWndProc = trust_mgr_proc;
+                wc.hInstance = GetModuleHandleW(NULL);
+                wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+                wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+                wc.lpszClassName = L"HaemoTrustMgrClass";
+                RegisterClassExW(&wc);
+                HWND tw = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"Haemo Remote — Trusted Peers",
+                                          WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                          CW_USEDEFAULT, CW_USEDEFAULT, 594, 424, hwnd, NULL, wc.hInstance, &tm);
+                if (tw) {
+                    MSG m;
+                    while (IsWindow(tw) && GetMessageW(&m, NULL, 0, 0) > 0) {
+                        if (!IsDialogMessageW(tw, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+                    }
+                    if (tm.action == 6 || tm.action == 7) {
+                        st->action = tm.action;
+                        strncpy(st->result, tm.result, sizeof(st->result) - 1);
+                        DestroyWindow(hwnd);
+                    }
+                }
+            } else if (LOWORD(wp) == ID_V2_HOST || LOWORD(wp) == ID_V2_CONN) {
+                char ip[64], port[16], dev[64], pin[80];
+                get_ctrl_utf8(st->h_ip, ip, sizeof(ip));
+                get_ctrl_utf8(st->h_port, port, sizeof(port));
+                get_ctrl_utf8(st->h_dev, dev, sizeof(dev));
+                get_ctrl_utf8(st->h_pin, pin, sizeof(pin));
+                int want_in = (SendMessageW(st->h_inp, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                int want_aud = (SendMessageW(st->h_aud, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                st->action = (LOWORD(wp) == ID_V2_HOST) ? 1 : (want_in ? 3 : 2);
+                snprintf(st->result, sizeof(st->result), "%s|%s|%s|%s|%s|%d", ip, port, dev, pin, codec_from_combo(st->h_codec), want_aud);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE: DestroyWindow(hwnd); return 0;
+        case WM_DESTROY:
+            if (st && st->font) DeleteObject(st->font);
+            if (st && st->font_bold) DeleteObject(st->font_bold);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int32_t haemo_ui_launcher_v2(const uint8_t *local_fp, size_t fp_len,
+                             const uint8_t *pair_code, size_t pc_len,
+                             const uint8_t *peers_lines, size_t pl_len,
+                             const uint8_t *trust_lines, size_t tl_len,
+                             uint8_t *out_cfg, size_t out_cap) {
+    LauncherV2State st; memset(&st, 0, sizeof(st));
+    size_t n = fp_len < 64 ? fp_len : 64;
+    if (local_fp && n > 0) memcpy(st.local_fp, local_fp, n);
+    size_t pn = pc_len < 31 ? pc_len : 31;
+    if (pair_code && pn > 0) memcpy(st.pair_code, pair_code, pn);
+    parse_peers_lines(&st, peers_lines, pl_len);
+    parse_trust_lines(&st, trust_lines, tl_len);
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = launcher_v2_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"HaemoLauncherV2Class";
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Haemo Remote — Blood-Native Remote Desktop",
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 756, 474, NULL, NULL, wc.hInstance, &st);
     if (!hwnd) return 0;
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {

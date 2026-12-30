@@ -139,9 +139,14 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
         let meta4: Vec<i32> = [0, 0, 0, 0]
         let frame_seq: u32 = 0
         let ctrl = adaptive_controller_new(180000)
+        let file_rx = file_recv_state_empty()
+        let audio_cap: u64 = 0
+        let audio_pcm: Vec<u8> = []
+        let cur_bitrate_bps: u32 = 4000000
 
         loop () {
             if eng.require_banner && WinShim.banner_is_revoked(banner) != 0 {
+                file_recv_abort(mut file_rx)
                 let _ = flush_all_inputs(mut eng.input)
                 session_revoke(mut eng.session, "host_stop_button")
                 let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
@@ -160,6 +165,7 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
             let f = tls_recv_frame(tls)
             if !f.ok { break }
             if f.channel == CHAN_CONTROL && f.kind == KIND_REVOKE {
+                file_recv_abort(mut file_rx)
                 let _ = flush_all_inputs(mut eng.input)
                 session_revoke(mut eng.session, "peer_closed")
                 break
@@ -167,6 +173,46 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
             if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
                 let resp = engine_dispatch_envelope(mut eng, f.payload)
                 if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp)) { break }
+            } else if f.channel == CHAN_CONTROL && f.kind == KIND_INTERACTIVE_INPUT {
+                // Scoped rich interactive pointer (down/up drag, middle click, scroll wheel, flush)
+                if session_has_scope(eng.session, "input") {
+                    let (ok_i, act, midx, rev_i, px, py, delta) = decode_interactive_input(f.payload)
+                    if ok_i {
+                        if act == 10 {
+                            let _ = flush_all_inputs(mut eng.input)
+                        } else if (eng.yield_local_ms == 0 || local_input_age_ms() >= eng.yield_local_ms) &&
+                                  rev_i.to_i64() == eng.mon_revision && midx >= 0 && midx.to_u64() < eng.monitors.len() {
+                            let _ = send_scoped_pointer_ex(mut eng.input, eng.monitors[midx.to_u64()], px, py, act, delta)
+                        }
+                    }
+                }
+            } else if f.channel == CHAN_TRANSFER && f.kind == KIND_FILE_BEGIN {
+                let st_ack = file_recv_begin(mut file_rx, f.payload, peer_fp, audit_path, session_has_scope(eng.session, "file"), auto_approve)
+                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_ACK, std.bytes.of_str(st_ack)) { break }
+            } else if f.channel == CHAN_TRANSFER && f.kind == KIND_FILE_CHUNK {
+                let _ = file_recv_chunk(mut file_rx, f.payload)
+            } else if f.channel == CHAN_TRANSFER && f.kind == KIND_FILE_END {
+                let st_ack = file_recv_end(mut file_rx, f.payload, peer_fp, audit_path)
+                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_ACK, std.bytes.of_str(st_ack)) { break }
+            } else if f.channel == CHAN_AUDIO && f.kind == KIND_AUDIO_PULL {
+                // Explicitly audio-scoped WASAPI loopback capture -> 4:1 pure-Blood HRA1 ADPCM (0 B when silent!)
+                if session_has_scope(eng.session, "audio") || auto_approve {
+                    if audio_cap == 0 { audio_cap = WinShim.audio_cap_open() }
+                    if audio_cap != 0 {
+                        if audio_pcm.len() == 0 { audio_pcm = alloc_zero_bytes(32768) }
+                        let pcm_len = WinShim.audio_cap_read(audio_cap, mut audio_pcm)
+                        if pcm_len > 0 {
+                            let pkt = encode_audio_hra1(audio_pcm[0..pcm_len.to_u64()], 48000)
+                            if !tls_send_frame(tls, CHAN_AUDIO, KIND_AUDIO_FRAME, pkt) { break }
+                        } else {
+                            if !tls_send_frame(tls, CHAN_AUDIO, KIND_AUDIO_FRAME, []) { break }
+                        }
+                    } else {
+                        if !tls_send_frame(tls, CHAN_AUDIO, KIND_AUDIO_FRAME, []) { break }
+                    }
+                } else {
+                    if !tls_send_frame(tls, CHAN_AUDIO, KIND_AUDIO_FRAME, []) { break }
+                }
             } else if f.channel == CHAN_TRANSFER && f.kind == KIND_ARTIFACT_GET {
                 let art_id = std.text.from_utf8(f.payload) catch { std.Malformed { .. } => "" }
                 let fetched = session_fetch_artifact(eng.session, art_id, std.perf.now_ns())
@@ -290,6 +336,14 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
                             }
                         } else {
                             if is_auto { hybrid_on_motion_h264(mut hybrid) }
+                            // Dynamic bitrate control: adapt smoothly 2 Mbps <-> 10 Mbps based on encoded frame pressure
+                            if blen > 140000 && cur_bitrate_bps > 2000000 {
+                                cur_bitrate_bps -= 1000000
+                                let _ = WinShim.gpu_h264_set_bitrate(gpu_h264, cur_bitrate_bps)
+                            } else if blen < 18000 && !was_idr && cur_bitrate_bps < 8000000 {
+                                cur_bitrate_bps += 500000
+                                let _ = WinShim.gpu_h264_set_bitrate(gpu_h264, cur_bitrate_bps)
+                            }
                             if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, h264_nal[0..blen.to_u64()]) { break }
                         }
                     } else if blen == 0 {
@@ -329,7 +383,9 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
                     break
                 }
                 if dxgi == 0 || dxgi_mon != eng.active_stream_mon {
-                    if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
+                    file_recv_abort(mut file_rx)
+        if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
+        if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
         if dxgi != 0 { WinShim.dxgi_close(dxgi) }
                     dxgi = WinShim.dxgi_open(eng.active_stream_mon)
                     dxgi_mon = eng.active_stream_mon
@@ -382,6 +438,8 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
             }
         }
 
+        file_recv_abort(mut file_rx)
+        if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
         if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
         if dxgi != 0 { WinShim.dxgi_close(dxgi) }
         let _ = flush_all_inputs(mut eng.input)
@@ -437,7 +495,7 @@ pub fn extract_result_mon_rev(resp: str) -> (i64, str) {
     (rev, list[0].clone())
 }
 
-priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input: bool, codec_mode: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input_init: bool, codec_mode_init: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool, send_file_path: str, audio_init: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
     let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
@@ -550,15 +608,22 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
         }
     }
 
-    // Live interactive Viewer streaming loop (with F9 monitor switching + F11 Fit/1:1 + HUD + bounded auto-reconnect!)
+    // Optional chunked streaming file upload over CHAN_TRANSFER (constant RAM, streaming BCrypt SHA-256)
+    if !send_file_path.is_empty() {
+        let (fok, fst, fbytes, fsha) = client_send_file_stream(tls, send_file_path)
+        print_out("file.send -> ok=$fok status=$fst bytes=$fbytes sha256=$fsha\n")
+    }
+
+    // Live interactive Viewer streaming loop (aspect-fit, menu bar, drag/wheel input, live codec/monitor/audio/file/clipboard, auto-reconnect!)
     if open_viewer {
-        let is_auto = codec_mode == "auto"
-        let is_h264 = codec_mode == "h264"
-        let codec_label = if is_auto { "Auto(H264+HRM1)" } else if is_h264 { "H.264-GPU" } else { "HRM1" }
-        let vw = WinShim.viewer_open(std.bytes.of_str("Haemo Remote Viewer [$codec_label] — $device_name ($host_ip) [F9:Mon | F11:Fit]"))
+        let cur_codec = codec_mode_init.clone()
+        let allow_input = allow_input_init
+        let audio_on = audio_init
+        let audio_play: u64 = if audio_on { WinShim.audio_play_open() } else { 0 }
+        let vw = WinShim.viewer_open(std.bytes.of_str("Haemo Remote Viewer [$cur_codec] — $device_name ($host_ip)"))
         if vw != 0 {
             let vbuf: Vec<u8> = alloc_zero_bytes(3840 * 2160 * 4)
-            let h264_dec: u64 = if is_h264 || is_auto { WinShim.h264_dec_open(1920, 1080) } else { 0 }
+            let h264_dec: u64 = WinShim.h264_dec_open(1920, 1080)
             let gpu_present = false
             if h264_dec != 0 {
                 let vh = WinShim.viewer_hwnd(vw)
@@ -571,7 +636,6 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
             let ev3: Vec<i32> = [0, 0, 0]
             let req_seq: u64 = 10
             let pull_msg = std.bytes.of_str("pull")
-            let pull_kind = if is_auto { KIND_FRAME_PULL_AUTO } else if is_h264 { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
             let cur_tls = tls
             let cur_sid = sid.clone()
             let attempts: u32 = 0
@@ -596,7 +660,7 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                 let dropped = false
 
                 while WinShim.viewer_is_open(vw) == 1 {
-                    for _ in 0..8 {
+                    for _ in 0..16 {
                         if WinShim.viewer_poll_event(vw, mut ev3) == 0 { break }
                         req_seq += 1
                         let ek = ev3[0]
@@ -606,11 +670,65 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                             let sw_req = "{\"method\":\"stream.start\",\"params\":{\"version\":\"1\",\"id\":\"sw_$req_seq\",\"ttlMs\":5000,\"session\":\"${json_escape_str(cur_sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev}}}"
                             let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(sw_req))
                             let _ = tls_recv_frame(cur_tls)
-                        } else if allow_input && ek >= 1 && ek <= 3 {
-                            let btn = if ek == 2 { "left" } else if ek == 3 { "right" } else { "move" }
-                            let p_req = "{\"method\":\"pointer.send\",\"params\":{\"version\":\"1\",\"id\":\"in_$req_seq\",\"ttlMs\":2000,\"session\":\"${json_escape_str(cur_sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev,\"x\":${ev3[1]},\"y\":${ev3[2]},\"button\":\"$btn\"}}}"
-                            let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(p_req))
-                            let _ = tls_recv_frame(cur_tls)
+                        } else if ek == 20 {
+                            if ev3[1] == 1 { cur_codec = "auto" }
+                            else if ev3[1] == 2 { cur_codec = "h264" }
+                            else if ev3[1] == 3 { cur_codec = "hrm1" }
+                            else if cur_codec == "auto" { cur_codec = "h264" }
+                            else if cur_codec == "h264" { cur_codec = "hrm1" }
+                            else { cur_codec = "auto" }
+                        } else if ek == 21 {
+                            allow_input = !allow_input
+                        } else if ek == 22 {
+                            let fl = encode_interactive_input(10, mon_idx.to_i32(), rev.to_i32(), 0, 0, 0)
+                            let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_INTERACTIVE_INPUT, fl)
+                        } else if ek == 23 {
+                            let copt = clipboard_read_text()
+                            if copt is .Some(ctxt) {
+                                let raw = std.bytes.of_str(ctxt)
+                                let sha = sha256_hex_win(raw)
+                                let pkg = std.bytes.Bytes.with_capacity(64 + raw.len())
+                                pkg.push_str(sha); pkg.push_bytes(raw)
+                                let _ = tls_send_frame(cur_tls, CHAN_TRANSFER, KIND_CLIP_SEND, std.bytes.Bytes.into_vec(move pkg))
+                                let _ = tls_recv_frame(cur_tls)
+                            }
+                        } else if ek == 24 {
+                            let _ = tls_send_frame(cur_tls, CHAN_TRANSFER, KIND_CLIP_GET, [])
+                            let cr = tls_recv_frame(cur_tls)
+                            if cr.ok && cr.payload.len() > 64 {
+                                let esha = std.text.from_utf8_slice(cr.payload[0..64]) catch { std.Malformed { .. } => "" }
+                                let body = cr.payload[64..cr.payload.len()]
+                                if sha256_hex_win(body) == esha {
+                                    let txt = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => "" }
+                                    let _ = clipboard_write_text(txt)
+                                }
+                            }
+                        } else if ek == 25 {
+                            let pbuf = alloc_zero_bytes(1024)
+                            let pn = WinShim.ui_pick_file_open(mut pbuf)
+                            if pn > 0 {
+                                let fp_sel = std.text.from_utf8_slice(pbuf[0..pn.to_u64()]) catch { std.Malformed { .. } => "" }
+                                if !fp_sel.is_empty() {
+                                    WinShim.viewer_set_title(vw, std.bytes.of_str("Haemo Remote — Sending file ${path_basename_safe(fp_sel)}..."))
+                                    let (fok, fst, fbytes, _) = client_send_file_stream(cur_tls, fp_sel)
+                                    WinShim.viewer_set_title(vw, std.bytes.of_str("Haemo Remote — File send: $fst ($fbytes B, ok=$fok)"))
+                                }
+                            }
+                        } else if ek == 26 {
+                            audio_on = !audio_on
+                            if audio_on && audio_play == 0 { audio_play = WinShim.audio_play_open() }
+                            else if !audio_on && audio_play != 0 { WinShim.audio_play_close(audio_play); audio_play = 0 }
+                        } else if allow_input && ((ek >= 1 && ek <= 3) || (ek >= 7 && ek <= 12)) {
+                            let act: u8 = if ek == 1 { 1 }
+                                else if ek == 2 { 2 } else if ek == 3 { 3 }
+                                else if ek == 7 { 4 } else if ek == 8 { 5 }
+                                else if ek == 9 { 6 } else if ek == 10 { 7 }
+                                else if ek == 11 { 8 } else { 9 }
+                            let rx = if ek == 11 || ek == 12 { ev3[1] & 0xFFFF } else { ev3[1] }
+                            let ry = if ek == 11 || ek == 12 { (ev3[1] >> 16) & 0xFFFF } else { ev3[2] }
+                            let dlt = if ek == 11 || ek == 12 { ev3[2] } else { 0 }
+                            let pkt = encode_interactive_input(act, mon_idx.to_i32(), rev.to_i32(), rx, ry, dlt)
+                            let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_INTERACTIVE_INPUT, pkt)
                         } else if allow_input && (ek == 4 || ek == 5) {
                             let edge = if ek == 4 { "down" } else { "up" }
                             let k_req = "{\"method\":\"key.send\",\"params\":{\"version\":\"1\",\"id\":\"in_$req_seq\",\"ttlMs\":2000,\"session\":\"${json_escape_str(cur_sid)}\",\"args\":{\"scan\":${ev3[1]},\"edge\":\"$edge\"}}}"
@@ -618,6 +736,7 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                             let _ = tls_recv_frame(cur_tls)
                         }
                     }
+                    let pull_kind = if cur_codec == "auto" { KIND_FRAME_PULL_AUTO } else if cur_codec == "h264" { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
                     let tf0 = std.perf.now_ns()
                     if !tls_send_frame(cur_tls, CHAN_MEDIA, pull_kind, pull_msg) { dropped = true; break }
                     let mf = tls_recv_frame(cur_tls)
@@ -636,19 +755,33 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                         if mf.kind == KIND_FRAME_H264 {
                             if h264_dec != 0 && mf.payload.len() > 0 {
                                 if gpu_present {
-                                    let _ = WinShim.h264_dec_decode_present(h264_dec, mf.payload, mut wh2)
+                                    let prc = WinShim.h264_dec_decode_present(h264_dec, mf.payload, mut wh2)
+                                    if prc > 0 { WinShim.viewer_set_remote_dims(vw, wh2[0], wh2[1]) }
                                 } else {
                                     let drc = WinShim.h264_dec_decode(h264_dec, mf.payload, mut vbuf, mut wh2)
-                                    if drc > 0 { let _ = WinShim.viewer_present(vw, vbuf, wh2[0], wh2[1]) }
+                                    if drc > 0 {
+                                        WinShim.viewer_set_remote_dims(vw, wh2[0], wh2[1])
+                                        let _ = WinShim.viewer_present(vw, vbuf, wh2[0], wh2[1])
+                                    }
                                 }
                             }
                         } else {
                             let (dok, dw, dh, _, _) = decode_frame_hrm1(mf.payload, mut vbuf)
                             if dok {
+                                WinShim.viewer_set_remote_dims(vw, dw, dh)
                                 if gpu_present && h264_dec != 0 {
                                     let _ = WinShim.h264_dec_present_bgra(h264_dec, vbuf, dw, dh)
                                 } else {
                                     let _ = WinShim.viewer_present(vw, vbuf, dw, dh)
+                                }
+                            }
+                        }
+                        if audio_on && audio_play != 0 {
+                            if tls_send_frame(cur_tls, CHAN_AUDIO, KIND_AUDIO_PULL, []) {
+                                let af = tls_recv_frame(cur_tls)
+                                if af.ok && af.channel == CHAN_AUDIO && af.payload.len() >= 24 {
+                                    let pcm = decode_audio_hra1(af.payload)
+                                    if pcm.len() > 0 { let _ = WinShim.audio_play_write(audio_play, pcm) }
                                 }
                             }
                         }
@@ -657,7 +790,8 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                             let fps = (hud_frames * 1000) / dt_ms
                             let kibs = (hud_bytes * 1000) / (dt_ms * 1024)
                             let mode_s = if allow_input { "Control" } else { "View-Only" }
-                            let title = "Haemo Remote — $device_name [$codec_label | $mon_id | $mode_s | $fps fps | $kibs KiB/s | ${last_rtt_ms}ms | F9:Mon F11:Fit]"
+                            let aud_s = if audio_on { "Audio:ON" } else { "Audio:OFF" }
+                            let title = "Haemo Remote — $device_name [$cur_codec | $mon_id | $mode_s | $aud_s | $fps fps | $kibs KiB/s | ${last_rtt_ms}ms]"
                             WinShim.viewer_set_title(vw, std.bytes.of_str(title))
                             hud_t0 = tf1; hud_frames = 0; hud_bytes = 0
                         }
@@ -665,7 +799,6 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                 }
 
                 if !dropped || revoked_by_host || WinShim.viewer_is_open(vw) == 0 { break }
-                // Bounded auto-reconnect with exponential backoff + jitter (fresh mTLS 1.3 + SPKI pin + fresh topology!)
                 WinShim.tls_close(cur_tls)
                 cur_tls = 0
                 let reconnected = false
@@ -694,6 +827,7 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                 }
                 if !reconnected { break }
             }
+            if audio_play != 0 { WinShim.audio_play_close(audio_play) }
             if h264_dec != 0 { WinShim.h264_dec_close(h264_dec) }
             WinShim.viewer_close(vw)
             tls = cur_tls
@@ -1182,6 +1316,105 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, 
         failed += 1; print_out("[FAIL] 8. Hybrid Auto / GPU crop (p1=$p1 p2=$p2 p3=$p3 simd=$simd_ok gpu=$gpu_crop_ok)\n")
     }
 
+    // Test 9: Live mTLS 1.3 Chunked Streaming File Transfer (1.1 MiB across 5x 256 KiB chunks + streaming BCrypt SHA-256 + tamper rejection)
+    let t9_ok = false
+    let id_h9 = WinShim.identity_create(std.bytes.of_str("ft-host"), 0)
+    let id_c9 = WinShim.identity_create(std.bytes.of_str("ft-cli"), 0)
+    let (ls9, port9) = tcp_listen_loopback(0)
+    if id_h9 != 0 && id_c9 != 0 && ls9 != 0 {
+        let src_path = "haemo-staging-src-test.bin"
+        let total_sz: u64 = 1100000 // ~1.1 MiB -> 5 chunks of 256 KiB!
+        let payload9 = Vec.with_capacity<u8>(total_sz)
+        for bi in 0u64..total_sz { payload9.push(((bi * 31 + 7) & 255).to_u8()) }
+        let exp_sha9 = sha256_hex_win(payload9)
+        let _ = try std.sys.Fs.write(src_path, payload9)
+        let send_ok = false
+        let tamper_rejected = false
+        scope {
+            let srv9 = fork {
+                let cs = tcp_accept_one(ls9)
+                if cs != 0 {
+                    let t9 = WinShim.tls_accept(cs, id_h9, 5000)
+                    if t9 != 0 {
+                        let rx = file_recv_state_empty()
+                        loop () {
+                            let fr = tls_recv_frame(t9)
+                            if !fr.ok { break }
+                            if fr.channel == CHAN_TRANSFER && fr.kind == KIND_FILE_BEGIN {
+                                let ack = file_recv_begin(mut rx, fr.payload, "testfp", "", true, true)
+                                let _ = tls_send_frame(t9, CHAN_TRANSFER, KIND_FILE_ACK, std.bytes.of_str(ack))
+                            } else if fr.channel == CHAN_TRANSFER && fr.kind == KIND_FILE_CHUNK {
+                                let _ = file_recv_chunk(mut rx, fr.payload)
+                            } else if fr.channel == CHAN_TRANSFER && fr.kind == KIND_FILE_END {
+                                let ack = file_recv_end(mut rx, fr.payload, "testfp", "")
+                                let _ = tls_send_frame(t9, CHAN_TRANSFER, KIND_FILE_ACK, std.bytes.of_str(ack))
+                            }
+                        }
+                        file_recv_abort(mut rx)
+                        WinShim.tls_close(t9)
+                    } else { tcp_close(cs) }
+                }
+            }
+            let c9 = tcp_connect_loopback(port9)
+            let tc9 = if c9 != 0 { WinShim.tls_connect(c9, id_c9, 5000) } else { 0 }
+            if tc9 != 0 {
+                // Valid 1.1 MiB 5-chunk transfer
+                let (ok_f, st_f, f_b, f_sha) = client_send_file_stream(tc9, src_path)
+                send_ok = ok_f && st_f == "ok" && f_b == total_sz && f_sha == exp_sha9
+                // Tampered hash transfer -> must return hash_mismatch and delete .part file!
+                let _ = tls_send_frame(tc9, CHAN_TRANSFER, KIND_FILE_BEGIN, std.bytes.of_str("4|tampered.bin"))
+                let _ = tls_recv_frame(tc9)
+                let _ = tls_send_frame(tc9, CHAN_TRANSFER, KIND_FILE_CHUNK, [1, 2, 3, 4])
+                let _ = tls_send_frame(tc9, CHAN_TRANSFER, KIND_FILE_END, std.bytes.of_str("0000000000000000000000000000000000000000000000000000000000000000"))
+                let ta = std.text.from_utf8(tls_recv_frame(tc9).payload) catch { std.Malformed { .. } => "" }
+                tamper_rejected = ta == "hash_mismatch"
+                WinShim.tls_close(tc9)
+            }
+            std.tasks.Task.join_ok(move srv9)
+        }
+        let landed = std.sys.Fs.read("haemo-staging/$src_path") catch { std.sys.IoError { .. } => [] }
+        let landed_ok = landed.len() == total_sz && sha256_hex_win(landed) == exp_sha9
+        let _ = WinDll.delete_file_w(std.sys.utf8_to_utf16_nul(src_path))
+        let _ = WinDll.delete_file_w(std.sys.utf8_to_utf16_nul("haemo-staging/$src_path"))
+        t9_ok = send_ok && landed_ok && tamper_rejected
+    }
+    if ls9 != 0 { tcp_close(ls9) }
+    if id_h9 != 0 { WinShim.identity_destroy(id_h9) }
+    if id_c9 != 0 { WinShim.identity_destroy(id_c9) }
+    if t9_ok { passed += 1; print_out("[PASS] 9. Live mTLS 1.3 chunked file transfer (1.1 MiB, 5x256 KiB chunks, streaming BCrypt SHA-256 & tamper reject)\n") }
+    else { failed += 1; print_out("[FAIL] 9. Chunked file transfer\n") }
+
+    // Test 10: Pure-Blood HRA1 4:1 Audio Codec (silence gate + roundtrip), Address Book, Pairing Code & Interactive Input
+    let silent_pcm = alloc_zero_bytes(3840) // 20 ms 48kHz stereo silence
+    let sil_wire = encode_audio_hra1(silent_pcm, 48000)
+    let tone_pcm = std.bytes.Bytes.with_capacity(3840)
+    for fi in 0u64..960u64 {
+        let v: i32 = if ((fi / 24) & 1) == 0 { 12000 } else { -12000 }
+        let vu = v.to_i16().to_u16()
+        tone_pcm.push_u16_le(vu)
+        tone_pcm.push_u16_le(vu)
+    }
+    let tone_vec = std.bytes.Bytes.into_vec(move tone_pcm)
+    let aud_wire = encode_audio_hra1(tone_vec, 48000)
+    let aud_dec = decode_audio_hra1(aud_wire)
+    let aud_ok = sil_wire.len() == 0 && aud_wire.len() < tone_vec.len() / 3 && aud_dec.len() == tone_vec.len()
+
+    let ab = address_book_empty()
+    address_book_upsert(mut ab, SavedPeer { name: "raider", ip: "100.74.187.46", port: 7443, pin: "abcd", codec: "auto", allow_input: false })
+    let ab_lines = address_book_to_ui_lines(ab)
+    let pcode = pairing_code_from_fp("a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45")
+    let ab_ok = ab_lines.contains("raider|100.74.187.46|7443") && address_book_remove(mut ab, "raider") && pcode.len() == 7
+
+    let inp_b = encode_interactive_input(8, 0, 42, 640, 360, 120)
+    let (i_ok, i_act, _, i_rev, i_x, i_y, i_d) = decode_interactive_input(inp_b)
+    let inp_ok = i_ok && i_act == 8 && i_rev == 42 && i_x == 640 && i_y == 360 && i_d == 120
+
+    if aud_ok && ab_ok && inp_ok {
+        passed += 1; print_out("[PASS] 10. Pure-Blood HRA1 4:1 audio (${tone_vec.len()}B->${aud_wire.len()}B, silence=0B), AddressBook, PairingCode ($pcode) & interactive input\n")
+    } else {
+        failed += 1; print_out("[FAIL] 10. Audio/AddressBook/Input (aud=$aud_ok ab=$ab_ok inp=$inp_ok)\n")
+    }
+
     print_out("\nSelf-test summary: $passed passed, $failed failed\n")
     if failed == 0 { 0 } else { 1 }
 }
@@ -1197,31 +1430,118 @@ pub fn main() -> u8 {
                         let lid = WinShim.identity_create(std.bytes.of_str("haemo-local"), 1)
                         let lfp = if lid != 0 { identity_fp_str(lid) } else { "" }
                         if lid != 0 { WinShim.identity_destroy(lid) }
-                        let cfg_buf = alloc_zero_bytes(512)
-                        let act = WinShim.ui_launcher(std.bytes.of_str(lfp), mut cfg_buf)
-                        if act == 0 { return 0 }
-                        let nul_len: u64 = 0
-                        while nul_len < cfg_buf.len() && cfg_buf[nul_len] != 0 { nul_len += 1 }
-                        let cfg_s = std.text.from_utf8_slice(cfg_buf[0..nul_len]) catch { std.Malformed { .. } => "" }
-                        let parts = cfg_s.split("|")
-                        if parts.len() < 4 { return 0 }
-                        let ip = parts[0].clone()
-                        let port = (std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
-                        let dev = parts[2].clone()
-                        let pin = parts[3].clone()
-                        if act == 1 {
-                            return run_host_server(ip, port, dev, true, false, "trust.json", "audit.jsonl", 0, false, "")
-                        } else {
-                            return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, "auto", "", "", "", "", false)
+                        let pcode = pairing_code_from_fp(lfp)
+                        let peers_p = default_peers_path()
+                        let trust_p = default_trust_path()
+                        let audit_p = default_audit_path()
+                        loop () {
+                            let book = address_book_load(peers_p)
+                            let tstore = trust_store_load(trust_p)
+                            let p_lines = address_book_to_ui_lines(book)
+                            let t_lines = trust_store_to_ui_lines(tstore)
+                            let cfg_buf = alloc_zero_bytes(512)
+                            let act = WinShim.ui_launcher_v2(
+                                std.bytes.of_str(lfp), std.bytes.of_str(pcode),
+                                std.bytes.of_str(p_lines), std.bytes.of_str(t_lines),
+                                mut cfg_buf
+                            )
+                            if act == 0 { return 0 }
+                            let nul_len: u64 = 0
+                            while nul_len < cfg_buf.len() && cfg_buf[nul_len] != 0 { nul_len += 1 }
+                            let cfg_s = std.text.from_utf8_slice(cfg_buf[0..nul_len]) catch { std.Malformed { .. } => "" }
+                            let parts = cfg_s.split("|")
+                            if act == 4 && parts.len() >= 6 {
+                                let port_v = (std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
+                                address_book_upsert(mut book, SavedPeer {
+                                    name: parts[0].clone(), ip: parts[1].clone(), port: port_v,
+                                    pin: parts[3].clone(), codec: parts[4].clone(), allow_input: parts[5] == "1"
+                                })
+                                let _ = address_book_save(peers_p, book)
+                                continue
+                            }
+                            if act == 5 && parts.len() >= 1 {
+                                let _ = address_book_remove(mut book, parts[0])
+                                let _ = address_book_save(peers_p, book)
+                                continue
+                            }
+                            if act == 6 && parts.len() >= 3 && parts[0].len() == 64 {
+                                trust_enroll(mut tstore, parts[0].clone(), parts[1].clone(), parts[2].split(","), ["*"], 0)
+                                let _ = trust_store_save(trust_p, tstore)
+                                continue
+                            }
+                            if act == 7 && parts.len() >= 1 {
+                                let _ = trust_revoke_peer(mut tstore, parts[0])
+                                let _ = trust_store_save(trust_p, tstore)
+                                continue
+                            }
+                            if parts.len() < 4 { return 0 }
+                            let ip = parts[0].clone()
+                            let port = (std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
+                            let dev = parts[2].clone()
+                            let pin = parts[3].clone()
+                            let codec = if parts.len() >= 5 && !parts[4].is_empty() { parts[4].clone() } else { "auto" }
+                            let want_aud = parts.len() >= 6 && parts[5] == "1"
+                            if act == 1 {
+                                return run_host_server(ip, port, dev, true, false, trust_p, audit_p, 0, false, "")
+                            } else {
+                                return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, codec, "", "", "", "", false, "", want_aud)
+                            }
                         }
                     }
                     let cmd = args[0]
                     if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.1)\nUsage: haemo <ui|id|enroll|revoke|catalog|validate|mcp|host|connect|bench|bench-remote|selftest>\n")
+                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.7)\nUsage: haemo <ui|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|bench|bench-remote|selftest>\n")
                         return 0
                     }
+                    if cmd == "peers" {
+                        let peers_p = default_peers_path()
+                        let book = address_book_load(peers_p)
+                        let sub = if args.len() >= 2 { args[1] } else { "list" }
+                        if sub == "list" {
+                            if book.peers.len() == 0 { print_out("(no saved peers in $peers_p)\n") }
+                            for i in 0..book.peers.len() {
+                                let p = book.peers[i]
+                                print_out("${p.name}\t${p.ip}:${p.port}\tcodec=${p.codec}\tpin=${p.pin}\n")
+                            }
+                            return 0
+                        }
+                        if sub == "add" && args.len() >= 5 {
+                            let name = args[2].clone()
+                            let ip = args[3].clone()
+                            let port = (std.num.parse_u64(args[4]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
+                            let pin = ""
+                            let codec = "auto"
+                            let ai = false
+                            let i: u64 = 5
+                            while i < args.len() {
+                                if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
+                                else if args[i] == "--codec" && i + 1 < args.len() { codec = args[i + 1].clone(); i += 2 }
+                                else if args[i] == "--input" { ai = true; i += 1 }
+                                else { i += 1 }
+                            }
+                            address_book_upsert(mut book, SavedPeer { name: name.clone(), ip, port, pin, codec, allow_input: ai })
+                            let _ = address_book_save(peers_p, book)
+                            print_out("saved peer '$name' -> $peers_p\n")
+                            return 0
+                        }
+                        if sub == "remove" && args.len() >= 3 {
+                            let rm = address_book_remove(mut book, args[2])
+                            let _ = address_book_save(peers_p, book)
+                            print_out("removed=$rm name=${args[2]}\n")
+                            return 0
+                        }
+                        std.sys.Stdio.eprintln("Usage: haemo peers <list | add NAME IP PORT [--pin FP] [--codec auto|h264|hrm1] [--input] | remove NAME>")
+                        return 2
+                    }
                     if cmd == "id" {
-                        let label = if args.len() >= 3 && args[1] == "--name" { args[2].clone() } else { "haemo-local" }
+                        let label = "haemo-local"
+                        let verbose = false
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i] == "--name" && i + 1 < args.len() { label = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--verbose" || args[i] == "-v" { verbose = true; i += 1 }
+                            else { i += 1 }
+                        }
                         let id = WinShim.identity_create(std.bytes.of_str(label), 1)
                         if id == 0 {
                             std.sys.Stdio.eprintln("error: failed to create persisted CNG identity")
@@ -1229,7 +1549,11 @@ pub fn main() -> u8 {
                         }
                         let fp = identity_fp_str(id)
                         WinShim.identity_destroy(id)
-                        print_out("$fp\n")
+                        if verbose {
+                            print_out("spki_sha256=$fp\npairing_code=${pairing_code_from_fp(fp)}\n")
+                        } else {
+                            print_out("$fp\n")
+                        }
                         return 0
                     }
                     if cmd == "enroll" {
@@ -1379,6 +1703,8 @@ pub fn main() -> u8 {
                         let save_cap = ""
                         let clip_send = ""
                         let clip_get = false
+                        let send_file = ""
+                        let want_aud = false
                         let i: u64 = 3
                         while i < args.len() {
                             if args[i] == "--name" && i + 1 < args.len() { client_name = args[i + 1].clone(); i += 2 }
@@ -1386,14 +1712,16 @@ pub fn main() -> u8 {
                             else if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--view" { view = true; i += 1 }
                             else if args[i] == "--input" { allow_in = true; i += 1 }
+                            else if args[i] == "--audio" { want_aud = true; i += 1 }
                             else if args[i] == "--codec" && i + 1 < args.len() { codec_mode = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--cmd" && i + 2 < args.len() { c_method = args[i + 1].clone(); c_args = args[i + 2].clone(); i += 3 }
                             else if args[i] == "--save-capture" && i + 1 < args.len() { save_cap = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--clip-send" && i + 1 < args.len() { clip_send = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--clip-get" { clip_get = true; i += 1 }
+                            else if args[i] == "--send-file" && i + 1 < args.len() { send_file = args[i + 1].clone(); i += 2 }
                             else { i += 1 }
                         }
-                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, codec_mode, c_method, c_args, save_cap, clip_send, clip_get)
+                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, codec_mode, c_method, c_args, save_cap, clip_send, clip_get, send_file, want_aud)
                     }
                     if cmd == "bench-remote" {
                         if args.len() < 3 {

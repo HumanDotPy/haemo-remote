@@ -1,0 +1,135 @@
+// Haemo Remote — Pure Blood Saved Address Book, Default Config Paths & Short Pairing Verification Code
+// Stores user-managed computers in %LOCALAPPDATA%\HaemoRemote\peers.json (standard-user, zero registry/admin).
+
+namespace haemo;
+
+@derive(std.Json)
+pub struct SavedPeer {
+    pub name: str
+    pub ip: str
+    pub port: u16
+    pub pin: str
+    pub codec: str
+    pub allow_input: bool
+}
+
+@derive(std.Json)
+pub struct AddressBook {
+    pub peers: Vec<SavedPeer>
+}
+
+pub fn address_book_empty() -> AddressBook {
+    AddressBook { peers: [] }
+}
+
+pub fn default_config_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    let dir = "$base\\HaemoRemote"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+pub fn default_peers_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\peers.json"
+}
+
+pub fn default_trust_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\trust.json"
+}
+
+pub fn default_audit_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\audit.jsonl"
+}
+
+pub fn address_book_load(path: str) -> AddressBook needs { std.sys.Fs } {
+    if path.is_empty() { return address_book_empty() }
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return address_book_empty() }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return address_book_empty(),
+        std.Malformed { .. } => return address_book_empty()
+    }
+    std.json.decode<AddressBook>(txt) catch { std.json.Bad { .. } => address_book_empty() }
+}
+
+pub fn address_book_save(path: str, book: AddressBook) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let txt = std.json.encode(book)
+    let _ = try std.sys.write_text(path, txt)
+    true
+}
+
+pub fn address_book_upsert(mut book: AddressBook, move entry: SavedPeer) {
+    let next = Vec.new<SavedPeer>()
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        if p.name != entry.name {
+            next.push(SavedPeer {
+                name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+                pin: p.pin.clone(), codec: p.codec.clone(), allow_input: p.allow_input
+            })
+        }
+    }
+    next.push(move entry)
+    book.peers = next
+}
+
+pub fn address_book_remove(mut book: AddressBook, name: str) -> bool {
+    let next = Vec.new<SavedPeer>()
+    let removed = false
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        if p.name == name {
+            removed = true
+        } else {
+            next.push(SavedPeer {
+                name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+                pin: p.pin.clone(), codec: p.codec.clone(), allow_input: p.allow_input
+            })
+        }
+    }
+    book.peers = next
+    removed
+}
+
+// Serialize address book into compact newline records for the Win32 GUI list:
+// "name|ip|port|pin|codec|allow_input\n"
+pub fn address_book_to_ui_lines(book: AddressBook) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        let ai = if p.allow_input { "1" } else { "0" }
+        b.push_str("${p.name}|${p.ip}|${p.port}|${p.pin}|${p.codec}|$ai\n")
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// Serialize trust store into compact newline records for the Win32 Trust Manager:
+// "actor|fp|revoked|scopes_csv\n"
+pub fn trust_store_to_ui_lines(store: TrustStore) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..store.peers.len() {
+        let p = store.peers[i]
+        let rev = if p.revoked { "1" } else { "0" }
+        let sc = std.text.join(p.scopes.clone(), ",")
+        b.push_str("${p.actor}|${p.peer_fp}|$rev|$sc\n")
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// Derive a human-friendly 6-digit visual pairing verification code ("XXX-YYY") from a 64-hex SPKI SHA-256
+@overflow(wrap)
+pub fn pairing_code_from_fp(fp: str) -> str {
+    let b: [u8] = fp
+    if b.len() < 8 { return "000-000" }
+    let h: u64 = 14695981039346656037
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211
+    }
+    let code = h % 1000000
+    let hi = code / 1000
+    let lo = code % 1000
+    let s_hi = if hi < 10 { "00$hi" } else if hi < 100 { "0$hi" } else { "$hi" }
+    let s_lo = if lo < 10 { "00$lo" } else if lo < 100 { "0$lo" } else { "$lo" }
+    "$s_hi-$s_lo"
+}

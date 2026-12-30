@@ -367,6 +367,22 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
     sort_u64(mut simd_samples)
     out.push_str("  Pure Blood std.simd NV12->BGRA (1920x1088->1080 crop): median=${pct_us(simd_samples, 50)} us\n")
 
+    // Pure Blood HRA1 4:1 Audio Codec benchmark (20 ms @ 48 kHz stereo = 3,840 B PCM -> 984 B wire)
+    let aud_pcm = std.bytes.Bytes.with_capacity(3840)
+    for fi in 0u64..960u64 {
+        let v: i32 = if ((fi / 20) & 1) == 0 { 10000 } else { -10000 }
+        let vu = v.to_i16().to_u16()
+        aud_pcm.push_u16_le(vu)
+        aud_pcm.push_u16_le(vu)
+    }
+    let aud_in = std.bytes.Bytes.into_vec(move aud_pcm)
+    let t_ae0 = std.perf.now_ns()
+    let aud_out = encode_audio_hra1(aud_in, 48000)
+    let t_ae1 = std.perf.now_ns()
+    let aud_dec = decode_audio_hra1(aud_out)
+    let t_ae2 = std.perf.now_ns()
+    out.push_str("  Pure Blood HRA1 4:1 Audio (20ms 48kHz stereo): enc=${(t_ae1 - t_ae0) / 1000} us, dec=${(t_ae2 - t_ae1) / 1000} us, wire=${aud_out.len()} B (from ${aud_in.len()} B, dec=${aud_dec.len()} B)\n")
+
     // 3. Transport Cost: Raw Loopback TCP vs Schannel Mutual TLS 1.3 (RTT, Handshake, Reconnect & Throughput)
     out.push_str("\n[3] Loopback Transport Cost (Raw TCP vs Schannel Mutual TLS 1.3)\n")
     let (raw_rtt_med, raw_rtt_p95) = bench_loopback_raw_rtt(n)

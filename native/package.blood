@@ -59,6 +59,13 @@ Package {
             "GlobalLock",
             "GlobalUnlock",
             "GlobalSize",
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "MoveFileExW",
+            "DeleteFileW",
+            "GetFileSizeEx",
             // Minimal unavoidable C shims: Schannel TLS 1.3 structs, DXGI/UIA COM vtables, Win32 WNDPROC pumps
             "haemo_identity_create",
             "haemo_identity_fingerprint",
@@ -86,14 +93,18 @@ Package {
             "haemo_viewer_is_open",
             "haemo_viewer_hwnd",
             "haemo_viewer_set_gpu_mode",
+            "haemo_viewer_set_remote_dims",
             "haemo_viewer_set_title",
             "haemo_viewer_poll_event",
             "haemo_viewer_close",
             "haemo_ui_launcher",
+            "haemo_ui_launcher_v2",
+            "haemo_ui_pick_file_open",
             "haemo_enum_windows_raw",
             "haemo_gpu_h264_open",
             "haemo_gpu_h264_name",
             "haemo_gpu_h264_dims",
+            "haemo_gpu_h264_set_bitrate",
             "haemo_gpu_h264_capture_encode",
             "haemo_gpu_h264_capture_encode_ex",
             "haemo_gpu_h264_readback_bgra",
@@ -110,14 +121,21 @@ Package {
             "haemo_synth_target_invokes",
             "haemo_synth_target_checked",
             "haemo_synth_target_close",
-            "haemo_enum_monitors_raw"
+            "haemo_enum_monitors_raw",
+            "haemo_audio_cap_open",
+            "haemo_audio_cap_read",
+            "haemo_audio_cap_close",
+            "haemo_audio_play_open",
+            "haemo_audio_play_write",
+            "haemo_audio_play_close"
         ]
         windows: Link {
             c_sources: [
                 "platform/win32/win_schannel.c",
                 "platform/win32/win_com_bridge.c",
                 "platform/win32/win_hwnd_bridge.c",
-                "platform/win32/win_gpu_h264.c"
+                "platform/win32/win_gpu_h264.c",
+                "platform/win32/win_audio_wasapi.c"
             ]
             libs: [
                 "ws2_32",
@@ -137,7 +155,8 @@ Package {
                 "ole32",
                 "oleaut32",
                 "uiautomationcore",
-                "psapi"
+                "psapi",
+                "comdlg32"
             ]
         }
     }

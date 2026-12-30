@@ -332,6 +332,16 @@ int32_t haemo_gpu_h264_dims(uint64_t h, int32_t *out_wh2, size_t len) {
     return 1;
 }
 
+// Dynamic bitrate adaptation driven by Blood RTT & throughput telemetry (clamped 1.0 - 20.0 Mbps)
+int32_t haemo_gpu_h264_set_bitrate(uint64_t h, uint32_t bitrate_bps) {
+    HaemoGpuH264 *g = (HaemoGpuH264 *)(uintptr_t)h;
+    if (!g || !g->capi) return 0;
+    if (bitrate_bps < 1000000u) bitrate_bps = 1000000u;
+    if (bitrate_bps > 20000000u) bitrate_bps = 20000000u;
+    VARIANT v; v.vt = VT_UI4; v.ulVal = bitrate_bps;
+    return SUCCEEDED(ICodecAPI_SetValue(g->capi, &CODECAPI_AVEncCommonMeanBitRate, &v)) ? 1 : 0;
+}
+
 // One-pass zero-copy GPU capture + dirty-pixel metric + VRAM BGRA mirror + BGRA->NV12 VP + HW H.264 encode!
 // meta2 (optional, len>=2): meta2[0] = dirty_pixel_count, meta2[1] = dirty_rect_count.
 // Returns encoded Annex-B byte length (>0), 0 on static/no-frame, or <0 on error.
@@ -669,6 +679,21 @@ int32_t haemo_h264_dec_attach_hwnd(uint64_t h_u64, uint64_t hwnd_u64) {
     return dec_ensure_swapchain(d) ? 1 : 0;
 }
 
+static RECT compute_aspect_dst_rect(uint32_t sc_w, uint32_t sc_h, uint32_t src_w, uint32_t src_h) {
+    RECT r = { 0, 0, (LONG)sc_w, (LONG)sc_h };
+    if (sc_w == 0 || sc_h == 0 || src_w == 0 || src_h == 0) return r;
+    if ((uint64_t)sc_w * (uint64_t)src_h > (uint64_t)sc_h * (uint64_t)src_w) {
+        uint32_t dw = (uint32_t)(((uint64_t)sc_h * (uint64_t)src_w) / (uint64_t)src_h);
+        LONG dx = (LONG)((sc_w - dw) / 2);
+        r.left = dx; r.top = 0; r.right = dx + (LONG)dw; r.bottom = (LONG)sc_h;
+    } else {
+        uint32_t dh = (uint32_t)(((uint64_t)sc_w * (uint64_t)src_h) / (uint64_t)src_w);
+        LONG dy = (LONG)((sc_h - dh) / 2);
+        r.left = 0; r.top = dy; r.right = (LONG)sc_w; r.bottom = dy + (LONG)dh;
+    }
+    return r;
+}
+
 static int dec_gpu_present_nv12(HaemoH264Dec *d, ID3D11Texture2D *nv12_tex, UINT array_slice) {
     if (!dec_ensure_swapchain(d)) return -1;
     D3D11_TEXTURE2D_DESC src_d;
@@ -694,12 +719,15 @@ static int dec_gpu_present_nv12(HaemoH264Dec *d, ID3D11Texture2D *nv12_tex, UINT
     hr = ID3D11VideoDevice_CreateVideoProcessorInputView(d->vdev, (ID3D11Resource *)nv12_tex, d->vpenum, &ivd, &in_view);
     if (FAILED(hr) || !in_view) { ID3D11VideoProcessorOutputView_Release(bb_view); return -5; }
 
-    // Hardware 1088 -> 1080 crop + GPU NV12->BGRA + hardware scaling directly onto SwapChain BackBuffer!
+    // Hardware 1088 -> 1080 crop + GPU NV12->BGRA + aspect-preserving letterbox scaling onto SwapChain BackBuffer!
+    D3D11_VIDEO_COLOR bg; memset(&bg, 0, sizeof(bg)); bg.RGBA.A = 1.0f;
+    ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(d->vctx, d->vp, FALSE, &bg);
     RECT src_r = { (LONG)d->crop_x, (LONG)d->crop_y, (LONG)(d->crop_x + d->disp_w), (LONG)(d->crop_y + d->disp_h) };
-    RECT dst_r = { 0, 0, (LONG)d->sc_w, (LONG)d->sc_h };
+    RECT target_r = { 0, 0, (LONG)d->sc_w, (LONG)d->sc_h };
+    RECT dst_r = compute_aspect_dst_rect(d->sc_w, d->sc_h, d->disp_w, d->disp_h);
     ID3D11VideoContext_VideoProcessorSetStreamSourceRect(d->vctx, d->vp, 0, TRUE, &src_r);
     ID3D11VideoContext_VideoProcessorSetStreamDestRect(d->vctx, d->vp, 0, TRUE, &dst_r);
-    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(d->vctx, d->vp, TRUE, &dst_r);
+    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(d->vctx, d->vp, TRUE, &target_r);
 
     D3D11_VIDEO_PROCESSOR_STREAM stream;
     memset(&stream, 0, sizeof(stream));
@@ -747,14 +775,17 @@ int32_t haemo_h264_dec_present_bgra(uint64_t h_u64, const uint8_t *bgra, size_t 
     hr = ID3D11VideoDevice_CreateVideoProcessorInputView(d->vdev, (ID3D11Resource *)d->bgra_upload, d->vpenum, &ivd, &in_view);
     if (FAILED(hr) || !in_view) { ID3D11VideoProcessorOutputView_Release(bb_view); return -7; }
 
+    D3D11_VIDEO_COLOR bg; memset(&bg, 0, sizeof(bg)); bg.RGBA.A = 1.0f;
+    ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(d->vctx, d->vp, FALSE, &bg);
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb_cs; memset(&rgb_cs, 0, sizeof(rgb_cs));
     rgb_cs.RGB_Range = 0; rgb_cs.Nominal_Range = 2;
     ID3D11VideoContext_VideoProcessorSetStreamColorSpace(d->vctx, d->vp, 0, &rgb_cs);
     RECT src_r = { 0, 0, (LONG)w, (LONG)h };
-    RECT dst_r = { 0, 0, (LONG)d->sc_w, (LONG)d->sc_h };
+    RECT target_r = { 0, 0, (LONG)d->sc_w, (LONG)d->sc_h };
+    RECT dst_r = compute_aspect_dst_rect(d->sc_w, d->sc_h, (uint32_t)w, (uint32_t)h);
     ID3D11VideoContext_VideoProcessorSetStreamSourceRect(d->vctx, d->vp, 0, TRUE, &src_r);
     ID3D11VideoContext_VideoProcessorSetStreamDestRect(d->vctx, d->vp, 0, TRUE, &dst_r);
-    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(d->vctx, d->vp, TRUE, &dst_r);
+    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(d->vctx, d->vp, TRUE, &target_r);
 
     D3D11_VIDEO_PROCESSOR_STREAM stream; memset(&stream, 0, sizeof(stream));
     stream.Enable = TRUE; stream.pInputSurface = in_view;

@@ -157,6 +157,13 @@ pub shareable extern service WinDll {
     fn global_lock(hmem: u64) -> std.ffi.MutPtr<u8> = "GlobalLock";
     fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock";
     fn global_size(hmem: u64) -> u64 = "GlobalSize";
+    fn create_file_w(@ptr name: [u16], access: u32, share: u32, sec: u64, disp: u32, flags: u32, tmpl: u64) -> u64 = "CreateFileW";
+    fn read_file(h: u64, @ptr mut buf: [u8], to_read: u32, mut got: u32, ov: u64) -> i32 = "ReadFile";
+    fn write_file(h: u64, @ptr buf: [u8], to_write: u32, mut wrote: u32, ov: u64) -> i32 = "WriteFile";
+    fn close_handle(h: u64) -> i32 = "CloseHandle";
+    fn move_file_ex_w(@ptr src: [u16], @ptr dst: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn delete_file_w(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn get_file_size_ex(h: u64, mut out_size: i64) -> i32 = "GetFileSizeEx";
 }
 
 // Minimal C shims ONLY for Schannel TLS 1.3 structs, DXGI/UIA COM vtables, and Win32 WNDPROC pumps
@@ -191,15 +198,19 @@ pub shareable extern service WinShim {
     fn viewer_is_open(h: u64) -> i32 = "haemo_viewer_is_open";
     fn viewer_hwnd(h: u64) -> u64 = "haemo_viewer_hwnd";
     fn viewer_set_gpu_mode(h: u64, enabled: i32) = "haemo_viewer_set_gpu_mode";
+    fn viewer_set_remote_dims(h: u64, w: i32, h_px: i32) = "haemo_viewer_set_remote_dims";
     fn viewer_set_title(h: u64, title: [u8]) = "haemo_viewer_set_title";
     fn viewer_poll_event(h: u64, mut out3: [i32]) -> i32 = "haemo_viewer_poll_event";
     fn viewer_close(h: u64) = "haemo_viewer_close";
     fn ui_launcher(local_fp: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_launcher";
+    fn ui_launcher_v2(local_fp: [u8], pair_code: [u8], peers_lines: [u8], trust_lines: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_launcher_v2";
+    fn ui_pick_file_open(mut out_path: [u8]) -> i32 = "haemo_ui_pick_file_open";
     fn enum_windows_raw(mut out: [u8]) -> i32 = "haemo_enum_windows_raw";
 
     fn gpu_h264_open(mon_index: i32, fps: u32, bitrate_bps: u32) -> u64 = "haemo_gpu_h264_open";
     fn gpu_h264_name(h: u64, mut out: [u8]) -> i32 = "haemo_gpu_h264_name";
     fn gpu_h264_dims(h: u64, mut out_wh2: [i32]) -> i32 = "haemo_gpu_h264_dims";
+    fn gpu_h264_set_bitrate(h: u64, bitrate_bps: u32) -> i32 = "haemo_gpu_h264_set_bitrate";
     fn gpu_h264_capture_encode(h: u64, timeout_ms: u32, force_idr: i32, mut out_nal: [u8]) -> i32 = "haemo_gpu_h264_capture_encode";
     fn gpu_h264_capture_encode_ex(h: u64, timeout_ms: u32, force_idr: i32, mut out_nal: [u8], mut meta2: [i32]) -> i32 = "haemo_gpu_h264_capture_encode_ex";
     fn gpu_h264_readback_bgra(h: u64, mut out_bgra: [u8]) -> i32 = "haemo_gpu_h264_readback_bgra";
@@ -219,6 +230,13 @@ pub shareable extern service WinShim {
     fn synth_close(h: u64) = "haemo_synth_target_close";
 
     fn enum_monitors_raw(mut out_rows: [i64]) -> i32 = "haemo_enum_monitors_raw";
+
+    fn audio_cap_open() -> u64 = "haemo_audio_cap_open";
+    fn audio_cap_read(h: u64, mut out_pcm: [u8]) -> i32 = "haemo_audio_cap_read";
+    fn audio_cap_close(h: u64) = "haemo_audio_cap_close";
+    fn audio_play_open() -> u64 = "haemo_audio_play_open";
+    fn audio_play_write(h: u64, pcm: [u8]) -> i32 = "haemo_audio_play_write";
+    fn audio_play_close(h: u64) = "haemo_audio_play_close";
 }
 
 // ---------- Pure Blood BCrypt SHA-256 & CSPRNG ----------
@@ -255,6 +273,57 @@ pub fn sha256_hex_win(data: [u8]) -> str needs { WinDll } {
     let _ = WinDll.bcrypt_close_alg(alg, 0)
     if st < 0 { return "" }
     hex_encode(digest)
+}
+
+// Streaming incremental BCrypt SHA-256 for constant-RAM multi-hundred-MiB chunked file transfers!
+pub struct Sha256Stream {
+    pub alg: u64
+    pub hash: u64
+    pub ok: bool
+}
+
+pub fn sha256_stream_open() -> Sha256Stream needs { WinDll } {
+    let alg_name = std.sys.utf8_to_utf16_nul("SHA256")
+    let alg: u64 = 0
+    if WinDll.bcrypt_open_alg(mut alg, alg_name, 0, 0) < 0 {
+        return Sha256Stream { alg: 0, hash: 0, ok: false }
+    }
+    let hash: u64 = 0
+    if WinDll.bcrypt_create_hash(alg, mut hash, 0, 0, 0, 0, 0) < 0 {
+        let _ = WinDll.bcrypt_close_alg(alg, 0)
+        return Sha256Stream { alg: 0, hash: 0, ok: false }
+    }
+    Sha256Stream { alg, hash, ok: true }
+}
+
+pub fn sha256_stream_update(mut st: Sha256Stream, data: [u8]) -> bool needs { WinDll } {
+    if !st.ok { return false }
+    if data.len() == 0 { return true }
+    if WinDll.bcrypt_hash_data(st.hash, data, data.len().to_u32(), 0) < 0 {
+        st.ok = false
+        return false
+    }
+    true
+}
+
+pub fn sha256_stream_finish(mut st: Sha256Stream) -> str needs { WinDll } {
+    let out = ""
+    if st.ok && st.hash != 0 {
+        let digest = alloc_zero_bytes(32)
+        if WinDll.bcrypt_finish_hash(st.hash, mut digest, 32, 0) >= 0 {
+            out = hex_encode(digest)
+        }
+    }
+    if st.hash != 0 { let _ = WinDll.bcrypt_destroy_hash(st.hash); st.hash = 0 }
+    if st.alg != 0 { let _ = WinDll.bcrypt_close_alg(st.alg, 0); st.alg = 0 }
+    st.ok = false
+    out
+}
+
+pub fn sha256_stream_abort(mut st: Sha256Stream) needs { WinDll } {
+    if st.hash != 0 { let _ = WinDll.bcrypt_destroy_hash(st.hash); st.hash = 0 }
+    if st.alg != 0 { let _ = WinDll.bcrypt_close_alg(st.alg, 0); st.alg = 0 }
+    st.ok = false
 }
 
 pub fn random_hex_win(byte_count: u64) -> str needs { WinDll } {
@@ -569,10 +638,13 @@ pub fn window_capture_isolated(hwnd: u64) -> CapturedFrame needs { WinDll } {
 
 pub struct InputTracker {
     pub held_scans: Vec<u8> // 256-byte bitmap of depressed physical scan codes
+    pub left_held: bool
+    pub right_held: bool
+    pub mid_held: bool
 }
 
 pub fn input_tracker_new() -> InputTracker {
-    InputTracker { held_scans: alloc_zero_bytes(256) }
+    InputTracker { held_scans: alloc_zero_bytes(256), left_held: false, right_held: false, mid_held: false }
 }
 
 pub fn is_restricted_combo(tracker: InputTracker, scan: u32, is_down: bool) -> bool {
@@ -645,6 +717,58 @@ pub fn send_scoped_pointer(mon: MonitorInfo, local_x: i32, local_y: i32, button:
     ""
 }
 
+// Rich interactive pointer input (exact down/up for drag/select, middle click, vertical/horizontal scroll wheel!)
+// action: 1=move, 2=left_down, 3=left_up, 4=right_down, 5=right_up, 6=mid_down, 7=mid_up, 8=wheel_v, 9=wheel_h
+pub fn send_scoped_pointer_ex(mut tracker: InputTracker, mon: MonitorInfo, local_x: i32, local_y: i32, action: u8, delta: i32) -> str needs { WinDll } {
+    if local_x < 0 || local_y < 0 || local_x >= mon.width || local_y >= mon.height {
+        return "invalid_request"
+    }
+    let vx = WinDll.get_sys_metrics(76)
+    let vy = WinDll.get_sys_metrics(77)
+    let vw = WinDll.get_sys_metrics(78)
+    let vh = WinDll.get_sys_metrics(79)
+    if vw <= 1 || vh <= 1 { return "unavailable" }
+    let abs_x = mon.x + local_x
+    let abs_y = mon.y + local_y
+    let nx = ((abs_x - vx).to_i64() * 65535) / (vw - 1).to_i64()
+    let ny = ((abs_y - vy).to_i64() * 65535) / (vh - 1).to_i64()
+    let cx = if nx < 0 { 0 } else if nx > 65535 { 65535 } else { nx.to_i32() }
+    let cy = if ny < 0 { 0 } else if ny > 65535 { 65535 } else { ny.to_i32() }
+
+    let inps = Vec.new<WinInputMouse>()
+    inps.push(WinInputMouse {
+        kind: 0, pad0: 0, dx: cx, dy: cy, mouse_data: 0,
+        dw_flags: 0x0001 | 0x8000 | 0x4000,
+        time: 0, pad1: 0, extra: 0
+    })
+    if action == 2 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0002, time: 0, pad1: 0, extra: 0 })
+        tracker.left_held = true
+    } else if action == 3 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0004, time: 0, pad1: 0, extra: 0 })
+        tracker.left_held = false
+    } else if action == 4 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0008, time: 0, pad1: 0, extra: 0 })
+        tracker.right_held = true
+    } else if action == 5 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0010, time: 0, pad1: 0, extra: 0 })
+        tracker.right_held = false
+    } else if action == 6 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0020, time: 0, pad1: 0, extra: 0 })
+        tracker.mid_held = true
+    } else if action == 7 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0040, time: 0, pad1: 0, extra: 0 })
+        tracker.mid_held = false
+    } else if action == 8 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: delta.to_u32(), dw_flags: 0x0800, time: 0, pad1: 0, extra: 0 })
+    } else if action == 9 {
+        inps.push(WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: delta.to_u32(), dw_flags: 0x1000, time: 0, pad1: 0, extra: 0 })
+    }
+    let sent = WinDll.send_input_mouse(inps.len().to_u32(), inps, 40)
+    if sent != inps.len().to_u32() { return "unavailable" }
+    ""
+}
+
 pub fn flush_all_inputs(mut tracker: InputTracker) -> u64 needs { WinDll } {
     let released: u64 = 0
     for sc in 0..256 {
@@ -658,6 +782,24 @@ pub fn flush_all_inputs(mut tracker: InputTracker) -> u64 needs { WinDll } {
             tracker.held_scans[sc] = 0
             released += 1
         }
+    }
+    if tracker.left_held {
+        let m = WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0004, time: 0, pad1: 0, extra: 0 }
+        let _ = WinDll.send_input_mouse(1, [m], 40)
+        tracker.left_held = false
+        released += 1
+    }
+    if tracker.right_held {
+        let m = WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0010, time: 0, pad1: 0, extra: 0 }
+        let _ = WinDll.send_input_mouse(1, [m], 40)
+        tracker.right_held = false
+        released += 1
+    }
+    if tracker.mid_held {
+        let m = WinInputMouse { kind: 0, pad0: 0, dx: 0, dy: 0, mouse_data: 0, dw_flags: 0x0040, time: 0, pad1: 0, extra: 0 }
+        let _ = WinDll.send_input_mouse(1, [m], 40)
+        tracker.mid_held = false
+        released += 1
     }
     released
 }
