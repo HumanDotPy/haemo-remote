@@ -256,9 +256,12 @@ pub fn install_haemo_self() -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.
         try { std.sys.Fs.write(stage, bytes)? } catch { std.sys.IoError { .. } => { ok_w = false } }
         if !ok_w { return (false, "failed to write staged executable") }
         if !win_move_replace(stage, dst) {
-            // Windows allows renaming a running .exe even while locked (zero-downtime update!)
-            let old = "$dst.old"
-            win_delete_file_quiet(old)
+            // Windows allows renaming a running .exe even while locked (zero-downtime update!).
+            // Use a tick-unique .old.<tick> name so repeated updates never collide with an older locked process.
+            let old_base = "$dst.old"
+            win_delete_file_quiet(old_base)
+            let tick = WinDll.get_tick_count()
+            let old = "$dst.old.$tick"
             let moved_old = win_move_replace(dst, old)
             if !moved_old || !win_move_replace(stage, dst) {
                 win_delete_file_quiet(stage)

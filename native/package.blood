@@ -1,6 +1,12 @@
 Package {
     name: "haemo"
+    version: "0.1.0-alpha.10"
     entry: "haemo.main"
+    windows: Windows {
+        product: "Haemo Remote"
+        description: "Blood-Native Remote Desktop & Mesh Agent"
+        company: "HumanDotPy"
+    }
     caps: [.Env, .Fs, .Stdio, .Clock, .Net, .Random, .Scheduler, .Process]
     ffi: Ffi {
         symbols: [
@@ -180,6 +186,7 @@ Package {
                 "comdlg32",
                 "advapi32"
             ]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }]
