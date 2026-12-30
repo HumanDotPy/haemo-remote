@@ -209,7 +209,103 @@ void haemo_dxgi_close(uint64_t h) {
     free(c);
 }
 
-// ---------- Windows UI Automation COM Bridge (Background-Safe Patterns + Password Redaction) ----------
+// ---------- Windows Desktop Session & Protected-Window Guard ----------
+
+// Returns bitmask: bit 0 = interactive "Default" desktop available (0 => locked / Winlogon / UAC secure desktop!)
+// bit 1 = current process elevated (0 = standard user)
+int32_t haemo_desktop_status(void) {
+    int32_t flags = 0;
+    HDESK hdesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (hdesk) {
+        wchar_t name[128] = {0};
+        DWORD need = 0;
+        if (GetUserObjectInformationW(hdesk, UOI_NAME, name, sizeof(name), &need)) {
+            if (_wcsicmp(name, L"Default") == 0) flags |= 1;
+        }
+        CloseDesktop(hdesk);
+    }
+    HANDLE tok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && tok) {
+        TOKEN_ELEVATION elev; DWORD sz = 0;
+        if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated) {
+            flags |= 2;
+        }
+        CloseHandle(tok);
+    }
+    return flags;
+}
+
+static int hwnd_is_protected(HWND hwnd) {
+    DWORD aff = 0;
+    if (GetWindowDisplayAffinity(hwnd, &aff) && (aff == 0x11 || aff == 0x01)) return 1;
+    return 0;
+}
+
+// ---------- Resident Windows UI Automation COM Engine (Zero Per-Call CoCreateInstance!) ----------
+
+typedef struct HaemoUiaResident {
+    IUIAutomation           *uia;
+    IUIAutomationTreeWalker *walker;
+    IUIAutomationCondition  *true_cond;
+    IUIAutomationCacheRequest *cache_req;
+    int                      com_init;
+} HaemoUiaResident;
+
+uint64_t haemo_uia_open(void) {
+    HRESULT hrInit = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IUIAutomation *uia = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IUIAutomation, (void **)&uia)) || !uia) {
+        if (SUCCEEDED(hrInit)) CoUninitialize();
+        return 0;
+    }
+    IUIAutomationTreeWalker *walker = NULL;
+    if (FAILED(IUIAutomation_get_ControlViewWalker(uia, &walker)) || !walker) {
+        IUIAutomation_Release(uia);
+        if (SUCCEEDED(hrInit)) CoUninitialize();
+        return 0;
+    }
+    HaemoUiaResident *r = (HaemoUiaResident *)calloc(1, sizeof(HaemoUiaResident));
+    r->uia = uia;
+    r->walker = walker;
+    r->com_init = SUCCEEDED(hrInit) ? 1 : 0;
+
+    // Pre-build resident single-IPC CacheRequest for 10x+ faster UIA observation!
+    IUIAutomation_CreateTrueCondition(uia, &r->true_cond);
+    if (SUCCEEDED(IUIAutomation_CreateCacheRequest(uia, &r->cache_req)) && r->cache_req) {
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_ControlTypePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_NamePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_AutomationIdPropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_BoundingRectanglePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsEnabledPropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_HasKeyboardFocusPropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsPasswordPropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_NativeWindowHandlePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsInvokePatternAvailablePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsTogglePatternAvailablePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsSelectionItemPatternAvailablePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsValuePatternAvailablePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsExpandCollapsePatternAvailablePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_IsScrollPatternAvailablePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_ValueValuePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_ToggleToggleStatePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_ExpandCollapseExpandCollapseStatePropertyId);
+        IUIAutomationCacheRequest_AddProperty(r->cache_req, UIA_SelectionItemIsSelectedPropertyId);
+        IUIAutomationCacheRequest_put_TreeScope(r->cache_req, TreeScope_Element);
+    }
+    return (uint64_t)(uintptr_t)r;
+}
+
+void haemo_uia_close(uint64_t h) {
+    HaemoUiaResident *r = (HaemoUiaResident *)(uintptr_t)h;
+    if (!r) return;
+    if (r->cache_req) IUIAutomationCacheRequest_Release(r->cache_req);
+    if (r->true_cond) IUIAutomationCondition_Release(r->true_cond);
+    if (r->walker) IUIAutomationTreeWalker_Release(r->walker);
+    if (r->uia) IUIAutomation_Release(r->uia);
+    if (r->com_init) CoUninitialize();
+    free(r);
+}
 
 static const char *ct_role(CONTROLTYPEID ct) {
     switch (ct) {
@@ -218,8 +314,15 @@ static const char *ct_role(CONTROLTYPEID ct) {
         case UIA_EditControlTypeId:        return "edit";
         case UIA_TextControlTypeId:        return "text";
         case UIA_ListItemControlTypeId:    return "listitem";
+        case UIA_ListControlTypeId:        return "list";
+        case UIA_ComboBoxControlTypeId:    return "combobox";
+        case UIA_MenuItemControlTypeId:    return "menuitem";
         case UIA_TabItemControlTypeId:     return "tabitem";
         case UIA_RadioButtonControlTypeId: return "radio";
+        case UIA_TreeItemControlTypeId:    return "treeitem";
+        case UIA_DocumentControlTypeId:    return "document";
+        case UIA_HyperlinkControlTypeId:   return "link";
+        case UIA_WindowControlTypeId:      return "window";
         default:                           return "control";
     }
 }
@@ -255,16 +358,24 @@ static void elem_handle(const char *aid, int idx, char out[65]) {
 typedef struct WalkCtx {
     IUIAutomationTreeWalker *walker;
     char *buf; size_t cap, pos;
-    int count, max_nodes;
+    int count, max_nodes, max_depth, truncated;
+    RECT win_rc;
 } WalkCtx;
 
-static void walk_tree(WalkCtx *w, IUIAutomationElement *el, int depth) {
-    if (!el || depth > 8 || w->count >= w->max_nodes || w->pos + 256 >= w->cap) return;
+static void walk_tree_v2(WalkCtx *w, IUIAutomationElement *el, int depth) {
+    if (!el) return;
+    if (depth > w->max_depth || w->count >= w->max_nodes || w->pos + 384 >= w->cap) {
+        w->truncated = 1;
+        return;
+    }
     CONTROLTYPEID ct = 0;
-    BOOL is_pwd = FALSE, is_en = TRUE;
+    BOOL is_pwd = FALSE, is_en = TRUE, is_foc = FALSE;
+    RECT br = {0, 0, 0, 0};
     IUIAutomationElement_get_CurrentControlType(el, &ct);
     IUIAutomationElement_get_CurrentIsPassword(el, &is_pwd);
     IUIAutomationElement_get_CurrentIsEnabled(el, &is_en);
+    IUIAutomationElement_get_CurrentHasKeyboardFocus(el, &is_foc);
+    IUIAutomationElement_get_CurrentBoundingRectangle(el, &br);
 
     UIA_HWND nhwnd = NULL;
     if (!is_pwd && SUCCEEDED(IUIAutomationElement_get_CurrentNativeWindowHandle(el, &nhwnd)) && nhwnd) {
@@ -276,14 +387,16 @@ static void walk_tree(WalkCtx *w, IUIAutomationElement *el, int depth) {
     BSTR bName = NULL, bAid = NULL;
     IUIAutomationElement_get_CurrentName(el, &bName);
     IUIAutomationElement_get_CurrentAutomationId(el, &bAid);
-    char name_u[128], aid_u[128];
+    char name_u[128], aid_u[128], val_u[128];
+    val_u[0] = '\0';
     bstr_utf8(bName, name_u, sizeof(name_u));
     bstr_utf8(bAid, aid_u, sizeof(aid_u));
     if (bName) SysFreeString(bName);
     if (bAid) SysFreeString(bAid);
 
     IUnknown *pat = NULL;
-    int p_inv = 0, p_tog = 0, p_sel = 0, tstate = -1;
+    int p_inv = 0, p_tog = 0, p_sel = 0, p_val = 0, p_exp = 0, p_scr = 0;
+    int tstate = -1, estate = -1, sstate = -1;
     if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(el, UIA_InvokePatternId, &pat)) && pat) {
         p_inv = 1; IUnknown_Release(pat); pat = NULL;
     }
@@ -298,26 +411,75 @@ static void walk_tree(WalkCtx *w, IUIAutomationElement *el, int depth) {
         IUnknown_Release(pat); pat = NULL;
     }
     if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(el, UIA_SelectionItemPatternId, &pat)) && pat) {
-        p_sel = 1; IUnknown_Release(pat); pat = NULL;
+        p_sel = 1;
+        IUIAutomationSelectionItemPattern *sp = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface(pat, &IID_IUIAutomationSelectionItemPattern, (void **)&sp)) && sp) {
+            BOOL iss = FALSE;
+            if (SUCCEEDED(IUIAutomationSelectionItemPattern_get_CurrentIsSelected(sp, &iss))) sstate = iss ? 1 : 0;
+            IUIAutomationSelectionItemPattern_Release(sp);
+        }
+        IUnknown_Release(pat); pat = NULL;
+    }
+    if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(el, UIA_ValuePatternId, &pat)) && pat) {
+        p_val = 1;
+        if (!is_pwd) {
+            IUIAutomationValuePattern *vp = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(pat, &IID_IUIAutomationValuePattern, (void **)&vp)) && vp) {
+                BSTR bv = NULL;
+                if (SUCCEEDED(IUIAutomationValuePattern_get_CurrentValue(vp, &bv)) && bv) {
+                    bstr_utf8(bv, val_u, sizeof(val_u));
+                    SysFreeString(bv);
+                }
+                IUIAutomationValuePattern_Release(vp);
+            }
+        }
+        IUnknown_Release(pat); pat = NULL;
+    }
+    if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(el, UIA_ExpandCollapsePatternId, &pat)) && pat) {
+        p_exp = 1;
+        IUIAutomationExpandCollapsePattern *ep = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface(pat, &IID_IUIAutomationExpandCollapsePattern, (void **)&ep)) && ep) {
+            enum ExpandCollapseState es = ExpandCollapseState_Collapsed;
+            if (SUCCEEDED(IUIAutomationExpandCollapsePattern_get_CurrentExpandCollapseState(ep, &es))) estate = (int)es;
+            IUIAutomationExpandCollapsePattern_Release(ep);
+        }
+        IUnknown_Release(pat); pat = NULL;
+    }
+    if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(el, UIA_ScrollPatternId, &pat)) && pat) {
+        p_scr = 1; IUnknown_Release(pat); pat = NULL;
     }
 
     if (depth > 0) {
         char eid[65];
         elem_handle(aid_u, w->count, eid);
         const char *disp = is_pwd ? "[REDACTED]" : name_u;
+        const char *vdisp = is_pwd ? "[REDACTED]" : val_u;
+        int rx = br.left - w->win_rc.left;
+        int ry = br.top - w->win_rc.top;
+        int rw = br.right - br.left;
+        int rh = br.bottom - br.top;
         int n = snprintf(w->buf + w->pos, w->cap - w->pos,
                          "%s{\"element\":\"%s\",\"role\":\"%s\",\"name\":\"",
                          w->count ? "," : "", eid, ct_role(ct));
         if (n > 0 && w->pos + (size_t)n < w->cap) w->pos += (size_t)n;
         w->pos = esc_append(w->buf, w->cap, w->pos, disp);
+        n = snprintf(w->buf + w->pos, w->cap - w->pos, "\",\"value\":\"");
+        if (n > 0 && w->pos + (size_t)n < w->cap) w->pos += (size_t)n;
+        w->pos = esc_append(w->buf, w->cap, w->pos, vdisp);
+        // Build compact patterns array
+        char pats[96]; pats[0] = '\0';
+        int pc = 0;
+        if (p_inv) { strcat(pats, "\"invoke\""); pc++; }
+        if (p_tog) { if (pc++) strcat(pats, ","); strcat(pats, "\"toggle\""); }
+        if (p_sel) { if (pc++) strcat(pats, ","); strcat(pats, "\"select\""); }
+        if (p_val && !is_pwd) { if (pc++) strcat(pats, ","); strcat(pats, "\"set_value\""); }
+        if (p_exp) { if (pc++) strcat(pats, ","); strcat(pats, "\"expand\",\"collapse\""); }
+        if (p_scr) { if (pc++) strcat(pats, ","); strcat(pats, "\"scroll\""); }
         n = snprintf(w->buf + w->pos, w->cap - w->pos,
-                     "\",\"enabled\":%s,\"redacted\":%s,\"toggleState\":%d,\"patterns\":[%s%s%s%s%s]}",
-                     is_en ? "true" : "false", is_pwd ? "true" : "false", tstate,
-                     p_inv ? "\"invoke\"" : "",
-                     (p_inv && (p_tog || p_sel)) ? "," : "",
-                     p_tog ? "\"toggle\"" : "",
-                     (p_tog && p_sel) ? "," : "",
-                     p_sel ? "\"select\"" : "");
+                     "\",\"bounds\":[%d,%d,%d,%d],\"enabled\":%s,\"focused\":%s,\"redacted\":%s,\"toggleState\":%d,\"expandState\":%d,\"selected\":%d,\"patterns\":[%s]}",
+                     rx, ry, rw, rh,
+                     is_en ? "true" : "false", is_foc ? "true" : "false", is_pwd ? "true" : "false",
+                     tstate, estate, sstate, pats);
         if (n > 0 && w->pos + (size_t)n < w->cap) w->pos += (size_t)n;
         w->count++;
     }
@@ -325,48 +487,171 @@ static void walk_tree(WalkCtx *w, IUIAutomationElement *el, int depth) {
     IUIAutomationElement *child = NULL;
     if (SUCCEEDED(IUIAutomationTreeWalker_GetFirstChildElement(w->walker, el, &child))) {
         while (child && w->count < w->max_nodes) {
-            walk_tree(w, child, depth + 1);
+            walk_tree_v2(w, child, depth + 1);
             IUIAutomationElement *next = NULL;
             HRESULT hr = IUIAutomationTreeWalker_GetNextSiblingElement(w->walker, child, &next);
             IUIAutomationElement_Release(child);
             if (FAILED(hr)) break;
             child = next;
         }
+        if (child) { w->truncated = 1; IUIAutomationElement_Release(child); }
     }
 }
 
-int32_t haemo_uia_read_tree(uint64_t hwnd_u64, uint8_t *out_json, size_t out_cap) {
+static int cached_bool_prop(IUIAutomationElement *el, PROPERTYID pid) {
+    VARIANT v; VariantInit(&v);
+    int res = 0;
+    if (SUCCEEDED(IUIAutomationElement_GetCachedPropertyValue(el, pid, &v))) {
+        if (v.vt == VT_BOOL && v.boolVal != VARIANT_FALSE) res = 1;
+        VariantClear(&v);
+    }
+    return res;
+}
+
+static int cached_int_prop(IUIAutomationElement *el, PROPERTYID pid, int def) {
+    VARIANT v; VariantInit(&v);
+    int res = def;
+    if (SUCCEEDED(IUIAutomationElement_GetCachedPropertyValue(el, pid, &v))) {
+        if (v.vt == VT_I4) res = (int)v.lVal;
+        else if (v.vt == VT_BOOL) res = (v.boolVal != VARIANT_FALSE) ? 1 : 0;
+        VariantClear(&v);
+    }
+    return res;
+}
+
+static void cached_str_prop(IUIAutomationElement *el, PROPERTYID pid, char *out, size_t cap) {
+    out[0] = '\0';
+    VARIANT v; VariantInit(&v);
+    if (SUCCEEDED(IUIAutomationElement_GetCachedPropertyValue(el, pid, &v))) {
+        if (v.vt == VT_BSTR && v.bstrVal) bstr_utf8(v.bstrVal, out, cap);
+        VariantClear(&v);
+    }
+}
+
+// Resident single-IPC batched UIA tree read (FindAllBuildCache -> zero per-node COM round-trips!).
+// meta2 (optional): meta2[0] = node_count, meta2[1] = truncated (0/1).
+int32_t haemo_uia_read_tree_v2(uint64_t uia_h, uint64_t hwnd_u64, int32_t max_elements, int32_t max_depth,
+                               uint8_t *out_json, size_t out_cap, int32_t *meta2, size_t meta_len) {
     HWND hwnd = (HWND)(uintptr_t)hwnd_u64;
     if (!hwnd || !IsWindow(hwnd) || !out_json || out_cap < 16) return -1;
-    HRESULT hrInit = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    IUIAutomation *uia = NULL;
-    if (FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
-                                &IID_IUIAutomation, (void **)&uia)) || !uia) {
-        if (SUCCEEDED(hrInit)) CoUninitialize();
-        return -2;
+    if ((haemo_desktop_status() & 1) == 0) return -21; // Desktop locked / secure desktop -> fail closed!
+    if (hwnd_is_protected(hwnd)) return -20;           // WDA_EXCLUDEFROMCAPTURE -> fail closed!
+
+    HaemoUiaResident *r = (HaemoUiaResident *)(uintptr_t)uia_h;
+    uint64_t temp_h = 0;
+    if (!r) {
+        temp_h = haemo_uia_open();
+        r = (HaemoUiaResident *)(uintptr_t)temp_h;
+        if (!r) return -2;
     }
+
     IUIAutomationElement *root = NULL;
-    if (FAILED(IUIAutomation_ElementFromHandle(uia, (UIA_HWND)hwnd, &root)) || !root) {
-        IUIAutomation_Release(uia);
-        if (SUCCEEDED(hrInit)) CoUninitialize();
+    if (FAILED(IUIAutomation_ElementFromHandle(r->uia, (UIA_HWND)hwnd, &root)) || !root) {
+        if (temp_h) haemo_uia_close(temp_h);
         return -3;
     }
-    IUIAutomationTreeWalker *walker = NULL;
-    if (FAILED(IUIAutomation_get_ControlViewWalker(uia, &walker)) || !walker) {
-        IUIAutomationElement_Release(root); IUIAutomation_Release(uia);
-        if (SUCCEEDED(hrInit)) CoUninitialize();
-        return -4;
-    }
-    WalkCtx w = { walker, (char *)out_json, out_cap, 0, 0, 128 };
-    w.buf[w.pos++] = '[';
-    walk_tree(&w, root, 0);
-    if (w.pos + 2 <= w.cap) w.buf[w.pos++] = ']';
+    RECT wrc = {0, 0, 0, 0};
+    GetWindowRect(hwnd, &wrc);
+    int mn = (max_elements > 0 && max_elements <= 512) ? max_elements : 128;
 
-    IUIAutomationTreeWalker_Release(walker);
+    // Fast path: single-IPC FindAllBuildCache fetches all descendants + all 18 properties at once!
+    IUIAutomationElementArray *arr = NULL;
+    if (r->true_cond && r->cache_req &&
+        SUCCEEDED(IUIAutomationElement_FindAllBuildCache(root, TreeScope_Descendants, r->true_cond, r->cache_req, &arr)) && arr) {
+        int total = 0;
+        IUIAutomationElementArray_get_Length(arr, &total);
+        char *buf = (char *)out_json;
+        size_t pos = 0;
+        buf[pos++] = '[';
+        int emitted = 0, trunc = 0;
+        for (int i = 0; i < total; i++) {
+            if (emitted >= mn || pos + 384 >= out_cap) { trunc = 1; break; }
+            IUIAutomationElement *el = NULL;
+            if (FAILED(IUIAutomationElementArray_GetElement(arr, i, &el)) || !el) continue;
+
+            CONTROLTYPEID ct = 0;
+            BOOL is_pwd = FALSE, is_en = TRUE, is_foc = FALSE;
+            RECT br = {0, 0, 0, 0};
+            UIA_HWND nhwnd = NULL;
+            IUIAutomationElement_get_CachedControlType(el, &ct);
+            IUIAutomationElement_get_CachedIsPassword(el, &is_pwd);
+            IUIAutomationElement_get_CachedIsEnabled(el, &is_en);
+            IUIAutomationElement_get_CachedHasKeyboardFocus(el, &is_foc);
+            IUIAutomationElement_get_CachedBoundingRectangle(el, &br);
+            IUIAutomationElement_get_CachedNativeWindowHandle(el, &nhwnd);
+            if (!is_pwd && nhwnd && ct == UIA_EditControlTypeId && (GetWindowLongPtrW((HWND)nhwnd, GWL_STYLE) & ES_PASSWORD)) {
+                is_pwd = TRUE;
+            }
+            BSTR bName = NULL, bAid = NULL;
+            IUIAutomationElement_get_CachedName(el, &bName);
+            IUIAutomationElement_get_CachedAutomationId(el, &bAid);
+            char name_u[128], aid_u[128], val_u[128];
+            bstr_utf8(bName, name_u, sizeof(name_u));
+            bstr_utf8(bAid, aid_u, sizeof(aid_u));
+            if (bName) SysFreeString(bName);
+            if (bAid) SysFreeString(bAid);
+
+            int p_inv = cached_bool_prop(el, UIA_IsInvokePatternAvailablePropertyId);
+            int p_tog = cached_bool_prop(el, UIA_IsTogglePatternAvailablePropertyId);
+            int p_sel = cached_bool_prop(el, UIA_IsSelectionItemPatternAvailablePropertyId);
+            int p_val = cached_bool_prop(el, UIA_IsValuePatternAvailablePropertyId);
+            int p_exp = cached_bool_prop(el, UIA_IsExpandCollapsePatternAvailablePropertyId);
+            int p_scr = cached_bool_prop(el, UIA_IsScrollPatternAvailablePropertyId);
+            int tstate = p_tog ? cached_int_prop(el, UIA_ToggleToggleStatePropertyId, -1) : -1;
+            int estate = p_exp ? cached_int_prop(el, UIA_ExpandCollapseExpandCollapseStatePropertyId, -1) : -1;
+            int sstate = p_sel ? cached_int_prop(el, UIA_SelectionItemIsSelectedPropertyId, -1) : -1;
+            val_u[0] = '\0';
+            if (p_val && !is_pwd) cached_str_prop(el, UIA_ValueValuePropertyId, val_u, sizeof(val_u));
+            IUIAutomationElement_Release(el);
+
+            char eid[65]; elem_handle(aid_u, emitted, eid);
+            const char *disp = is_pwd ? "[REDACTED]" : name_u;
+            const char *vdisp = is_pwd ? "[REDACTED]" : val_u;
+            int rx = br.left - wrc.left, ry = br.top - wrc.top;
+            int rw = br.right - br.left, rh = br.bottom - br.top;
+            int n = snprintf(buf + pos, out_cap - pos, "%s{\"element\":\"%s\",\"role\":\"%s\",\"name\":\"", emitted ? "," : "", eid, ct_role(ct));
+            if (n > 0 && pos + (size_t)n < out_cap) pos += (size_t)n;
+            pos = esc_append(buf, out_cap, pos, disp);
+            n = snprintf(buf + pos, out_cap - pos, "\",\"value\":\"");
+            if (n > 0 && pos + (size_t)n < out_cap) pos += (size_t)n;
+            pos = esc_append(buf, out_cap, pos, vdisp);
+            char pats[96]; pats[0] = '\0'; int pc = 0;
+            if (p_inv) { strcat(pats, "\"invoke\""); pc++; }
+            if (p_tog) { if (pc++) strcat(pats, ","); strcat(pats, "\"toggle\""); }
+            if (p_sel) { if (pc++) strcat(pats, ","); strcat(pats, "\"select\""); }
+            if (p_val && !is_pwd) { if (pc++) strcat(pats, ","); strcat(pats, "\"set_value\""); }
+            if (p_exp) { if (pc++) strcat(pats, ","); strcat(pats, "\"expand\",\"collapse\""); }
+            if (p_scr) { if (pc++) strcat(pats, ","); strcat(pats, "\"scroll\""); }
+            n = snprintf(buf + pos, out_cap - pos,
+                         "\",\"bounds\":[%d,%d,%d,%d],\"enabled\":%s,\"focused\":%s,\"redacted\":%s,\"toggleState\":%d,\"expandState\":%d,\"selected\":%d,\"patterns\":[%s]}",
+                         rx, ry, rw, rh, is_en ? "true" : "false", is_foc ? "true" : "false", is_pwd ? "true" : "false",
+                         tstate, estate, sstate, pats);
+            if (n > 0 && pos + (size_t)n < out_cap) pos += (size_t)n;
+            emitted++;
+        }
+        if (pos + 2 <= out_cap) buf[pos++] = ']';
+        if (meta2 && meta_len >= 2) { meta2[0] = emitted; meta2[1] = trunc; }
+        IUIAutomationElementArray_Release(arr);
+        IUIAutomationElement_Release(root);
+        if (temp_h) haemo_uia_close(temp_h);
+        return (int32_t)pos;
+    }
+
+    // Fallback walker if FindAllBuildCache unavailable
+    int md = (max_depth > 0 && max_depth <= 32) ? max_depth : 8;
+    WalkCtx w = { r->walker, (char *)out_json, out_cap, 0, 0, mn, md, 0, wrc };
+    w.buf[w.pos++] = '[';
+    walk_tree_v2(&w, root, 0);
+    if (w.pos + 2 <= w.cap) w.buf[w.pos++] = ']';
+    if (meta2 && meta_len >= 2) { meta2[0] = w.count; meta2[1] = w.truncated; }
+
     IUIAutomationElement_Release(root);
-    IUIAutomation_Release(uia);
-    if (SUCCEEDED(hrInit)) CoUninitialize();
+    if (temp_h) haemo_uia_close(temp_h);
     return (int32_t)w.pos;
+}
+
+int32_t haemo_uia_read_tree(uint64_t hwnd_u64, uint8_t *out_json, size_t out_cap) {
+    return haemo_uia_read_tree_v2(0, hwnd_u64, 128, 8, out_json, out_cap, NULL, 0);
 }
 
 typedef struct FindCtx {
@@ -377,7 +662,7 @@ typedef struct FindCtx {
 } FindCtx;
 
 static void find_elem(FindCtx *f, IUIAutomationElement *el, int depth) {
-    if (!el || f->found || depth > 8 || f->idx >= 128) return;
+    if (!el || f->found || depth > 16 || f->idx >= 512) return;
     if (depth > 0) {
         BSTR bAid = NULL;
         IUIAutomationElement_get_CurrentAutomationId(el, &bAid);
@@ -404,38 +689,55 @@ static void find_elem(FindCtx *f, IUIAutomationElement *el, int depth) {
     }
 }
 
-int32_t haemo_uia_act_background(uint64_t hwnd_u64, const uint8_t *elem_id, size_t elem_len, int32_t action_kind) {
+// Resident UIA targeted action:
+// action_kind: 1=invoke, 2=toggle, 3=select, 4=set_value, 5=expand, 6=collapse, 7=scroll_down, 8=scroll_up, 9=bg_click, 10=fg_click (requires active lease verified by Blood!)
+// Return codes: 0=ok, -10=not_found, -11=unsupported, -12=denied(disabled/password), -13=failed, -20=protected, -21=locked
+int32_t haemo_uia_act_v2(uint64_t uia_h, uint64_t hwnd_u64, const uint8_t *elem_id, size_t elem_len,
+                         int32_t action_kind, const uint8_t *arg_utf8, size_t arg_len) {
     HWND hwnd = (HWND)(uintptr_t)hwnd_u64;
     if (!hwnd || !IsWindow(hwnd) || !elem_id || elem_len == 0 || elem_len > 64) return -1;
-    char target[65]; memcpy(target, elem_id, elem_len); target[elem_len] = '\0';
+    if ((haemo_desktop_status() & 1) == 0) return -21;
+    if (hwnd_is_protected(hwnd)) return -20;
 
-    HRESULT hrInit = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    IUIAutomation *uia = NULL;
-    if (FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
-                                &IID_IUIAutomation, (void **)&uia)) || !uia) {
-        if (SUCCEEDED(hrInit)) CoUninitialize();
-        return -2;
+    char target[65]; memcpy(target, elem_id, elem_len); target[elem_len] = '\0';
+    HaemoUiaResident *r = (HaemoUiaResident *)(uintptr_t)uia_h;
+    uint64_t temp_h = 0;
+    if (!r) {
+        temp_h = haemo_uia_open();
+        r = (HaemoUiaResident *)(uintptr_t)temp_h;
+        if (!r) return -2;
     }
+
     IUIAutomationElement *root = NULL;
-    if (FAILED(IUIAutomation_ElementFromHandle(uia, (UIA_HWND)hwnd, &root)) || !root) {
-        IUIAutomation_Release(uia);
-        if (SUCCEEDED(hrInit)) CoUninitialize();
+    if (FAILED(IUIAutomation_ElementFromHandle(r->uia, (UIA_HWND)hwnd, &root)) || !root) {
+        if (temp_h) haemo_uia_close(temp_h);
         return -3;
     }
-    IUIAutomationTreeWalker *walker = NULL;
-    if (FAILED(IUIAutomation_get_ControlViewWalker(uia, &walker)) || !walker) {
-        IUIAutomationElement_Release(root); IUIAutomation_Release(uia);
-        if (SUCCEEDED(hrInit)) CoUninitialize();
-        return -4;
-    }
 
-    FindCtx f = { walker, target, 0, NULL };
-    find_elem(&f, root, 0);
+    FindCtx f = { r->walker, target, 0, NULL };
+    // Fast single-IPC lookup by AutomationId before falling back to tree walk!
+    wchar_t wtid[65] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, target, -1, wtid, 64);
+    VARIANT v_aid; VariantInit(&v_aid);
+    v_aid.vt = VT_BSTR; v_aid.bstrVal = SysAllocString(wtid);
+    IUIAutomationCondition *aid_cond = NULL;
+    if (v_aid.bstrVal && SUCCEEDED(IUIAutomation_CreatePropertyCondition(r->uia, UIA_AutomationIdPropertyId, v_aid, &aid_cond)) && aid_cond) {
+        IUIAutomationElement_FindFirst(root, TreeScope_Descendants, aid_cond, &f.found);
+        IUIAutomationCondition_Release(aid_cond);
+    }
+    VariantClear(&v_aid);
+    if (!f.found) find_elem(&f, root, 0);
     int32_t rc = -10;
     if (f.found) {
         BOOL enabled = TRUE, is_pwd = FALSE;
         IUIAutomationElement_get_CurrentIsEnabled(f.found, &enabled);
         IUIAutomationElement_get_CurrentIsPassword(f.found, &is_pwd);
+        UIA_HWND nhwnd = NULL;
+        if (!is_pwd && SUCCEEDED(IUIAutomationElement_get_CurrentNativeWindowHandle(f.found, &nhwnd)) && nhwnd) {
+            CONTROLTYPEID ct = 0;
+            IUIAutomationElement_get_CurrentControlType(f.found, &ct);
+            if (ct == UIA_EditControlTypeId && (GetWindowLongPtrW((HWND)nhwnd, GWL_STYLE) & ES_PASSWORD)) is_pwd = TRUE;
+        }
         if (!enabled || is_pwd) {
             rc = -12;
         } else {
@@ -461,6 +763,64 @@ int32_t haemo_uia_act_background(uint64_t hwnd_u64, const uint8_t *elem_id, size
                     IUIAutomationSelectionItemPattern_Release(sel);
                 }
                 IUnknown_Release(p);
+            } else if (action_kind == 4 && SUCCEEDED(IUIAutomationElement_GetCurrentPattern(f.found, UIA_ValuePatternId, &p)) && p) {
+                IUIAutomationValuePattern *vp = NULL;
+                if (SUCCEEDED(IUnknown_QueryInterface(p, &IID_IUIAutomationValuePattern, (void **)&vp)) && vp) {
+                    wchar_t wval[512] = {0};
+                    if (arg_utf8 && arg_len > 0) {
+                        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)arg_utf8, (int)(arg_len < 511 ? arg_len : 511), wval, 511);
+                        wval[n > 0 ? n : 0] = 0;
+                    }
+                    BSTR bv = SysAllocString(wval);
+                    rc = (bv && SUCCEEDED(IUIAutomationValuePattern_SetValue(vp, bv))) ? 0 : -13;
+                    if (bv) SysFreeString(bv);
+                    IUIAutomationValuePattern_Release(vp);
+                }
+                IUnknown_Release(p);
+            } else if ((action_kind == 5 || action_kind == 6) && SUCCEEDED(IUIAutomationElement_GetCurrentPattern(f.found, UIA_ExpandCollapsePatternId, &p)) && p) {
+                IUIAutomationExpandCollapsePattern *ep = NULL;
+                if (SUCCEEDED(IUnknown_QueryInterface(p, &IID_IUIAutomationExpandCollapsePattern, (void **)&ep)) && ep) {
+                    HRESULT hr = (action_kind == 5) ? IUIAutomationExpandCollapsePattern_Expand(ep) : IUIAutomationExpandCollapsePattern_Collapse(ep);
+                    rc = SUCCEEDED(hr) ? 0 : -13;
+                    IUIAutomationExpandCollapsePattern_Release(ep);
+                }
+                IUnknown_Release(p);
+            } else if ((action_kind == 7 || action_kind == 8) && SUCCEEDED(IUIAutomationElement_GetCurrentPattern(f.found, UIA_ScrollPatternId, &p)) && p) {
+                IUIAutomationScrollPattern *sp = NULL;
+                if (SUCCEEDED(IUnknown_QueryInterface(p, &IID_IUIAutomationScrollPattern, (void **)&sp)) && sp) {
+                    enum ScrollAmount amt = (action_kind == 7) ? ScrollAmount_SmallIncrement : ScrollAmount_SmallDecrement;
+                    rc = SUCCEEDED(IUIAutomationScrollPattern_Scroll(sp, ScrollAmount_NoAmount, amt)) ? 0 : -13;
+                    IUIAutomationScrollPattern_Release(sp);
+                }
+                IUnknown_Release(p);
+            } else if (action_kind == 9) {
+                // Background window-message click without moving system cursor or stealing foreground focus!
+                HWND target_h = (nhwnd && IsWindow((HWND)nhwnd)) ? (HWND)nhwnd : hwnd;
+                RECT cr = {0, 0, 0, 0}; GetClientRect(target_h, &cr);
+                LPARAM lp = MAKELPARAM((cr.right - cr.left) / 2, (cr.bottom - cr.top) / 2);
+                PostMessageW(target_h, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+                PostMessageW(target_h, WM_LBUTTONUP, 0, lp);
+                rc = 0;
+            } else if (action_kind == 10) {
+                // Explicit foreground fallback click (ONLY reachable when Blood verified active foreground lease!)
+                RECT br = {0, 0, 0, 0};
+                if (SUCCEEDED(IUIAutomationElement_get_CurrentBoundingRectangle(f.found, &br)) && br.right > br.left && br.bottom > br.top) {
+                    SetForegroundWindow(hwnd);
+                    Sleep(20);
+                    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    if (vw > 1 && vh > 1) {
+                        int cx = (br.left + br.right) / 2, cy = (br.top + br.bottom) / 2;
+                        INPUT inps[3]; memset(inps, 0, sizeof(inps));
+                        inps[0].type = INPUT_MOUSE;
+                        inps[0].mi.dx = (LONG)(((int64_t)(cx - vx) * 65535) / (vw - 1));
+                        inps[0].mi.dy = (LONG)(((int64_t)(cy - vy) * 65535) / (vh - 1));
+                        inps[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                        inps[1].type = INPUT_MOUSE; inps[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+                        inps[2].type = INPUT_MOUSE; inps[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                        rc = (SendInput(3, inps, sizeof(INPUT)) == 3) ? 0 : -13;
+                    }
+                } else { rc = -13; }
             } else {
                 rc = -11;
             }
@@ -468,9 +828,11 @@ int32_t haemo_uia_act_background(uint64_t hwnd_u64, const uint8_t *elem_id, size
         IUIAutomationElement_Release(f.found);
     }
 
-    IUIAutomationTreeWalker_Release(walker);
     IUIAutomationElement_Release(root);
-    IUIAutomation_Release(uia);
-    if (SUCCEEDED(hrInit)) CoUninitialize();
+    if (temp_h) haemo_uia_close(temp_h);
     return rc;
+}
+
+int32_t haemo_uia_act_background(uint64_t hwnd_u64, const uint8_t *elem_id, size_t elem_len, int32_t action_kind) {
+    return haemo_uia_act_v2(0, hwnd_u64, elem_id, elem_len, action_kind, NULL, 0);
 }

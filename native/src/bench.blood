@@ -451,6 +451,84 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
     let ws_kib = pm1.working_set / 1024
     out.push_str("  Idle CPU: $cpu_pct% of 1 core, Private Bytes: $priv_kib KiB, Working Set: $ws_kib KiB\n")
 
+    // 6. Resident Blood-Native CUA Benchmarks (Consented Synthetic Target, Zero Child Processes!)
+    out.push_str("\n[6] Resident Blood-Native CUA Benchmarks (Consented Synthetic Target, N=$n)\n")
+    let schema_json = mcp_tools_list_json()
+    let cua_schema_only = cua_mcp_tools_json_fragment()
+    out.push_str("  Agent-Facing MCP Schema Size: total(17 tools)=${schema_json.len()} B, cua_only(5 tools)=${cua_schema_only.len()} B\n")
+    let synth_c = WinShim.synth_open()
+    if synth_c != 0 {
+        let hwnd_c = WinShim.synth_hwnd(synth_c)
+        WinDll.sleep_ms(60)
+        let c_eng = host_engine_new("demo", "bench-cua", "cua-bench", "", false)
+        session_grant_scopes(mut c_eng.session, ["connect", "view", "window", "inspect", "semantic"])
+        engine_register_window(mut c_eng, "sample", hwnd_c)
+
+        let fg_c0 = get_foreground_hwnd()
+        let (cx_c0, cy_c0) = get_cursor_xy()
+        let pm_c0 = read_proc_telemetry()
+
+        let disc_s = Vec.with_capacity<u64>(n)
+        let obs_tree_s = Vec.with_capacity<u64>(n)
+        let obs_diff_s = Vec.with_capacity<u64>(n)
+        let obs_shot_s = Vec.with_capacity<u64>(n)
+        let act_inv_s = Vec.with_capacity<u64>(n)
+        let act_val_s = Vec.with_capacity<u64>(n)
+        let last_shot_bytes: u64 = 0
+        let last_tree_bytes: u64 = 0
+
+        let a_disc = std.bytes.of_str("{}")
+        let a_tree = std.bytes.of_str("{\"window\":\"sample\",\"includeTree\":true,\"includeScreenshot\":false}")
+        let a_diff = std.bytes.of_str("{\"window\":\"sample\",\"includeTree\":true,\"diff\":true}")
+        let a_shot = std.bytes.of_str("{\"window\":\"sample\",\"includeTree\":true,\"includeScreenshot\":true,\"includeBase64\":true}")
+        let a_inv  = std.bytes.of_str("{\"window\":\"sample\",\"element\":\"5001\",\"action\":\"invoke\"}")
+        let a_val  = std.bytes.of_str("{\"window\":\"sample\",\"element\":\"5004\",\"action\":\"set_value\",\"value\":\"bench-note\"}")
+
+        // Warm up resident UIA COM once
+        let _ = cua_observe(mut c_eng, a_tree)
+        for _ in 0..n {
+            let t0 = std.perf.now_ns()
+            let _ = cua_discover(mut c_eng, a_disc)
+            let t1 = std.perf.now_ns()
+            let rt = cua_observe(mut c_eng, a_tree)
+            let t2 = std.perf.now_ns()
+            let _ = cua_observe(mut c_eng, a_diff)
+            let t3 = std.perf.now_ns()
+            let rs = cua_observe(mut c_eng, a_shot)
+            let t4 = std.perf.now_ns()
+            let _ = cua_act(mut c_eng, a_inv)
+            let t5 = std.perf.now_ns()
+            let _ = cua_act(mut c_eng, a_val)
+            let t6 = std.perf.now_ns()
+            disc_s.push(t1 - t0)
+            obs_tree_s.push(t2 - t1)
+            obs_diff_s.push(t3 - t2)
+            obs_shot_s.push(t4 - t3)
+            act_inv_s.push(t5 - t4)
+            act_val_s.push(t6 - t5)
+            last_tree_bytes = rt.len()
+            last_shot_bytes = rs.len()
+        }
+        let pm_c1 = read_proc_telemetry()
+        let fg_c1 = get_foreground_hwnd()
+        let (cx_c1, cy_c1) = get_cursor_xy()
+        sort_u64(mut disc_s)
+        sort_u64(mut obs_tree_s)
+        sort_u64(mut obs_diff_s)
+        sort_u64(mut obs_shot_s)
+        sort_u64(mut act_inv_s)
+        sort_u64(mut act_val_s)
+        out.push_str("  cua.discover:                p50=${pct_us(disc_s, 50)} us, p95=${pct_us(disc_s, 95)} us\n")
+        out.push_str("  cua.observe (resident tree): p50=${pct_us(obs_tree_s, 50)} us, p95=${pct_us(obs_tree_s, 95)} us (payload=${last_tree_bytes} B)\n")
+        out.push_str("  cua.observe (diff unchanged):p50=${pct_us(obs_diff_s, 50)} us, p95=${pct_us(obs_diff_s, 95)} us\n")
+        out.push_str("  cua.observe (tree+PNG+b64):  p50=${pct_us(obs_shot_s, 50)} us, p95=${pct_us(obs_shot_s, 95)} us (payload=${last_shot_bytes} B)\n")
+        out.push_str("  cua.act (bg invoke):         p50=${pct_us(act_inv_s, 50)} us, p95=${pct_us(act_inv_s, 95)} us\n")
+        out.push_str("  cua.act (bg set_value):      p50=${pct_us(act_val_s, 50)} us, p95=${pct_us(act_val_s, 95)} us\n")
+        out.push_str("  Resident CUA Footprint:      Private=${pm_c1.private_bytes / 1024} KiB (delta=${if pm_c1.private_bytes > pm_c0.private_bytes { (pm_c1.private_bytes - pm_c0.private_bytes) / 1024 } else { 0 }} KiB), fg_unchanged=${fg_c0 == fg_c1}, cursor_unchanged=${cx_c0 == cx_c1 && cy_c0 == cy_c1}\n")
+        host_engine_cleanup(mut c_eng)
+        WinShim.synth_close(synth_c)
+    }
+
     let text = out.to_str() catch { std.Malformed { .. } => "" }
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text))
 }

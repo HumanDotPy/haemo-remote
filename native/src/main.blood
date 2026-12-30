@@ -173,6 +173,9 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
             if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
                 let resp = engine_dispatch_envelope(mut eng, f.payload)
                 if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp)) { break }
+            } else if f.channel == CHAN_CONTROL && f.kind == KIND_CUA_REQ {
+                let resp = cua_dispatch_envelope(mut eng, f.payload)
+                if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_RESP, std.bytes.of_str(resp)) { break }
             } else if f.channel == CHAN_CONTROL && f.kind == KIND_INTERACTIVE_INPUT {
                 // Scoped rich interactive pointer (down/up drag, middle click, scroll wheel, flush)
                 if session_has_scope(eng.session, "input") {
@@ -384,6 +387,7 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
                 }
                 if dxgi == 0 || dxgi_mon != eng.active_stream_mon {
                     file_recv_abort(mut file_rx)
+        host_engine_cleanup(mut eng)
         if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
         if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
         if dxgi != 0 { WinShim.dxgi_close(dxgi) }
@@ -439,6 +443,7 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
         }
 
         file_recv_abort(mut file_rx)
+        host_engine_cleanup(mut eng)
         if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
         if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
         if dxgi != 0 { WinShim.dxgi_close(dxgi) }
@@ -1415,6 +1420,136 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, 
         failed += 1; print_out("[FAIL] 10. Audio/AddressBook/Input (aud=$aud_ok ab=$ab_ok inp=$inp_ok)\n")
     }
 
+    // Test 11: Resident Blood-Native CUA (Discover, Observe Tree+PNG+Diff+Redaction, Bg Act+Verify, SetValue, Foreground Lease Gate & Remote mTLS 1.3 Parity)
+    let t11_ok = false
+    let synth11 = WinShim.synth_open()
+    let id_h11 = WinShim.identity_create(std.bytes.of_str("cua-host"), 0)
+    let id_c11 = WinShim.identity_create(std.bytes.of_str("cua-cli"), 0)
+    let (ls11, port11) = tcp_listen_loopback(0)
+    if synth11 != 0 && id_h11 != 0 && id_c11 != 0 && ls11 != 0 {
+        let hwnd11 = WinShim.synth_hwnd(synth11)
+        WinDll.sleep_ms(60)
+        let fg11_0 = get_foreground_hwnd()
+        let (cx11_0, cy11_0) = get_cursor_xy()
+        let disc_ok = false
+        let obs_ok = false
+        let diff_ok = false
+        let act_inv_ok = false
+        let act_val_ok = false
+        let pwd_blk_ok = false
+        let lease_gate_ok = false
+        let verify_ok = false
+        let rev_blk_ok = false
+
+        scope {
+            let srv11 = fork {
+                let cs = tcp_accept_one(ls11)
+                if cs != 0 {
+                    let t11 = WinShim.tls_accept(cs, id_h11, 5000)
+                    if t11 != 0 {
+                        if tls_handshake_hello_server(t11) == 1 {
+                            let eng = host_engine_new("demo", tls_peer_fp_str(t11), "cua-agent", "", false)
+                            session_grant_scopes(mut eng.session, ["connect", "view", "window", "inspect", "semantic", "input"])
+                            engine_register_window(mut eng, "sample", hwnd11)
+                            let step: u64 = 0
+                            loop () {
+                                let fr = tls_recv_frame(t11)
+                                if !fr.ok { break }
+                                if fr.channel == CHAN_CONTROL && fr.kind == KIND_CUA_REQ {
+                                    if step == 11 {
+                                        engine_revoke_window(mut eng, "sample")
+                                    }
+                                    let resp = cua_dispatch_envelope(mut eng, fr.payload)
+                                    let _ = tls_send_frame(t11, CHAN_CONTROL, KIND_CUA_RESP, std.bytes.of_str(resp))
+                                    step += 1
+                                }
+                            }
+                            host_engine_cleanup(mut eng)
+                        }
+                        WinShim.tls_close(t11)
+                    } else { tcp_close(cs) }
+                }
+            }
+            let c11 = tcp_connect_loopback(port11)
+            let tc11 = if c11 != 0 { WinShim.tls_connect(c11, id_c11, 5000) } else { 0 }
+            if tc11 != 0 && tls_handshake_hello_client(tc11, 1, 1) == 1 {
+                // 0. cua.discover
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.discover\",\"params\":{}}"))
+                let s0 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                disc_ok = s0.contains("\"ok\":true") && s0.contains("\"window\":\"sample\"") && s0.contains("\"resident\":true")
+
+                // 1. cua.observe (tree + PNG screenshot + base64 + redacted password)
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.observe\",\"params\":{\"window\":\"sample\",\"includeTree\":true,\"includeScreenshot\":true}}"))
+                let s1 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                obs_ok = s1.contains("\"ok\":true") && s1.contains("Submit") && s1.contains("initial-note") &&
+                         s1.contains("[REDACTED]") && !s1.contains("TopSecretPassword123!") &&
+                         s1.contains("\"mime\":\"image/png\"") && s1.contains("\"base64\":\"iVBOR")
+
+                // 2. cua.observe with diff:true on unchanged tree -> changed:false, elements:null!
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.observe\",\"params\":{\"window\":\"sample\",\"includeTree\":true,\"diff\":true}}"))
+                let s2 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                diff_ok = s2.contains("\"changed\":false") && s2.contains("\"elements\":null")
+
+                // 3. cua.act background invoke Submit (5001) + built-in verify StatusLabel (5005) contains "Submitted 1"
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5001\",\"action\":\"invoke\",\"verifyElement\":\"5005\",\"expectTextContains\":\"Submitted 1\"}}"))
+                let s3 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                act_inv_ok = s3.contains("\"dispatched\":true") && s3.contains("\"verified\":true") &&
+                             s3.contains("\"foregroundChanged\":false") && s3.contains("\"cursorMoved\":false")
+
+                // 4. cua.act background set_value on NoteInput (5004) + built-in verify expectValue="blood-cua-ok"
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5004\",\"action\":\"set_value\",\"value\":\"blood-cua-ok\",\"expectValue\":\"blood-cua-ok\"}}"))
+                let s4 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                act_val_ok = s4.contains("\"dispatched\":true") && s4.contains("\"verified\":true")
+
+                // 5. cua.act set_value on Password field (5003) -> MUST be DENIED!
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5003\",\"action\":\"set_value\",\"value\":\"hacked\"}}"))
+                let s5 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                pwd_blk_ok = s5.contains("\"error\":\"denied\"")
+
+                // 6. cua.act mode:foreground WITHOUT lease -> MUST fail closed with lease_required!
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
+                let s6 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+
+                // 7. cua.lease acquire (quietMs:0 for test) -> active:true
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.lease\",\"params\":{\"action\":\"acquire\",\"window\":\"sample\",\"leaseMs\":5000,\"quietMs\":0}}"))
+                let s7 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+
+                // 8. cua.lease release -> active:false
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.lease\",\"params\":{\"action\":\"release\"}}"))
+                let s8 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+
+                // 9. cua.act mode:foreground AFTER release -> MUST fail closed again!
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
+                let s9 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                lease_gate_ok = s6.contains("\"error\":\"lease_required\"") && s7.contains("\"active\":true") && s8.contains("\"active\":false") && s9.contains("\"error\":\"lease_required\"")
+
+                // 10. cua.verify polling check on NoteInput (5004)
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.verify\",\"params\":{\"window\":\"sample\",\"element\":\"5004\",\"expectValue\":\"blood-cua-ok\",\"timeoutMs\":200}}"))
+                let s10 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                verify_ok = s10.contains("\"verified\":true")
+
+                // 11. After host live window revoke -> cua.observe MUST fail closed with denied!
+                let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.observe\",\"params\":{\"window\":\"sample\"}}"))
+                let s11 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                rev_blk_ok = s11.contains("\"error\":\"denied\"")
+
+                WinShim.tls_close(tc11)
+            }
+            std.tasks.Task.join_ok(move srv11)
+        }
+        let fg11_1 = get_foreground_hwnd()
+        let (cx11_1, cy11_1) = get_cursor_xy()
+        t11_ok = disc_ok && obs_ok && diff_ok && act_inv_ok && act_val_ok && pwd_blk_ok &&
+                 lease_gate_ok && verify_ok && rev_blk_ok &&
+                 fg11_0 == fg11_1 && cx11_0 == cx11_1 && cy11_0 == cy11_1
+    }
+    if ls11 != 0 { tcp_close(ls11) }
+    if id_h11 != 0 { WinShim.identity_destroy(id_h11) }
+    if id_c11 != 0 { WinShim.identity_destroy(id_c11) }
+    if synth11 != 0 { WinShim.synth_close(synth11) }
+    if t11_ok { passed += 1; print_out("[PASS] 11. Resident Blood-Native CUA over mTLS 1.3 (discover, observe+PNG+diff, bg invoke/set_value+verify, pwd redact, lease gate, revoke & cursor invariance)\n") }
+    else { failed += 1; print_out("[FAIL] 11. Resident Blood-Native CUA\n") }
+
     print_out("\nSelf-test summary: $passed passed, $failed failed\n")
     if failed == 0 { 0 } else { 1 }
 }
@@ -1643,10 +1778,35 @@ pub fn main() -> u8 {
                             }
                             return run_mcp_remote(host_ip, port, cname, pin)
                         }
-                        let synth = args.len() >= 2 && args[1] == "--synthetic"
+                        let synth = false
+                        let demo_t = false
+                        let allow_in = false
+                        let allow_wt = ""
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i] == "--synthetic" { synth = true; i += 1 }
+                            else if args[i] == "--demo-target" { demo_t = true; i += 1 }
+                            else if args[i] == "--allow-input" { allow_in = true; i += 1 }
+                            else if args[i] == "--allow-window-title" && i + 1 < args.len() { allow_wt = args[i + 1].clone(); i += 2 }
+                            else { i += 1 }
+                        }
+                        let synth_h: u64 = if demo_t { WinShim.synth_open() } else { 0 }
+                        if synth_h != 0 { WinDll.sleep_ms(60) }
                         let eng = host_engine_new("demo", "local-stdio", "mcp-client", "", synth)
-                        session_grant_scopes(mut eng.session, ["connect", "view", "window", "inspect", "semantic"])
+                        let scs: Vec<str> = ["connect", "view", "window", "inspect", "semantic"]
+                        if allow_in { scs.push("input") }
+                        session_grant_scopes(mut eng.session, scs)
+                        if synth_h != 0 {
+                            let sh = WinShim.synth_hwnd(synth_h)
+                            if sh != 0 { engine_register_window(mut eng, "sample", sh) }
+                        }
+                        if !allow_wt.is_empty() {
+                            let (wh, _) = find_window_by_title_substr(allow_wt)
+                            if wh != 0 { engine_register_window(mut eng, "shared", wh) }
+                        }
                         run_mcp_stdio(mut eng)
+                        host_engine_cleanup(mut eng)
+                        if synth_h != 0 { WinShim.synth_close(synth_h) }
                         return 0
                     }
                     if cmd == "host" {

@@ -623,9 +623,11 @@ void haemo_viewer_close(uint64_t h) {
 #define ID_SYNTH_SUBMIT 5001
 #define ID_SYNTH_CHECK  5002
 #define ID_SYNTH_PWD    5003
+#define ID_SYNTH_NOTE   5004
+#define ID_SYNTH_STATUS 5005
 
 typedef struct HaemoSynthTarget {
-    HWND hwnd; HANDLE thread; HANDLE ready_evt;
+    HWND hwnd; HWND h_status; HANDLE thread; HANDLE ready_evt;
     volatile LONG invoke_count; volatile LONG check_state;
 } HaemoSynthTarget;
 
@@ -636,17 +638,26 @@ static LRESULT CALLBACK synth_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             t = (HaemoSynthTarget *)((CREATESTRUCTW *)lp)->lpCreateParams;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)t);
             CreateWindowExW(0, L"BUTTON", L"Submit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                            20, 20, 120, 32, hwnd, (HMENU)(uintptr_t)ID_SYNTH_SUBMIT, NULL, NULL);
+                            20, 16, 120, 30, hwnd, (HMENU)(uintptr_t)ID_SYNTH_SUBMIT, NULL, NULL);
             CreateWindowExW(0, L"BUTTON", L"EnableSync", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                            20, 64, 160, 28, hwnd, (HMENU)(uintptr_t)ID_SYNTH_CHECK, NULL, NULL);
+                            20, 54, 160, 26, hwnd, (HMENU)(uintptr_t)ID_SYNTH_CHECK, NULL, NULL);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"TopSecretPassword123!",
                             WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
-                            20, 104, 240, 26, hwnd, (HMENU)(uintptr_t)ID_SYNTH_PWD, NULL, NULL);
+                            20, 88, 240, 24, hwnd, (HMENU)(uintptr_t)ID_SYNTH_PWD, NULL, NULL);
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"initial-note",
+                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                            20, 120, 240, 24, hwnd, (HMENU)(uintptr_t)ID_SYNTH_NOTE, NULL, NULL);
+            t->h_status = CreateWindowExW(0, L"STATIC", L"Ready",
+                            WS_CHILD | WS_VISIBLE | SS_LEFT,
+                            160, 20, 200, 24, hwnd, (HMENU)(uintptr_t)ID_SYNTH_STATUS, NULL, NULL);
             return 0;
         }
         case WM_COMMAND:
-            if (LOWORD(wp) == ID_SYNTH_SUBMIT && t) InterlockedIncrement(&t->invoke_count);
-            else if (LOWORD(wp) == ID_SYNTH_CHECK && t) {
+            if (LOWORD(wp) == ID_SYNTH_SUBMIT && t) {
+                LONG cnt = InterlockedIncrement(&t->invoke_count);
+                wchar_t st[64]; swprintf(st, 64, L"Submitted %ld", cnt);
+                if (t->h_status) SetWindowTextW(t->h_status, st);
+            } else if (LOWORD(wp) == ID_SYNTH_CHECK && t) {
                 LRESULT st = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0);
                 InterlockedExchange(&t->check_state, (LONG)(st == BST_CHECKED ? 1 : 0));
             }

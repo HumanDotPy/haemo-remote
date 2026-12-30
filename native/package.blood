@@ -82,8 +82,13 @@ Package {
             "haemo_dxgi_height",
             "haemo_dxgi_acquire",
             "haemo_dxgi_close",
+            "haemo_desktop_status",
+            "haemo_uia_open",
+            "haemo_uia_close",
             "haemo_uia_read_tree",
+            "haemo_uia_read_tree_v2",
             "haemo_uia_act_background",
+            "haemo_uia_act_v2",
             "haemo_ui_banner_start",
             "haemo_ui_banner_is_revoked",
             "haemo_ui_banner_poll_window",
@@ -156,7 +161,8 @@ Package {
                 "oleaut32",
                 "uiautomationcore",
                 "psapi",
-                "comdlg32"
+                "comdlg32",
+                "advapi32"
             ]
         }
     }

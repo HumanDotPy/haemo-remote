@@ -54,9 +54,9 @@ priv fn mcp_extract_id_raw(src: [u8]) -> (bool, str) {
     (true, "null")
 }
 
-priv fn mcp_tools_list_json() -> str {
+pub fn mcp_tools_list_json() -> str {
     let methods = all_v1_methods()
-    let b = std.bytes.Bytes.with_capacity(1024)
+    let b = std.bytes.Bytes.with_capacity(4096)
     b.push_str("{\"tools\":[")
     for i in 0..methods.len() {
         let m = methods[i]
@@ -64,8 +64,32 @@ priv fn mcp_tools_list_json() -> str {
         if i > 0 { b.push_byte(44) }
         b.push_str("{\"name\":\"$m\",\"description\":\"Haemo Remote v1 native tool. Scope: $sc\",\"inputSchema\":{\"type\":\"object\"}}")
     }
+    b.push_byte(44)
+    b.push_str(cua_mcp_tools_json_fragment())
     b.push_str("]}")
     b.to_str() catch { std.Malformed { .. } => "{\"tools\":[]}" }
+}
+
+// Emit MCP tools/call result; if CUA observe returned an inline PNG base64, project it as a native MCP image block too!
+priv fn mcp_write_tool_result(id_raw: str, res_json: str) needs { std.sys.Stdio } {
+    let is_err = res_json.contains("\"error\":")
+    let err_flag = if is_err { "true" } else { "false" }
+    let img_b64 = ""
+    let clean_text = res_json.clone()
+    let cur = std.json.Cursor.new(std.bytes.of_str(res_json))
+    let sc_opt = cur.get_field("screenshot") catch { std.json.Bad { .. } => .None }
+    if sc_opt is .Some(sc) {
+        let b64_opt = sc.get_field("base64") catch { std.json.Bad { .. } => .None }
+        if b64_opt is .Some(bv) {
+            img_b64 = bv.as_str() catch { std.json.Bad { .. } => "" }
+        }
+    }
+    if !img_b64.is_empty() {
+        clean_text = res_json.replace(",\"base64\":\"$img_b64\"", "")
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(clean_text)}\"},{\"type\":\"image\",\"data\":\"$img_b64\",\"mimeType\":\"image/png\"}],\"isError\":$err_flag}}")
+    } else {
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(clean_text)}\"}],\"isError\":$err_flag}}")
+    }
 }
 
 pub fn run_mcp_stdio(mut eng: HostEngine) needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
@@ -136,10 +160,12 @@ pub fn run_mcp_stdio(mut eng: HostEngine) needs { std.sys.Stdio, std.sys.Fs, Win
                 continue
             }
             let received_ns = std.perf.now_ns()
-            let res_json = engine_dispatch(mut eng, tname, raw[a_start..a_end], received_ns)
-            let is_err = res_json.contains("\"error\":")
-            let err_flag = if is_err { "true" } else { "false" }
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(res_json)}\"}],\"isError\":$err_flag}}")
+            let res_json = if is_cua_tool(tname) {
+                cua_dispatch(mut eng, tname, raw[a_start..a_end])
+            } else {
+                engine_dispatch(mut eng, tname, raw[a_start..a_end], received_ns)
+            }
+            mcp_write_tool_result(id_raw, res_json)
         } else {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
         }
@@ -246,7 +272,16 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
                 continue
             }
             let args_txt = std.text.from_utf8_slice(raw[a_start..a_end]) catch { std.Malformed { .. } => "{}" }
-            // Validate locally before even sending over mTLS!
+            if is_cua_tool(tname) {
+                let env = "{\"method\":\"${json_escape_str(tname)}\",\"params\":$args_txt}"
+                if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str(env)) { break }
+                let resp = tls_recv_frame(tls)
+                if !resp.ok { break }
+                let res_json = std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"closed\"}" }
+                mcp_write_tool_result(id_raw, res_json)
+                continue
+            }
+            // Validate v1 params locally before sending over mTLS!
             match validate_v1_params(tname, raw[a_start..a_end]) {
                 .Err(_) => {
                     mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
@@ -259,9 +294,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
             let resp = tls_recv_frame(tls)
             if !resp.ok { break }
             let res_json = std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"error\":\"closed\"}" }
-            let is_err = res_json.contains("\"error\":")
-            let err_flag = if is_err { "true" } else { "false" }
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(res_json)}\"}],\"isError\":$err_flag}}")
+            mcp_write_tool_result(id_raw, res_json)
         } else {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
         }

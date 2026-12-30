@@ -185,8 +185,13 @@ pub shareable extern service WinShim {
     fn dxgi_acquire(h: u64, timeout_ms: u32, mut bgra: [u8], mut dirty: [i32], mut meta4: [i32]) -> i32 = "haemo_dxgi_acquire";
     fn dxgi_close(h: u64) = "haemo_dxgi_close";
 
+    fn desktop_status() -> i32 = "haemo_desktop_status";
+    fn uia_open() -> u64 = "haemo_uia_open";
+    fn uia_close(h: u64) = "haemo_uia_close";
     fn uia_read_tree(hwnd: u64, mut out_json: [u8]) -> i32 = "haemo_uia_read_tree";
+    fn uia_read_tree_v2(uia_h: u64, hwnd: u64, max_elements: i32, max_depth: i32, mut out_json: [u8], mut meta2: [i32]) -> i32 = "haemo_uia_read_tree_v2";
     fn uia_act_background(hwnd: u64, elem_id: [u8], action_kind: i32) -> i32 = "haemo_uia_act_background";
+    fn uia_act_v2(uia_h: u64, hwnd: u64, elem_id: [u8], action_kind: i32, arg_utf8: [u8]) -> i32 = "haemo_uia_act_v2";
 
     fn banner_start(status_text: [u8]) -> u64 = "haemo_ui_banner_start";
     fn banner_is_revoked(h: u64) -> i32 = "haemo_ui_banner_is_revoked";
