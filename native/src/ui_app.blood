@@ -22,11 +22,14 @@ pub struct PeerTelemetryEntry {
     pub summary: str
     pub sample: FleetPoint
     pub history: Vec<FleetPoint>
+    pub topology: Option<Topology> = .None
+    pub frame: Option<SightFrame> = .None
 }
 
 pub struct FleetJob {
     pub ticket: u64
     pub peer: SavedPeer
+    pub window: str = ""
 }
 
 pub fn probe_error(reason: str) -> PeerTelemetryEntry {
@@ -83,6 +86,15 @@ pub struct UiAppState {
     pub jobs: Vec<FleetJob> = []
     pub pending: Map<str, u64> = Map.new<str, u64>()
     pub watch: bool = false
+    pub selected_node: str = ""
+    pub sight_target: ui.TextField
+    pub sight_ticket: u64 = 0
+    pub sight_image: ui.ImageId = ui.ImageId.none()
+    pub sight_w: u64 = 0
+    pub sight_h: u64 = 0
+    pub sight_boxes: Vec<SightBox> = []
+    pub overlay: bool = true
+    pub preview: bool = false
     pub busy: bool = false
     pub peer_telemetry: Map<str, PeerTelemetryEntry>
 
@@ -139,6 +151,11 @@ pub enum UiMsg {
     QuickConnectPeer { idx: u64 }
     ProbePeer { idx: u64 }
     ProbeAllPeers
+    InspectNode { name: str }
+    Preview
+    SightChanged { ch: ui.FieldChange }
+    ObserveWindow { idx: u64 }
+    ToggleSight
     ToggleWatch
     Heartbeat
     Reap
@@ -316,6 +333,7 @@ pub fn ui_state_init(
         host_port: mk_field("7443"),
         host_name: mk_field(local_device.clone()),
         invite_input: mk_field(""),
+        sight_target: mk_field("Haemo Synthetic Target"),
         peer_name: mk_field(def_peer_name),
         peer_ip: mk_field(def_peer_ip),
         peer_port: mk_field(def_peer_port),
@@ -491,6 +509,8 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
                     v.text("nav_lbl", "WORKSPACES", muted_st)
                     ui.kit.button(mut v, "nav_0", "Fleet & Connect (${s.book.peers.len()})",
                         ui.kit.ButtonStyle { kind: if s.active_tab == 0 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 0 })
+                    ui.kit.button(mut v, "nav_map", "Mesh topology",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 4 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 4 })
                     ui.kit.button(mut v, "nav_1", "Host & Invite",
                         ui.kit.ButtonStyle { kind: if s.active_tab == 1 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 1 })
                     ui.kit.button(mut v, "nav_2", "Agent Mesh (gen #${s.mesh_pol.policy_generation})",
@@ -529,17 +549,19 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
                 v.col("sh_titles", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
                     v.text("sh_h1",
                         if s.active_tab == 0 { "Fleet & Remote Viewer" }
+                        else if s.active_tab == 4 { "Mesh topology" }
                         else if s.active_tab == 1 { "Host & Pairing Studio" }
                         else if s.active_tab == 2 { "Owner Agent Mesh Policy" }
                         else { "Trust, Signed Updates & Audit" }, h1_st)
                     v.text("sh_sub",
                         if s.active_tab == 0 { "Pinned mTLS 1.3   /   View-only by default" }
+                        else if s.active_tab == 4 { "Select a peer to inspect its last pinned sample." }
                         else if s.active_tab == 1 { "Share this screen safely with explicit view-only consent and visual pairing verification." }
                         else if s.active_tab == 2 { "Non-amplifying owner capabilities, one-click safety presets, and instant emergency kill switch." }
                         else { "Manage attended peer trust, Start Menu app lifecycle, signed updates, and security audit logs." }, muted_st)
                 }
                 v.row("sh_actions", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    if s.active_tab == 0 && !s.book.peers.is_empty() {
+                    if (s.active_tab == 0 || s.active_tab == 4) && !s.book.peers.is_empty() {
                         ui.kit.button(mut v, "btn_probe_all", "Probe Fleet Telemetry",
                             ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ProbeAllPeers)
                     }
@@ -550,7 +572,9 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
 
             // Scrollable Workspace Body
             v.scroll("stage_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-                if s.active_tab == 0 {
+                if s.active_tab == 4 {
+                    draw_topology(s, mut v)
+                } else if s.active_tab == 0 {
                     // ===== VIEW 0: FLEET & CONNECT =====
                     // Quick Invite Paste Strip
                     v.col("inv_strip", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
@@ -1003,6 +1027,7 @@ priv fn fleet_queue(mut s: UiAppState, idx: u64) {
 }
 
 priv fn fleet_cancel(mut s: UiAppState) {
+    s.sight_ticket = 0
     s.watch = false
     s.jobs = []
     s.pending = Map.new<str, u64>()
@@ -1041,7 +1066,8 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
 
     match msg {
         .SetTab { idx } => {
-            if idx != 0 { fleet_cancel(mut s) }
+            if idx != 4 { clear_sight(mut s) }
+            if idx != 0 && idx != 4 { fleet_cancel(mut s) }
             s.active_tab = idx
             if idx == 2 {
                 s.mesh_pol = mesh_policy_load(s.mesh_policy_path, s.local_device)
@@ -1152,6 +1178,31 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
                 let p = s.book.peers[idx]
                 ui_launch_viewer_for(mut s, p.ip, p.port, p.name, p.pin, p.codec, p.allow_input, s.stream_audio)
             }
+        }
+        .Preview => {
+            if s.preview { clear_sight(mut s) } else { s.preview = true }
+        }
+        .SightChanged { ch } => {
+            let _ = s.sight_target.apply_change(ch)
+            clear_sight(mut s)
+            s.preview = true
+        }
+        .ToggleSight => { s.overlay = !s.overlay }
+        .ObserveWindow { idx } => {
+            let target = s.sight_target.value.trim()
+            if idx >= s.book.peers.len() || target.is_empty() || target.len() > 160 || !s.preview || s.active_tab != 4 {
+                ui_set_status(mut s, "Enter a window title covered by the peer’s CUA grant.", .Warn)
+            } else if s.sight_ticket == 0 {
+                s.ticket += 1
+                s.sight_ticket = s.ticket
+                s.jobs.push(FleetJob { ticket: s.ticket, peer: s.book.peers[idx].clone(), window: target.clone() })
+                ui_set_status(mut s, "Requesting a read-only window snapshot…", .Link)
+            }
+        }
+        .InspectNode { name } => {
+            clear_sight(mut s)
+            s.selected_node = name.clone()
+            ui_set_status(mut s, "Inspecting $name. Probe to refresh the snapshot.", .Link)
         }
         .ProbePeer { idx } => {
             fleet_queue(mut s, idx)
@@ -1471,12 +1522,37 @@ pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
         }, { mut cur, move m, mut cmds =>
             ui_handle_msg(mut cur, move m, mut cmds)
         }) {
+            if st.sight_w == 0 && !st.sight_image.is_none() {
+                let old = st.sight_image
+                let _ = r.with_window(ui.app.MAIN, { mut win => win.release_image(old) })
+                st.sight_image = ui.ImageId.none()
+            }
             let still = Vec.new_linear<std.tasks.Task<Option<(FleetJob, PeerTelemetryEntry)>, std.tasks.NoError>>()
             while active.len() > 0 {
                 let task = active.pop_linear() catch { NotFound => break }
                 if std.tasks.Task.is_finished(task) {
                     let .Some((job, entry)) = std.tasks.Task.join_ok(move task) else { continue }
-                    fleet_record(mut st, job, move entry, std.perf.now_ns())
+                    if job.window.is_empty() {
+                        fleet_record(mut st, job, move entry, std.perf.now_ns())
+                    } else if st.sight_ticket == job.ticket {
+                        st.sight_ticket = 0
+                        let old = st.sight_image
+                        let image = ui.ImageId.none()
+                        if entry.frame is .Some(frame) {
+                            let _ = r.with_window(ui.app.MAIN, { mut win =>
+                                image = win.replace_image(old, frame.rgba, frame.w, frame.h)
+                            })
+                            st.sight_w = frame.w
+                            st.sight_h = frame.h
+                            st.sight_boxes = frame.boxes.clone()
+                            if image.is_none() { ui_set_status(mut st, "Window texture upload failed.", .Danger) }
+                            else { ui_set_status(mut st, "Window captured. Agent Sight shows accessible controls.", .Ok) }
+                        } else {
+                            if !old.is_none() { let _ = r.with_window(ui.app.MAIN, { mut win => win.release_image(old) }) }
+                            ui_set_status(mut st, entry.summary, .Warn)
+                        }
+                        st.sight_image = image
+                    }
                     r.invalidate(ui.app.MAIN)
                 } else { still.push_linear(move task) }
             }
@@ -1487,14 +1563,15 @@ pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
             still.drain_with { move task => let _ = std.tasks.Task.join_ok(move task) }
             while active.len() < 4 && !st.jobs.is_empty() {
                 let job = st.jobs.pop() catch { NotFound => break }
-                if (st.pending.lookup(job.peer.name) ?? 0) != job.ticket { continue }
+                if job.window.is_empty() {
+                    if (st.pending.lookup(job.peer.name) ?? 0) != job.ticket { continue }
+                } else if st.sight_ticket != job.ticket { continue }
                 // Each active task consumes exactly one item. The channel holds all four.
                 let _ = requests.try_send(move job)
                 let task = fork {
                     let next = try requests.recv()
                     if next is .Ok(item) {
-                        let p = item.peer
-                        let reply = probe_peer_mesh_telemetry(p.ip, p.port, p.pin, local, p.name)
+                        let reply = fleet_request(item, local)
                         Option.Some((item.clone(), move reply))
                     } else { Option<(FleetJob, PeerTelemetryEntry)>.None }
                 }

@@ -1,0 +1,129 @@
+namespace haemo;
+
+@derive(Copy)
+pub struct SightBox {
+    pub left: u64
+    pub top: u64
+    pub right: u64
+    pub bottom: u64
+    pub focused: bool
+}
+
+pub struct SightFrame {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+    pub boxes: Vec<SightBox>
+}
+
+priv fn sight_bytes(encoded: str) -> Vec<u8> {
+    let data: [u8] = encoded
+    if data.len() > 349528 || data.len() % 4 != 0 { return [] }
+    let out = std.bytes.Bytes.with_capacity(data.len() / 4 * 3)
+    let bits: u32 = 0
+    for i in 0..data.len() {
+        let ch = data[i]
+        if ch == 61 { break }
+        let n: u32 = if ch >= 65 && ch <= 90 { ch.to_u32() - 65 }
+            else if ch >= 97 && ch <= 122 { ch.to_u32() - 71 }
+            else if ch >= 48 && ch <= 57 { ch.to_u32() + 4 }
+            else if ch == 43 { 62 } else if ch == 47 { 63 } else { return [] }
+        bits = ((bits & 65535) << 6) | n
+        if i % 4 == 1 { out.push_byte(((bits >> 4) & 255).to_u8()) }
+        if i % 4 == 2 { out.push_byte(((bits >> 2) & 255).to_u8()) }
+        if i % 4 == 3 { out.push_byte((bits & 255).to_u8()) }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    if base64_encode(bytes) != encoded { return [] }
+    bytes
+}
+
+priv fn png_word(data: [u8], i: u64) -> u64 {
+    (data[i].to_u64() << 24) | (data[i+1].to_u64() << 16) | (data[i+2].to_u64() << 8) | data[i+3].to_u64()
+}
+
+// Accept only Haemo's own RGB8, filter-zero, single-IDAT encoder profile.
+priv fn sight_pixels(png: [u8], w: u64, h: u64) -> Vec<u8> {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 4194304 || png.len() < 58 || png.len() > 262144 { return [] }
+    if png_word(png, 0) != 0x89504E47 || png_word(png, 4) != 0x0D0A1A0A || png_word(png, 8) != 13 || png_word(png, 12) != 0x49484452 { return [] }
+    if png_word(png, 16) != w || png_word(png, 20) != h || png_word(png, 24) != 0x08020000 || png[28] != 0 { return [] }
+    let end = 41 + png_word(png, 33)
+    if end + 16 != png.len() || png_word(png, 37) != 0x49444154 || png_word(png, end + 4) != 0 || png_word(png, end + 8) != 0x49454E44 { return [] }
+    let len = (1 + 3 * w) * h
+    let rgb = std.compress.deflate.inflate_zlib(png[41..end], std.compress.deflate.Options { max_out: len, size_hint: len }) catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return []
+    }
+    if rgb.len() != len { return [] }
+    let pixels = std.bytes.Bytes.with_capacity(w * h * 4)
+    for y in 0..h {
+        let row = y * (1 + 3 * w)
+        if rgb[row] != 0 { return [] }
+        for x in 0..w {
+            let i = row + 1 + 3 * x
+            pixels.push_byte(rgb[i])
+            pixels.push_byte(rgb[i+1])
+            pixels.push_byte(rgb[i+2])
+            pixels.push_byte(255)
+        }
+    }
+    std.bytes.Bytes.into_vec(move pixels)
+}
+
+priv fn sight_boxes(cua: std.json.Cursor, w: u64, h: u64) -> Vec<SightBox> {
+    let out = Vec.new<SightBox>()
+    let .Some(elements) = (cua.get_field("elements") catch { std.json.Bad { .. } => .None }) else { return [] }
+    for i in 0..128 {
+        let .Some(el) = (elements.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+        if p_bool(el, "redacted", true) { continue }
+        let .Some(bounds) = (el.get_field("bounds") catch { std.json.Bad { .. } => .None }) else { continue }
+        let parts = Vec.new<u64>()
+        for j in 0..4 {
+            let .Some(n) = (bounds.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            let x = n.as_u64() catch { std.json.Bad { .. } => 99999 }
+            if x > 4096 { break }
+            parts.push(x)
+        }
+        if parts.len() != 4 || parts[2] < 3 || parts[3] < 3 { continue }
+        let right = parts[0] + parts[2]
+        let bottom = parts[1] + parts[3]
+        if right > w || bottom > h { continue }
+        out.push(SightBox { left: parts[0], top: parts[1], right, bottom, focused: p_bool(el, "focused", false) })
+    }
+    out
+}
+
+pub fn parse_sight(body: [u8], id: str) -> PeerTelemetryEntry needs { WinDll } {
+    let env = std.json.Cursor.new(body)
+    if p_str(env, "contractVersion", "") != MESH_CONTRACT_VERSION || p_str(env, "requestId", "") != id { return probe_error("Unexpected response") }
+    if !p_bool(env, "ok", false) { return probe_error(p_str(env, "error", "Access denied")) }
+    if p_str(env, "service", "") != "cua" || p_str(env, "action", "") != "observe" { return probe_error("Unexpected operation") }
+    let .Some(data) = (env.get_field("data") catch { std.json.Bad { .. } => .None }) else { return probe_error("No observation") }
+    let .Some(cua) = (data.get_field("cua") catch { std.json.Bad { .. } => .None }) else { return probe_error("No window") }
+    if !p_bool(cua, "ok", false) { return probe_error("Observation failed") }
+    let .Some(shot) = (cua.get_field("screenshot") catch { std.json.Bad { .. } => .None }) else { return probe_error("No image") }
+    let w = p_u64(shot, "width", 0)
+    let h = p_u64(shot, "height", 0)
+    let png = sight_bytes(p_str(shot, "base64", ""))
+    if png.is_empty() { return probe_error("No inline PNG. Try a smaller window (256 KiB limit).") }
+    if p_str(shot, "mime", "") != "image/png" || p_str(shot, "sha256", "") != sha256_hex_win(png) { return probe_error("Image integrity check failed") }
+    let rgba = sight_pixels(png, w, h)
+    if rgba.is_empty() { return probe_error("Invalid or oversized frame") }
+    let entry = probe_error("")
+    entry.frame = .Some(SightFrame { w, h, rgba: move rgba, boxes: sight_boxes(cua, w, h) })
+    entry
+}
+
+test "Agent Sight only draws non-redacted window-relative rectangles and bounds decoded frames" {
+    let body = """
+        {"elements":[{"bounds":[2,3,5,6],"redacted":false},{"bounds":[0,0,5,5],"redacted":true},{"bounds":[-1,0,5,5],"redacted":false},{"bounds":[3,2,9,7],"redacted":false}]}
+        """
+    let boxes = sight_boxes(std.json.Cursor.new(std.bytes.of_str(body)), 10, 10)
+    assert(boxes.len() == 1 && boxes[0].right == 7 && boxes[0].bottom == 9)
+    let png = encode_bgra_to_png([1,2,3,255], 1, 1)
+    let bytes = sight_bytes(base64_encode(png))
+    let pix = sight_pixels(bytes, 1, 1)
+    assert(pix.len() == 4 && pix[0] == 3 && pix[1] == 2 && pix[2] == 1 && pix[3] == 255)
+    assert(sight_pixels(png, 2, 1).is_empty())
+    assert(sight_pixels(png, 4096, 4096).is_empty())
+    assert(sight_bytes("????").is_empty())
+}

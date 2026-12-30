@@ -53,6 +53,7 @@ pub struct MeshRuntime {
     pub audit_path: str
     pub machine_id: str
     pub leases: Vec<ResourceLease>
+    pub routes: Vec<LiveRoute> = []
     pub jobs: Vec<AgentJobRecord>
     pub lease_seq: u64
     pub job_seq: u64
@@ -326,7 +327,7 @@ priv fn try_winblood_zrq_gov() -> str needs { std.sys.Process } {
     "null"
 }
 
-priv fn handle_mesh_resource(mut rt: MeshRuntime, req: MeshRequest, payload_json: str, now_s: u64, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process, WinDll } {
+priv fn handle_mesh_resource(mut rt: MeshRuntime, socket: u64, req: MeshRequest, payload_json: str, now_s: u64, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process, WinDll } {
     prune_expired_leases(mut rt, now_s)
     let cur = std.json.Cursor.new(std.bytes.of_str(payload_json))
     let (cores, cpu_free, ram_tot, ram_avail, disk_free) = sample_win32_capacity("C:\\")
@@ -339,7 +340,10 @@ priv fn handle_mesh_resource(mut rt: MeshRuntime, req: MeshRequest, payload_json
         let wb_json = if req.resource == "telemetry:winblood" || p_bool(cur, "includeWinBlood", false) {
             try_winblood_zrq_gov()
         } else { "null" }
-        let data = "{\"machine\":\"${json_escape_str(rt.machine_id)}\",\"cpuCores\":$cores,\"cpuFreeSlots\":$eff_cpu,\"ramTotalMiB\":$ram_tot,\"ramAvailMiB\":$eff_ram,\"diskFreeMiB\":$eff_disk,\"activeLeases\":${rt.leases.len()},\"reserved\":{\"cpu\":$res_cpu,\"ramMiB\":$res_ram,\"diskMiB\":$res_disk},\"winbloodGov\":$wb_json}"
+        let sessions = if req.chain.is_empty() && p_bool(cur, "includeSessions", false) {
+            std.json.encode(visible_routes(rt, socket, req.presenter_fp, req.root_grant_id, gen, now_s))
+        } else { "null" }
+        let data = "{\"sessions\":$sessions,\"machine\":\"${json_escape_str(rt.machine_id)}\",\"cpuCores\":$cores,\"cpuFreeSlots\":$eff_cpu,\"ramTotalMiB\":$ram_tot,\"ramAvailMiB\":$eff_ram,\"diskFreeMiB\":$eff_disk,\"activeLeases\":${rt.leases.len()},\"reserved\":{\"cpu\":$res_cpu,\"ramMiB\":$res_ram,\"diskMiB\":$res_disk},\"winbloodGov\":$wb_json}"
         let out_data = if req.action == "health" && !rt.audit_path.is_empty() {
             let ex = std.sys.Fs.exists(rt.audit_path) catch { std.sys.IoError { .. } => false }
             if ex {
@@ -641,7 +645,7 @@ priv fn handle_mesh_admin_jea(req: MeshRequest, gen: u64, depth: u32) -> str nee
 
 // ---------- Authoritative Wire Entry Point (CHAN_MESH / KIND_MESH_REQ -> KIND_MESH_RESP) ----------
 
-pub fn mesh_dispatch_wire(mut rt: MeshRuntime, mut eng: HostEngine, peer_fp: str, raw_wire: [u8]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim } {
+pub fn mesh_dispatch_wire(mut rt: MeshRuntime, mut eng: HostEngine, socket: u64, peer_fp: str, raw_wire: [u8]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim } {
     let txt = std.text.from_utf8_slice(raw_wire) catch {
         std.Malformed { .. } => return mesh_err_json("", "invalid_request", "non-UTF8 mesh frame", 0)
     }
@@ -681,11 +685,12 @@ pub fn mesh_dispatch_wire(mut rt: MeshRuntime, mut eng: HostEngine, peer_fp: str
         return mesh_err_json(req.request_id, dec.code, dec.detail, dec.policy_generation)
     }
 
+    mesh_route(mut rt, socket, req, policy)
     if req.service == "fs" {
         return handle_mesh_fs(policy, req, wreq.payload, dec.policy_generation, dec.effective_depth)
     }
     if req.service == "resource" {
-        return handle_mesh_resource(mut rt, req, wreq.payload, now_s, dec.policy_generation, dec.effective_depth)
+        return handle_mesh_resource(mut rt, socket, req, wreq.payload, now_s, dec.policy_generation, dec.effective_depth)
     }
     if req.service == "compute" {
         return handle_mesh_compute(policy, req, wreq.payload, dec.policy_generation, dec.effective_depth)

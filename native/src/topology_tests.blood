@@ -1,0 +1,40 @@
+namespace haemo;
+
+test "session snapshots isolate roots and direct peers, prune expired paths and omit the probe" {
+    let rt = mesh_runtime_new("raider", "", "")
+    let pol = synth_raider_policy()
+    let root = pol.root_grants[0]
+    let link = synth_subagent_link()
+    let req = MeshRequest {
+        request_id: "q", machine: "raider", service: "fs", resource: "C:/work/haemo", action: "read",
+        presenter_actor: link.subject_actor.clone(), presenter_fp: link.subject_fp.clone(),
+        root_grant_id: root.grant_id.clone(), chain: [link.clone()], desktop_locked: false, protected_window: false
+    }
+    mesh_route(mut rt, 1, req, pol)
+    mesh_route(mut rt, 1, req, pol)
+    assert(rt.routes.len() == 1)
+    let visible = visible_routes(rt, 2, root.subject_fp, root.grant_id, 3, 2000)
+    assert(visible.len() == 1 && visible[0].actors.len() == 2)
+    assert(visible[0].actors[0] == root.subject_actor && visible[0].actors[1] == link.subject_actor)
+    assert(visible_routes(rt, 1, root.subject_fp, root.grant_id, 3, 2000).is_empty())
+    assert(visible_routes(rt, 2, root.subject_fp, "other", 3, 2000).is_empty())
+    assert(visible_routes(rt, 2, root.subject_fp, root.grant_id, 4, 2000).is_empty())
+    assert(visible_routes(rt, 2, root.subject_fp, root.grant_id, 3, 3000).is_empty())
+    let data = """
+        {"sessions":${std.json.encode(visible)},"activeLeases":1,"reserved":{"cpu":2,"ramMiB":128,"diskMiB":64}}
+        """
+    let info = read_topology(std.json.Cursor.new(std.bytes.of_str(data)))
+    assert(info.is_some())
+    if info is .Some(t) {
+        assert(t.routes.is_some() && t.leases == 1 && t.cpu == 2 && t.ram == 128 && t.disk == 64)
+    }
+    forget_route(mut rt, 1)
+    let session = session_state_new("demo", "me", "user", "")
+    session.active = true
+    desktop_route(mut rt, 3, "me", session, "desktop")
+    assert(visible_routes(rt, 2, "other", "root", 3, 2000).is_empty())
+    assert(visible_routes(rt, 2, "me", "root", 3, 2000).len() == 1)
+    session.revoked = true
+    desktop_route(mut rt, 3, "me", session, "desktop")
+    assert(rt.routes.is_empty())
+}

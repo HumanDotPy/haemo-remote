@@ -92,19 +92,25 @@ Haemo Remote sits at the intersection of two demanding worlds: **human remote su
 
 ## 4. Ambitious Next-Phase UI Roadmap (Ideas for Astra)
 
-The Windows fleet dashboard is the first phase. The remaining items are proposals.
+The first three sections describe the current Windows UI. The last two are proposals.
 
 1. **Fleet telemetry and live history (implemented on Windows)**
-   - **Probe Live** requests one sample. **Probe Fleet Telemetry** queues all saved peers. **Live refresh** starts an immediate sweep and repeats every five seconds while Fleet is open. Pause or switch workspaces to discard queued work and ignore outstanding replies. Refresh starts off each time the app opens.
+   - **Probe Live** requests one sample. **Probe Fleet Telemetry** queues all saved peers. **Live refresh** starts an immediate sweep and repeats every five seconds while Fleet or Mesh topology is open. Pause or leave both workspaces to discard queued work and ignore outstanding replies. Refresh starts off each time the app opens.
    - At most four Blood workers consume jobs through a bounded channel. The runner checks for completed tasks every 100 ms during work. A ticket per peer prevents duplicate probes and rejects late results after edits, deletion or pause.
    - Cards plot free CPU slots, available RAM and full probe elapsed time over the 60 seconds ending at the latest sample. CPU and RAM use total capacity as the scale. Probe duration includes connection setup and uses the visible peak as its scale. No line bridges a gap over ten seconds. History stays in memory. VRAM requires an additional telemetry source.
    - Probes use the lowercase computer name as actor, the saved peer name as the machine alias and the default owner grant. The host must authorize resource sampling. Each result must match the pinned connection, response channel, operation, contract and request ID. A successful sample grants no viewer or input rights.
 
 
-2. **Interactive All-to-All Mesh Topology Graph (`v.canvas`)**
-   - A live visual node-and-vein map showing ZeroRequiem, Raider, and future peers as glowing nodes connected by animated cyan mTLS veins—displaying live active sessions, delegated subagent hops (`depth 0 → 1 → 2`), active resource leases, and click-an-edge to inspect or revoke!
-3. **Multi-Window / Embedded GPU Viewer + Live Agent CUA HUD**
-   - Upgrade from detached Win32 Viewer windows to `ui.app.Runner` multi-window tabs (or embedded Direct3D/Metal swapchain host) with a crisp translucent HUD bar: live FPS / bitrate / active codec (`H.264` ↔ `HRM1` hybrid indicator), monitor pill switcher, drag-and-drop chunked file dropzone with streaming SHA-256 progress bar, and an optional **"Agent Sight" CUA Overlay** drawing real-time labeled bounding boxes for what a DeepSeek/OpenCode agent is inspecting or invoking on the target window!
+2. **Mesh topology (Windows)**
+   - Select a node or its edge to inspect the latest pinned sample. Gray indicates an unsampled or failed link. Cyan indicates a successful sample. The diagram covers direct links from this machine. It does not infer peer-to-peer connectivity.
+   - The inspector shows host-wide active lease counts and total reserved CPU slots, RAM and disk. It cannot release another actor's lease.
+   - The UI requests optional session data with `includeSessions` on `resource.sample`. The host only returns this projection for a directly authorized root caller. Direct desktop sessions must match the caller fingerprint. Mesh connections must match the root grant and policy generation. The response excludes the querying socket and expired paths. Each connection shows its latest authorized service and actor path. No keys, input, session tokens or window contents are included.
+   - A missing session list means unavailable. An empty list means zero visible sessions. The owner must install an updated host for session reporting. Route information is advisory and cannot authorize actions.
+
+3. **Embedded window preview and Agent Sight (Windows, first pass)**
+   - Choose **Window preview**, enter the granted window title and choose **Capture window**. The host resolves the approved title substring using its existing CUA policy. Each capture makes one pinned, read-only `cua.observe` request. The five-second timer only refreshes capacity.
+   - The image and accessibility geometry come from one observation. The overlay skips redacted and out-of-frame controls. The preview accepts Haemo RGB8 PNGs up to 256 KiB inline and 4,194,304 decoded pixels. Leaving the view drops the texture and invalidates pending replies.
+   - **Open viewer** still launches the streaming viewer. Embedded GPU streaming, tabs, monitor switching and live agent action highlighting remain future work.
 4. **Keyboard-First Command Palette (`Ctrl+K`) & Host System Tray**
    - Global `Ctrl+K` modal palette for instant jump: `Connect to raider`, `Probe fleet`, `Copy invite`, `Engage kill switch`, `Check signed update`, `Toggle theme`.
    - Optional minimize-to-tray when hosting so the host stays unobtrusive while keeping a clear live tray indicator + instant revoke menu item.
