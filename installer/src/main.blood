@@ -10,6 +10,10 @@ namespace haemosetup;
 pub const APP_ID: str = "HumanDotPy.HaemoRemote"
 pub const DISPLAY_NAME: str = "Haemo Remote"
 pub const PUBLISHER: str = "HumanDotPy"
+// Compiled-in independent publisher trust roots (SHA-256 of Windows CNG ECDSA-P256 ECCPUBLICBLOB).
+// Rotation procedure: add the new publisher fingerprint here in a release signed by the current
+// trusted key, ship the transition release, then remove the retired fingerprint in a later release.
+pub const TRUSTED_PUBLISHER_FP_V1: str = "42550331d59768ee7fb9c66b5ec1a001237ae05e6f4d50fdb96cd38e42320a98"
 pub const MAGIC_HRSI: u64 = 0x49535248 // "HRSI" little-endian
 pub const HKEY_CURRENT_USER: u64 = 0x80000001
 pub const KEY_WRITE: u32 = 0x20006
@@ -75,10 +79,50 @@ priv struct InstallOpts {
     install_dir: str,
     reg_base: str,
     shortcut_dir: str,
-    external_bin: str,
+    rejected_flag: str,
     pin_publisher: str,
     skip_smoke: bool,
     no_shortcut: bool
+}
+
+priv fn is_valid_hex64(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64 { return false }
+    for i in 0..64 {
+        let c = b[i]
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return false }
+    }
+    true
+}
+
+priv fn is_trusted_publisher_fp(fp: str) -> bool {
+    let norm = std.text.ascii_lower_str(fp.trim())
+    if !is_valid_hex64(norm) { return false }
+    norm == TRUSTED_PUBLISHER_FP_V1
+}
+
+// Enforce independent compiled-in publisher trust anchor.
+// Caller-supplied --pin-publisher may ONLY narrow/confirm an already compiled-in trusted anchor;
+// it can NEVER authorize an untrusted or attacker-generated key.
+priv fn verify_publisher_anchor(actual_pub_fp: str, pin_pub: str) fails { std.sys.IoError } {
+    let norm_actual = std.text.ascii_lower_str(actual_pub_fp.trim())
+    check(is_trusted_publisher_fp(norm_actual), "untrusted installer publisher (not in compiled trust anchor)")?
+    if !pin_pub.is_empty() {
+        let norm_pin = std.text.ascii_lower_str(pin_pub.trim())
+        check(is_valid_hex64(norm_pin), "invalid --pin-publisher fingerprint (must be 64 hex chars)")?
+        check(norm_pin == norm_actual, "installer publisher does not match --pin-publisher")?
+    }
+}
+
+priv fn check_install_monotonic(existing: Option<InstallRecord>, incoming: BundleManifest) fails { std.sys.IoError } {
+    check(incoming.app_id == APP_ID && incoming.publisher == PUBLISHER, "manifest identity mismatch")?
+    check(!incoming.version.is_empty() && !incoming.channel.is_empty(), "manifest missing version or channel")?
+    check(incoming.sequence > 0, "manifest sequence must be >= 1")?
+    if existing is .Some(prev) {
+        check(prev.app_id == incoming.app_id, "installed app_id mismatch")?
+        check(prev.channel == incoming.channel, "channel mismatch (installed=${prev.channel}, incoming=${incoming.channel})")?
+        check(incoming.sequence > prev.sequence, "downgrade or replay rejected (installed seq=${prev.sequence}, incoming seq=${incoming.sequence})")?
+    }
 }
 
 priv fn err(why: str) -> std.sys.IoError { std.sys.io(.Invalid, why) }
@@ -192,18 +236,16 @@ priv fn extract_embedded_bundle(exe_bytes: [u8], pin_pub: str) -> (BundleManifes
     let m = std.json.decode_bytes<BundleManifest>(m_bytes) catch {
         std.json.Bad { .. } => fail err("malformed installer manifest")
     }
-    check(m.app_id == APP_ID && m.publisher == PUBLISHER && !m.version.is_empty(), "manifest identity mismatch")?
+    check(m.app_id == APP_ID && m.publisher == PUBLISHER && !m.version.is_empty() && !m.channel.is_empty() && m.sequence > 0, "manifest identity or metadata invalid")?
     check(m.payload_size >= 4096 && m.payload_size <= 67108864 && m_start >= m.payload_size, "invalid payload size")?
     let p_start = m_start - m.payload_size
     let payload = exe_bytes[p_start..m_start]
     let actual_sha = sha256_hex(payload)?
-    check(actual_sha == m.payload_sha256, "embedded payload SHA-256 mismatch")?
+    check(actual_sha == std.text.ascii_lower_str(m.payload_sha256), "embedded payload SHA-256 mismatch")?
     let pub_blob = hex_decode(m.pub_blob_hex)?
     let actual_pub_fp = sha256_hex(pub_blob)?
-    check(actual_pub_fp == m.publisher_fp, "publisher key fingerprint mismatch")?
-    if !pin_pub.is_empty() {
-        check(std.text.ascii_lower_str(pin_pub) == actual_pub_fp, "untrusted installer publisher")?
-    }
+    check(actual_pub_fp == std.text.ascii_lower_str(m.publisher_fp), "publisher key fingerprint mismatch")?
+    verify_publisher_anchor(actual_pub_fp, pin_pub)?
     // Signature covers [payload || manifest_json || mlen_le]
     let signed_region = exe_bytes[p_start..sig_start]
     verify_ecdsa_p256(pub_blob, signed_region, sig)?
@@ -336,23 +378,10 @@ priv fn smoke_verify_haemo(bin_path: str) needs { std.sys.Process } fails { std.
 
 priv fn perform_install(opts: InstallOpts)
     needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    check(opts.rejected_flag.is_empty(), opts.rejected_flag)?
     let self_exe = std.sys.Process.self_path()?
-    let manifest = BundleManifest {
-        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
-        version: "0.2.0-alpha.2", channel: "haemo-stable", sequence: 1,
-        payload_size: 0, payload_sha256: "", pub_blob_hex: "", publisher_fp: ""
-    }
-    let payload: Vec<u8> = []
-    if !opts.external_bin.is_empty() {
-        payload = std.sys.Fs.read(opts.external_bin)?
-        manifest.payload_size = payload.len()
-        manifest.payload_sha256 = sha256_hex(payload)?
-    } else {
-        let raw = std.sys.Fs.read(self_exe)?
-        let (m, bytes) = extract_embedded_bundle(raw, opts.pin_publisher)?
-        manifest = m
-        payload = bytes
-    }
+    let raw = std.sys.Fs.read(self_exe)?
+    let (manifest, payload) = extract_embedded_bundle(raw, opts.pin_publisher)?
 
     let inst_dir = opts.install_dir.clone()
     let bin_dir = "$inst_dir/bin"
@@ -361,7 +390,21 @@ priv fn perform_install(opts: InstallOpts)
     let stage_bin = "$bin_dir/haemo.stage.exe"
     let uninst_exe = "$inst_dir/Uninstall-HaemoRemote.exe"
     let rec_path = "$inst_dir/install-manifest.json"
-    let is_upgrade = std.sys.Fs.exists(dst_bin)?
+    let has_bin = std.sys.Fs.exists(dst_bin)?
+    let has_rec = std.sys.Fs.exists(rec_path)?
+    let existing_rec: Option<InstallRecord> = .None
+    if has_rec {
+        let rec_bytes = std.sys.Fs.read(rec_path)?
+        let parsed = std.json.decode_bytes<InstallRecord>(rec_bytes) catch {
+            std.json.Bad { .. } => fail err("existing install-manifest.json is corrupt; refusing unsafe overwrite")
+        }
+        existing_rec = .Some(parsed)
+    } else if has_bin {
+        fail err("existing haemo.exe found without install-manifest.json; refusing unverified overwrite")
+    }
+    // Fail closed BEFORE touching any files or registry if downgrade/replay/channel/identity check fails
+    check_install_monotonic(existing_rec, manifest)?
+    let is_upgrade = has_bin || has_rec
 
     if !opts.quiet {
         let verb = if is_upgrade { "Upgrade" } else { "Install" }
@@ -467,7 +510,7 @@ priv fn parse_opts(args: Vec<str>) -> InstallOpts needs { std.sys.Env } {
         install_dir: "$local/HaemoRemote",
         reg_base: "",
         shortcut_dir: "$roaming/Microsoft/Windows/Start Menu/Programs",
-        external_bin: "", pin_publisher: "", skip_smoke: false, no_shortcut: false
+        rejected_flag: "", pin_publisher: "", skip_smoke: false, no_shortcut: false
     }
     let i: u64 = 0
     while i < args.len() {
@@ -483,7 +526,10 @@ priv fn parse_opts(args: Vec<str>) -> InstallOpts needs { std.sys.Env } {
         else if a == "--install-dir" && i + 1 < args.len() { opts.install_dir = args[i + 1].replace("\\", "/"); i += 2 }
         else if a == "--reg-base" && i + 1 < args.len() { opts.reg_base = args[i + 1].clone(); i += 2 }
         else if a == "--shortcut-dir" && i + 1 < args.len() { opts.shortcut_dir = args[i + 1].replace("\\", "/"); i += 2 }
-        else if a == "--payload" && i + 1 < args.len() { opts.external_bin = args[i + 1].clone(); i += 2 }
+        else if a == "--payload" {
+            opts.rejected_flag = "--payload unsigned install bypass is disabled; only signed embedded bundles are permitted"
+            i += if i + 1 < args.len() { 2 } else { 1 }
+        }
         else if a == "--pin-publisher" && i + 1 < args.len() { opts.pin_publisher = args[i + 1].clone(); i += 2 }
         else { i += 1 }
     }
@@ -496,6 +542,7 @@ pub fn main() -> u8 {
         let opts = parse_opts(args)
         try {
             if opts.mode == "verify" {
+                check(opts.rejected_flag.is_empty(), opts.rejected_flag)?
                 let raw = std.sys.Fs.read(std.sys.Process.self_path()?)?
                 let (m, _) = extract_embedded_bundle(raw, opts.pin_publisher)?
                 emit("VERIFIED ${m.app_id} ${m.version} seq=${m.sequence} sha256=${m.payload_sha256} publisher=${m.publisher_fp}")
@@ -528,5 +575,111 @@ test "installer validates hex, u32 trailer parsing, and rejects tampered or unsi
         fake_exe[0] = 77
         fake_exe[1] = 90
         assert (try extract_embedded_bundle(fake_exe, "")) is .Err(_)
+    }
+}
+
+test "L2-02 independent trust anchor, pin narrowing, and monotonic anti-downgrade enforcement" {
+    let attacker_fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    // Compiled-in anchor accepted with or without matching --pin-publisher
+    assert (try verify_publisher_anchor(TRUSTED_PUBLISHER_FP_V1, "")) is .Ok(_)
+    assert (try verify_publisher_anchor(TRUSTED_PUBLISHER_FP_V1, TRUSTED_PUBLISHER_FP_V1)) is .Ok(_)
+    assert (try verify_publisher_anchor(TRUSTED_PUBLISHER_FP_V1, attacker_fp)) is .Err(_)
+    assert (try verify_publisher_anchor(TRUSTED_PUBLISHER_FP_V1, "not-hex")) is .Err(_)
+    // Untrusted attacker key rejected even if caller passes --pin-publisher matching the attacker
+    assert (try verify_publisher_anchor(attacker_fp, "")) is .Err(_)
+    assert (try verify_publisher_anchor(attacker_fp, attacker_fp)) is .Err(_)
+    assert (try verify_publisher_anchor("", "")) is .Err(_)
+
+    // Monotonic sequence & channel anti-downgrade
+    let prev = InstallRecord {
+        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+        version: "0.2.0-alpha.2", channel: "haemo-stable", sequence: 3,
+        payload_sha256: attacker_fp.clone(), publisher_fp: TRUSTED_PUBLISHER_FP_V1,
+        install_dir: "C:\\tmp", bin_path: "C:\\tmp\\bin\\haemo.exe",
+        installed_unix_s: 1000, standalone_attended_default: true, remote_veins_opt_in: false
+    }
+    let m_fresh = BundleManifest {
+        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+        version: "0.2.0-alpha.2", channel: "haemo-stable", sequence: 1,
+        payload_size: 8192, payload_sha256: attacker_fp.clone(), pub_blob_hex: "", publisher_fp: TRUSTED_PUBLISHER_FP_V1
+    }
+    let m_upg = BundleManifest {
+        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+        version: "0.2.0-alpha.3", channel: "haemo-stable", sequence: 4,
+        payload_size: 8192, payload_sha256: attacker_fp.clone(), pub_blob_hex: "", publisher_fp: TRUSTED_PUBLISHER_FP_V1
+    }
+    let m_replay = BundleManifest {
+        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+        version: "0.2.0-alpha.2", channel: "haemo-stable", sequence: 3,
+        payload_size: 8192, payload_sha256: attacker_fp.clone(), pub_blob_hex: "", publisher_fp: TRUSTED_PUBLISHER_FP_V1
+    }
+    let m_down = BundleManifest {
+        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+        version: "0.2.0-alpha.1", channel: "haemo-stable", sequence: 2,
+        payload_size: 8192, payload_sha256: attacker_fp.clone(), pub_blob_hex: "", publisher_fp: TRUSTED_PUBLISHER_FP_V1
+    }
+    let m_chan = BundleManifest {
+        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+        version: "0.2.0-beta.1", channel: "haemo-beta", sequence: 9,
+        payload_size: 8192, payload_sha256: attacker_fp.clone(), pub_blob_hex: "", publisher_fp: TRUSTED_PUBLISHER_FP_V1
+    }
+    let m_zero = BundleManifest {
+        app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+        version: "0.2.0-alpha.0", channel: "haemo-stable", sequence: 0,
+        payload_size: 8192, payload_sha256: attacker_fp.clone(), pub_blob_hex: "", publisher_fp: TRUSTED_PUBLISHER_FP_V1
+    }
+    assert (try check_install_monotonic(.None, m_fresh)) is .Ok(_)
+    assert (try check_install_monotonic(.Some(prev.clone()), m_upg)) is .Ok(_)
+    assert (try check_install_monotonic(.Some(prev.clone()), m_replay)) is .Err(_)
+    assert (try check_install_monotonic(.Some(prev.clone()), m_down)) is .Err(_)
+    assert (try check_install_monotonic(.Some(prev), m_chan)) is .Err(_)
+    assert (try check_install_monotonic(.None, m_zero)) is .Err(_)
+
+    // --payload flag must be rejected during option parsing
+    provide { std.sys.Host } {
+        let o = parse_opts(["--install", "--payload", "C:\\evil.exe"])
+        assert !o.rejected_flag.is_empty()
+    }
+}
+
+test "L2-02 extract_embedded_bundle rejects attacker-keyed HRSI trailer and tampered payload" {
+    provide { std.sys.Host, Win } {
+        // Build a synthetic HRSI trailer carrying an attacker's 72-byte ECCPUBLICBLOB + matching publisher_fp
+        let fake_stub: Vec<u8> = []
+        fake_stub.resize_u8(512, 0)
+        fake_stub[0] = 77
+        fake_stub[1] = 90
+        let fake_payload: Vec<u8> = []
+        fake_payload.resize_u8(4096, 0x42)
+        let psha = sha256_hex(fake_payload)?
+        let atk_pub: Vec<u8> = []
+        atk_pub.resize_u8(72, 0x11)
+        let atk_pub_hex = ""
+        std.enc.push_hex_in(mut atk_pub_hex, atk_pub, 72, .Lower)
+        let atk_fp = sha256_hex(atk_pub)?
+        let m = BundleManifest {
+            app_id: APP_ID, product: DISPLAY_NAME, publisher: PUBLISHER,
+            version: "9.9.9-attacker", channel: "haemo-stable", sequence: 99,
+            payload_size: 4096, payload_sha256: psha,
+            pub_blob_hex: atk_pub_hex, publisher_fp: atk_fp.clone()
+        }
+        let m_bytes = std.bytes.of_str(std.json.encode(m))
+        let img = Vec.new<u8>()
+        for b in fake_stub { img.push(b) }
+        for b in fake_payload { img.push(b) }
+        for b in m_bytes { img.push(b) }
+        let mlen = m_bytes.len().to_u32()
+        img.push((mlen & 255).to_u8())
+        img.push(((mlen >> 8) & 255).to_u8())
+        img.push(((mlen >> 16) & 255).to_u8())
+        img.push(((mlen >> 24) & 255).to_u8())
+        for _ in 0..64 { img.push(0xAA) }
+        img.push(0x48); img.push(0x52); img.push(0x53); img.push(0x49) // MAGIC_HRSI
+
+        // Must fail BOTH default (empty pin) AND caller trying to pin the attacker key!
+        let r1 = try extract_embedded_bundle(img, "")
+        assert r1 is .Err(_)
+        let r2 = try extract_embedded_bundle(img, atk_fp)
+        assert r2 is .Err(_)
     }
 }
