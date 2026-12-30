@@ -1015,16 +1015,17 @@ priv fn ui_launch_viewer_for(mut s: UiAppState, ip: str, port: u16, dev: str, pi
         ui_set_status(mut s, "Refused unsafe target IP '$ip'.", .Danger)
         return
     }
-    if !pin.is_empty() && pin.len() != 64 {
-        ui_set_status(mut s, "Pinned SPKI must be empty (prompt) or exactly 64 hex chars.", .Danger)
+    let clean_pin = normalize_spki_pin(pin)
+    if clean_pin.is_empty() {
+        ui_set_status(mut s, "Refused unpinned connect: a valid 64-hex Host SPKI pin is required.", .Danger)
         return
     }
     let eff_dev = if dev.is_empty() { ip.clone() } else { dev.clone() }
     let in_flag = if allow_in { " --input" } else { "" }
     let aud_flag = if want_aud { " --audio" } else { "" }
-    let pin_flag = if !pin.is_empty() { " --pin $pin" } else { "" }
+    let pin_flag = " --pin $clean_pin"
     if s.headless_mode {
-        ui_set_status(mut s, "Viewer launch queued for $eff_dev ($ip:$port, codec=$codec).", .Ok)
+        ui_set_status(mut s, "Viewer launch queued for $eff_dev ($ip:$port, codec=$codec, pinned=true).", .Ok)
         return
     }
     let args_s = "connect $ip $port --name \"${s.local_device}\" --device \"$eff_dev\"$pin_flag --view --codec $codec$in_flag$aud_flag"
@@ -1317,15 +1318,15 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
             let name = s.peer_name.value.trim()
             let ip = s.peer_ip.value.trim()
             let port = parse_u16_or(s.peer_port.value, 7443)
-            let pin = s.peer_pin.value.trim()
-            if name.is_empty() || !is_safe_bind_ipv4(ip) {
-                ui_set_status(mut s, "Peer Name and a safe IPv4 address are required to save.", .Danger)
+            let clean_pin = normalize_spki_pin(s.peer_pin.value)
+            if name.is_empty() || !is_safe_bind_ipv4(ip) || clean_pin.is_empty() {
+                ui_set_status(mut s, "Peer Name, safe IPv4, and a valid 64-hex SPKI pin are required to save.", .Danger)
             } else {
                 let _ = s.pending.remove(name)
                 let _ = s.peer_telemetry.remove(name)
-                address_book_upsert(mut s.book, SavedPeer {
+                let _ = address_book_upsert(mut s.book, SavedPeer {
                     name: name.clone(), ip: ip.clone(), port,
-                    pin: pin.clone(), codec: codec_from_idx(s.codec_idx), allow_input: s.allow_input
+                    pin: clean_pin, codec: codec_from_idx(s.codec_idx), allow_input: s.allow_input
                 })
                 let _ = address_book_save(s.peers_path, s.book)
                 ui_set_status(mut s, "Saved peer '$name' ($ip:$port) to fleet address book.", .Ok)
@@ -1727,9 +1728,24 @@ test "headless_blood_desktop_ui_workflows" {
                         ui_handle_msg(mut cur, move m, mut cmds)
                     }))
 
+                    // 0. L2-01: ConnectViewer and SavePeer MUST fail closed on empty, short, or non-hex SPKI pin
+                    st.peer_pin.set("")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.book.peers.len() == 0)
+                    st.peer_pin.set("deadbeef")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+                    st.peer_pin.set("z89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+
                     // 1. Parse invite link, save peer, probe fleet telemetry & theme toggle
                     st.invite_input.set("haemo://raider@100.74.187.46:7443/$fp_peer")
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Ok && st.status_msg.contains("pinned=true"))
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
                     assert(st.book.peers.len() == 1)
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.ProbeAllPeers, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))

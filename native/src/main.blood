@@ -631,10 +631,10 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
 pub fn fleet_request(job: FleetJob, local_name: str) -> PeerTelemetryEntry needs { WinDll, WinShim } {
     let ip = job.peer.ip
     let port = job.peer.port
-    let pin = job.peer.pin
+    let pin = normalize_spki_pin(job.peer.pin)
     let machine_name = job.peer.name
     let window = job.window
-    if !is_safe_bind_ipv4(ip) || pin.len() != 64 {
+    if !is_safe_bind_ipv4(ip) || pin.is_empty() {
         return probe_error("invalid ip or 64-hex pin")
     }
     let t0 = std.perf.now_ns()
@@ -642,12 +642,10 @@ pub fn fleet_request(job: FleetJob, local_name: str) -> PeerTelemetryEntry needs
     if id == 0 { return probe_error("identity error") }
     let sock = tcp_connect_ipv4(ip, port)
     if sock == 0 { WinShim.identity_destroy(id); return probe_error("offline / unreachable") }
-    let tls = WinShim.tls_connect(sock, id, 6000)
-    if tls == 0 { tcp_close(sock); WinShim.identity_destroy(id); return probe_error("mTLS failed") }
-    let got_fp = tls_peer_fp_str(tls)
-    if got_fp != pin {
-        WinShim.tls_close(tls); WinShim.identity_destroy(id)
-        return probe_error("SPKI pin mismatch")
+    let (tls, _, terr) = tls_connect_pinned(sock, id, pin, 6000)
+    if tls == 0 {
+        WinShim.identity_destroy(id)
+        return probe_error(if terr == "spki_pin_mismatch" { "SPKI pin mismatch" } else { "mTLS failed" })
     }
     if tls_handshake_hello_client(tls, 1, 1) != 1 {
         WinShim.tls_close(tls); WinShim.identity_destroy(id)
@@ -750,6 +748,11 @@ pub fn extract_result_mon_rev(resp: str) -> (i64, str) {
 }
 
 pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input_init: bool, codec_mode_init: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool, send_file_path: str, audio_init: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
+    let pinned_fp = normalize_spki_pin(expected_fp)
+    if pinned_fp.is_empty() {
+        std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required (refusing unpinned connection)")
+        return 2
+    }
     let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
@@ -761,21 +764,17 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
         std.sys.Stdio.eprintln("error: could not connect to $host_ip:$port")
         return 1
     }
-    let tls = WinShim.tls_connect(sock, id, 15000)
+    let (tls, peer_fp, terr) = tls_connect_pinned(sock, id, pinned_fp, 15000)
     if tls == 0 {
-        tcp_close(sock)
         WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed")
+        if terr == "spki_pin_mismatch" {
+            std.sys.Stdio.eprintln("error: host SPKI fingerprint mismatch (got=$peer_fp, expected=$pinned_fp)")
+        } else {
+            std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed ($terr)")
+        }
         return 1
     }
-    let peer_fp = tls_peer_fp_str(tls)
-    if !expected_fp.is_empty() && peer_fp != expected_fp {
-        WinShim.tls_close(tls)
-        WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: host SPKI fingerprint mismatch (got=$peer_fp, expected=$expected_fp)")
-        return 1
-    }
-    print_out("connected mTLS 1.3 to $host_ip:$port (host_fp=$peer_fp, pinned=${!expected_fp.is_empty()})\n")
+    print_out("connected mTLS 1.3 to $host_ip:$port (host_fp=$peer_fp, pinned=true)\n")
     if tls_handshake_hello_client(tls, 1, 1) != 1 {
         WinShim.tls_close(tls)
         WinShim.identity_destroy(id)
@@ -1063,10 +1062,9 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                     WinDll.sleep_ms(wait_ms.to_u32())
                     let ns = tcp_connect_ipv4(host_ip, port)
                     if ns == 0 { continue }
-                    let ntls = WinShim.tls_connect(ns, id, 10000)
-                    if ntls == 0 { tcp_close(ns); continue }
-                    let nfp = tls_peer_fp_str(ntls)
-                    if (!expected_fp.is_empty() && nfp != expected_fp) || tls_handshake_hello_client(ntls, 1, 1) != 1 {
+                    let (ntls, _, _) = tls_connect_pinned(ns, id, pinned_fp, 10000)
+                    if ntls == 0 { continue }
+                    if tls_handshake_hello_client(ntls, 1, 1) != 1 {
                         WinShim.tls_close(ntls); continue
                     }
                     req_seq += 1
@@ -1654,10 +1652,13 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
     let aud_ok = sil_wire.len() == 0 && aud_wire.len() < tone_vec.len() / 3 && aud_dec.len() == tone_vec.len()
 
     let ab = address_book_empty()
-    address_book_upsert(mut ab, SavedPeer { name: "raider", ip: "100.74.187.46", port: 7443, pin: "abcd", codec: "auto", allow_input: false })
+    let valid_pin10 = "a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45"
+    let rej_bad_pin = !address_book_upsert(mut ab, SavedPeer { name: "bad", ip: "100.74.187.46", port: 7443, pin: "abcd", codec: "auto", allow_input: false })
+    let rej_empty_pin = !address_book_upsert(mut ab, SavedPeer { name: "bad2", ip: "100.74.187.46", port: 7443, pin: "", codec: "auto", allow_input: false })
+    let ok_good_pin = address_book_upsert(mut ab, SavedPeer { name: "raider", ip: "100.74.187.46", port: 7443, pin: valid_pin10.clone(), codec: "auto", allow_input: false })
     let ab_lines = address_book_to_ui_lines(ab)
-    let pcode = pairing_code_from_fp("a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45")
-    let ab_ok = ab_lines.contains("raider|100.74.187.46|7443") && address_book_remove(mut ab, "raider") && pcode.len() == 7
+    let pcode = pairing_code_from_fp(valid_pin10)
+    let ab_ok = rej_bad_pin && rej_empty_pin && ok_good_pin && ab_lines.contains("raider|100.74.187.46|7443") && address_book_remove(mut ab, "raider") && pcode.len() == 7
 
     let inp_b = encode_interactive_input(8, 0, 42, 640, 360, 120)
     let (i_ok, i_act, _, i_rev, i_x, i_y, i_d) = decode_interactive_input(inp_b)
@@ -1811,7 +1812,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
             .Ok(tmp12) => {
                 let peers12 = "${tmp12.path()}/peers.json"
                 let book12 = address_book_empty()
-                address_book_upsert(mut book12, SavedPeer { name: "lab-node", ip: "127.0.0.1", port: p12, pin: hfp12.clone(), codec: "auto", allow_input: true })
+                let _ = address_book_upsert(mut book12, SavedPeer { name: "lab-node", ip: "127.0.0.1", port: p12, pin: hfp12.clone(), codec: "auto", allow_input: true })
                 let _ = address_book_save(peers12.clone(), book12)
 
                 let r_untrusted = ""
@@ -2226,11 +2227,12 @@ pub fn main() -> u8 {
                             let parts = cfg_s.split("|")
                             if act == 4 && parts.len() >= 6 {
                                 let port_v = (std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
-                                address_book_upsert(mut book, SavedPeer {
+                                if address_book_upsert(mut book, SavedPeer {
                                     name: parts[0].clone(), ip: parts[1].clone(), port: port_v,
                                     pin: parts[3].clone(), codec: parts[4].clone(), allow_input: parts[5] == "1"
-                                })
-                                let _ = address_book_save(peers_p, book)
+                                }) {
+                                    let _ = address_book_save(peers_p, book)
+                                }
                                 continue
                             }
                             if act == 5 && parts.len() >= 1 {
@@ -2603,16 +2605,23 @@ pub fn main() -> u8 {
                                 if one is .Ok(lk) { ch_links.push(lk) }
                             }
                         }
+                        let clean_pin = normalize_spki_pin(pin)
+                        if clean_pin.is_empty() {
+                            std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required for mesh call")
+                            return 2
+                        }
                         let cid = WinShim.identity_create(std.bytes.of_str(cname), 1)
                         if cid == 0 { std.sys.Stdio.eprintln("error: failed to load CNG identity"); return 1 }
                         let sock = tcp_connect_ipv4(ip, port)
                         if sock == 0 { WinShim.identity_destroy(cid); std.sys.Stdio.eprintln("error: connect failed"); return 1 }
-                        let tls = WinShim.tls_connect(sock, cid, 10000)
-                        if tls == 0 { tcp_close(sock); WinShim.identity_destroy(cid); std.sys.Stdio.eprintln("error: mTLS failed"); return 1 }
-                        let pfp = tls_peer_fp_str(tls)
-                        if !pin.is_empty() && pfp != pin {
-                            WinShim.tls_close(tls); WinShim.identity_destroy(cid)
-                            std.sys.Stdio.eprintln("error: pin mismatch (got=$pfp)")
+                        let (tls, pfp, terr) = tls_connect_pinned(sock, cid, clean_pin, 10000)
+                        if tls == 0 {
+                            WinShim.identity_destroy(cid)
+                            if terr == "spki_pin_mismatch" {
+                                std.sys.Stdio.eprintln("error: pin mismatch (got=$pfp)")
+                            } else {
+                                std.sys.Stdio.eprintln("error: mTLS failed ($terr)")
+                            }
                             return 1
                         }
                         if tls_handshake_hello_client(tls, 1, 1) != 1 {
@@ -2659,7 +2668,15 @@ pub fn main() -> u8 {
                                 else if args[i] == "--input" { ai = true; i += 1 }
                                 else { i += 1 }
                             }
-                            address_book_upsert(mut book, SavedPeer { name: name.clone(), ip, port, pin, codec, allow_input: ai })
+                            let clean_pin = normalize_spki_pin(pin)
+                            if clean_pin.is_empty() {
+                                std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required to save a peer")
+                                return 2
+                            }
+                            if !address_book_upsert(mut book, SavedPeer { name: name.clone(), ip, port, pin: clean_pin, codec, allow_input: ai }) {
+                                std.sys.Stdio.eprintln("error: failed to validate peer entry")
+                                return 2
+                            }
                             let _ = address_book_save(peers_p, book)
                             print_out("saved peer '$name' -> $peers_p\n")
                             return 0
@@ -3097,4 +3114,126 @@ test "security guards block restricted combos, path traversal and revoked peers"
     assert(trust_lookup_active(ts, "fp1", 10).is_some())
     assert(trust_revoke_peer(mut ts, "fp1"))
     assert(trust_lookup_active(ts, "fp1", 10).is_none())
+}
+
+test "L2-01 SPKI pin validation blocks empty, short, non-hex pins across all entry points" {
+    let good_upper = "A89744797739ED4546862C5CCE6B2B278053013528511C9209E16769E8EC5E45"
+    let good_lower = "a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45"
+    let non_hex_64 = "z89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45"
+    assert(normalize_spki_pin("  $good_upper \n") == good_lower)
+    assert(is_valid_spki_pin(good_upper))
+    assert(!is_valid_spki_pin(""))
+    assert(!is_valid_spki_pin("deadbeef"))
+    assert(!is_valid_spki_pin(non_hex_64))
+    assert(!is_valid_spki_pin("${good_lower}00"))
+
+    // Saved peers must refuse empty/invalid pins on upsert, save, and load
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("haemo_l201_ab_") catch { std.sys.IoError { .. } => { assert(false); return } }
+        let pfile = "${tmp.path()}\\peers.json"
+        let ab = address_book_empty()
+        assert(!address_book_upsert(mut ab, SavedPeer { name: "bad1", ip: "127.0.0.1", port: 7443, pin: "", codec: "auto", allow_input: false }))
+        assert(!address_book_upsert(mut ab, SavedPeer { name: "bad2", ip: "127.0.0.1", port: 7443, pin: non_hex_64.clone(), codec: "auto", allow_input: false }))
+        assert(ab.peers.len() == 0)
+        assert(address_book_upsert(mut ab, SavedPeer { name: "good", ip: "127.0.0.1", port: 7443, pin: good_upper.clone(), codec: "auto", allow_input: false }))
+        assert(ab.peers.len() == 1 && ab.peers[0].pin == good_lower)
+        // Corrupt on-disk peers.json containing an unpinned entry alongside a valid peer
+        let raw_json = "{\"peers\":[{\"name\":\"rogue\",\"ip\":\"127.0.0.1\",\"port\":7443,\"pin\":\"\",\"codec\":\"auto\",\"allow_input\":false},{\"name\":\"rogue2\",\"ip\":\"127.0.0.1\",\"port\":7443,\"pin\":\"$non_hex_64\",\"codec\":\"auto\",\"allow_input\":false},{\"name\":\"good\",\"ip\":\"127.0.0.1\",\"port\":7443,\"pin\":\"$good_upper\",\"codec\":\"auto\",\"allow_input\":false}]}"
+        let _ = try std.sys.write_text(pfile, raw_json)
+        let loaded = address_book_load(pfile)
+        assert(loaded.peers.len() == 1 && loaded.peers[0].name == "good" && loaded.peers[0].pin == good_lower)
+        let _ = try tmp.close()
+    }
+
+    // Production entry points refuse empty/short/non-hex pins before opening sockets
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { WinDll } {
+                provide { WinShim } {
+                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", "", false, false, "auto", "", "{}", "", "", false, "", false) == 2)
+                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", "deadbeef", false, false, "auto", "", "{}", "", "", false, "", false) == 2)
+                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", non_hex_64.clone(), false, false, "auto", "", "{}", "", "", false, "", false) == 2)
+                    assert(run_mcp_remote("127.0.0.1", 7443, "c", "") == 2)
+                    assert(run_mcp_remote("127.0.0.1", 7443, "c", "deadbeef") == 2)
+                    assert(run_mcp_remote("127.0.0.1", 7443, "c", non_hex_64.clone()) == 2)
+                    assert(run_remote_benchmarks("127.0.0.1", 7443, "c", "d", "", 5, "hrm1") == 2)
+                    assert(run_remote_benchmarks("127.0.0.1", 7443, "c", "d", non_hex_64.clone(), 5, "hrm1") == 2)
+                    let bad_offer = RendezvousOffer {
+                        session_id: "s1", host_name: "h", host_fp: "", host_pub_hex: "",
+                        code_hash: "", candidates: [], relay_host: "", relay_port: 0, relay_token: "",
+                        expires_unix_s: 9999999999, single_use: true, sig_hex: ""
+                    }
+                    let cfg = transport_settings_default()
+                    let c_empty = dial_cross_network_mtls(bad_offer, cfg, 0, "")
+                    assert(!c_empty.ok && c_empty.error == "invalid_host_pin")
+                    let c_bad = dial_cross_network_mtls(bad_offer, cfg, 0, non_hex_64.clone())
+                    assert(!c_bad.ok && c_bad.error == "invalid_host_pin")
+                }
+            }
+        }
+    }
+}
+
+test "L2-01 live mTLS loopback rejects rogue host and reconnect pin rotation before app traffic" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { WinDll } {
+                provide { WinShim } {
+                    let id_h1 = WinShim.identity_create(std.bytes.of_str("l201-host-1"), 0)
+                    let id_h2 = WinShim.identity_create(std.bytes.of_str("l201-host-2"), 0)
+                    let id_c  = WinShim.identity_create(std.bytes.of_str("l201-client"), 0)
+                    assert(id_h1 != 0 && id_h2 != 0 && id_c != 0)
+                    let fp_h1 = identity_fp_str(id_h1)
+                    let fp_h2 = identity_fp_str(id_h2)
+                    assert(is_valid_spki_pin(fp_h1) && is_valid_spki_pin(fp_h2) && fp_h1 != fp_h2)
+
+                    let (ls, port) = tcp_listen_ipv4("127.0.0.1", 0)
+                    assert(ls != 0 && port != 0)
+
+                    // Server accepts 2 connections: first with host1 identity (valid), second rotated to rogue host2 identity
+                    let (srv_ok, cli_ok) = all {
+                        {
+                            // Conn 1: genuine host1, expects hello
+                            let s1 = tcp_accept_one(ls)
+                            let t1 = if s1 != 0 { WinShim.tls_accept(s1, id_h1, 5000) } else { 0 }
+                            let ok1 = false
+                            if t1 != 0 {
+                                ok1 = tls_handshake_hello_server(t1) == 1
+                                WinShim.tls_close(t1)
+                            }
+                            // Conn 2: rotated rogue host2, client must close before hello/session.open!
+                            let s2 = tcp_accept_one(ls)
+                            let t2 = if s2 != 0 { WinShim.tls_accept(s2, id_h2, 5000) } else { 0 }
+                            let saw_app_data = false
+                            if t2 != 0 {
+                                let rf = tls_recv_frame(t2)
+                                saw_app_data = rf.ok
+                                WinShim.tls_close(t2)
+                            }
+                            ok1 && !saw_app_data
+                        },
+                        {
+                            WinDll.sleep_ms(30)
+                            // Initial pinned connect to fp_h1 succeeds
+                            let c1 = tcp_connect_ipv4("127.0.0.1", port)
+                            let (tc1, got1, err1) = tls_connect_pinned(c1, id_c, fp_h1, 5000)
+                            let ok1 = tc1 != 0 && got1 == fp_h1 && err1.is_empty() && tls_handshake_hello_client(tc1, 1, 1) == 1
+                            if tc1 != 0 { WinShim.tls_close(tc1) }
+
+                            // Reconnect still pinned to fp_h1 against rotated host2 fails closed with spki_pin_mismatch
+                            let c2 = tcp_connect_ipv4("127.0.0.1", port)
+                            let (tc2, got2, err2) = tls_connect_pinned(c2, id_c, fp_h1, 5000)
+                            let ok2 = tc2 == 0 && got2 == fp_h2 && err2 == "spki_pin_mismatch"
+                            ok1 && ok2
+                        }
+                    }
+                    tcp_close(ls)
+                    WinShim.identity_destroy(id_h1)
+                    WinShim.identity_destroy(id_h2)
+                    WinShim.identity_destroy(id_c)
+                    assert(srv_ok && cli_ok)
+                }
+            }
+        }
+    }
 }
