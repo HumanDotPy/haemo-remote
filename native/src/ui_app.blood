@@ -129,6 +129,13 @@ pub struct UiAppState {
     pub upd_manifest_field: ui.TextField
     pub upd_pub_fp_field: ui.TextField
     pub upd_preview_msg: str
+
+    // Cross-Network Transport & One-Time Remote Support Invite (Link + Short Code)
+    pub settings_path: str = ""
+    pub transport_cfg: TransportSettings = TransportSettings {}
+    pub support_code: str = ""
+    pub support_link: str = ""
+    pub support_expires: u64 = 0
 }
 
 pub enum UiMsg {
@@ -205,6 +212,11 @@ pub enum UiMsg {
     CheckSignedUpdate
     ApplySignedUpdate
     RollbackSignedUpdate
+    // Transport Provider & One-Time Support Invite
+    SetTransportMode { idx: u64 }
+    GenerateSupportInvite
+    CopySupportCode
+    CopySupportLink
 }
 
 priv fn mk_field(val: str) -> ui.TextField {
@@ -283,6 +295,8 @@ pub fn ui_state_init(
     let def_pub = if local_fp.len() == 64 { local_fp.clone() } else { "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc" }
     let upd_state = update_state_load(update_state_path, def_pub, default_upd_manifest)
 
+    let st_settings_p = "$config_dir\\settings.json"
+    let t_cfg = transport_settings_load(st_settings_p)
     let def_peer_name = "raider"
     let def_peer_ip = "127.0.0.1"
     let def_peer_port = "7443"
@@ -366,7 +380,9 @@ pub fn ui_state_init(
         upd_manifest_field: mk_field(if upd_state.manifest_path.is_empty() { default_upd_manifest.clone() } else { upd_state.manifest_path.clone() }),
         upd_pub_fp_field: mk_field(upd_state.pinned_publisher_fp.clone()),
         upd_preview_msg: "",
-        upd_state
+        upd_state,
+        settings_path: st_settings_p,
+        transport_cfg: t_cfg
     }
 }
 
@@ -580,7 +596,7 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
                     v.col("inv_strip", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
                         v.row("inv_paste_r", ui.Box { w: .Fill, gap: 8.0, align: .End }) { mut v =>
                             v.col("inv_inp_c", ui.Box { w: .Fill }) { mut v =>
-                                ui.kit.field(mut v, "f_inv_quick", "Quick Connect via Invite Link (haemo://name@ip:port/fingerprint)", s.invite_input, t) { move ch => UiMsg.InviteInputChanged { ch } }
+                                ui.kit.field(mut v, "f_inv_quick", "Quick Connect via Invite Link (haemo://...) or Short Code (XXX-XXX-XXX)", s.invite_input, t) { move ch => UiMsg.InviteInputChanged { ch } }
                             }
                             ui.kit.button(mut v, "btn_inv_apply", "Apply Invite",
                                 ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ApplyInvite)
@@ -732,6 +748,38 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
                         }
                         v.text("hc_sec1", "Attended guarantee: new peers prompt explicitly for view-only access; press Ctrl+Alt+Shift+End or STOP banner anytime.", muted_st)
                         v.text("hc_sec2", "Safe bind guard: public 0.0.0.0 wildcard listeners are refused; secure desktop & password boxes fail closed.", muted_st)
+                    }
+
+                    // One-Time Remote Support (Shareable Clickable Link + Short Code) & Transport Provider
+                    v.col("sup_card", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("sup_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("sup_t", "One-Time Remote Support (Link & Short Code)", h2_st)
+                            ui.kit.badge(mut v, "sup_b", "ATTENDED VIEW-ONLY • NO MESH", .Warn, t)
+                        }
+                        v.row("sup_r1", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("sup_code", if s.support_code.is_empty() { "No active support code" } else { "Code: ${s.support_code}  (5 min, single-use)" }, mono_st)
+                            v.row("sup_btns", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                                ui.kit.button(mut v, "btn_sup_gen", "Generate Code & Link",
+                                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.GenerateSupportInvite)
+                                if !s.support_code.is_empty() {
+                                    ui.kit.button(mut v, "btn_sup_cc", "Copy Code",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopySupportCode)
+                                    ui.kit.button(mut v, "btn_sup_cl", "Copy Link",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopySupportLink)
+                                }
+                            }
+                        }
+                        if !s.support_link.is_empty() {
+                            v.text("sup_lnk", s.support_link, mono_st)
+                        }
+                        v.text("sup_note", "Code alone never authorizes control; visible host approval is required. Never enrolls Remote Veins or grants mesh, filesystem, agent, compute, or admin access.", muted_st)
+                        v.row("tr_mode_r", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("tr_lbl", "Transport Provider", body_st)
+                            let tm_idx: u64 = if s.transport_cfg.transport_mode == "direct_first" { 1 }
+                                else if s.transport_cfg.transport_mode == "relay_only" { 2 }
+                                else { 0 }
+                            ui.kit.segments(mut v, "tr_seg", ["Tailscale Default", "Direct-First + Relay", "Relay Only"], tm_idx, 390.0, t) { idx => UiMsg.SetTransportMode { idx } }
+                        }
                     }
                 } else if s.active_tab == 2 {
                     // ===== VIEW 2: OWNER AGENT MESH =====
@@ -1148,15 +1196,19 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
         }
         .InviteInputChanged { ch } => { let _ = s.invite_input.apply_change(ch) }
         .ApplyInvite => {
-            let inv = parse_invite_link(s.invite_input.value)
-            if !inv.ok {
-                ui_set_status(mut s, "Invalid invite link: ${inv.error}", .Danger)
+            let p = parse_any_connect_input(s.invite_input.value)
+            if !p.ok {
+                ui_set_status(mut s, "Invalid invite or code: ${p.error}", .Danger)
             } else {
-                s.peer_name.set(inv.name.clone())
-                s.peer_ip.set(inv.ip.clone())
-                s.peer_port.set("${inv.port}")
-                s.peer_pin.set(inv.pin.clone())
-                ui_set_status(mut s, "Loaded invite for '${inv.name}' (${inv.ip}:${inv.port}, pinned ${short_fp_str(inv.pin)}).", .Ok)
+                if !p.host_name.is_empty() { s.peer_name.set(p.host_name.clone()) }
+                if !p.direct_ip.is_empty() { s.peer_ip.set(p.direct_ip.clone()) }
+                if p.direct_port > 0 { s.peer_port.set("${p.direct_port}") }
+                if !p.host_fp.is_empty() { s.peer_pin.set(p.host_fp.clone()) }
+                if p.is_v2_support {
+                    ui_set_status(mut s, "Loaded one-time support invite (${p.short_code}). Review peer identity and click Connect; host approval is still required.", .Ok)
+                } else {
+                    ui_set_status(mut s, "Loaded invite for '${p.host_name}' (${p.direct_ip}:${p.direct_port}, pinned ${short_fp_str(p.host_fp)}).", .Ok)
+                }
             }
         }
         .SelectSavedPeer { idx } => {
@@ -1487,11 +1539,42 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
             s.upd_preview_msg = msg_s.clone()
             ui_set_status(mut s, msg_s, if ok { .Warn } else { .Danger })
         }
+        .SetTransportMode { idx } => {
+            let mode = if idx == 1 { "direct_first" } else if idx == 2 { "relay_only" } else { "tailscale_default" }
+            s.transport_cfg.transport_mode = mode.clone()
+            let _ = transport_settings_save(s.settings_path, s.transport_cfg)
+            ui_set_status(mut s, "Transport provider set to '$mode' (saved to settings.json).", .Ok)
+        }
+        .GenerateSupportInvite => {
+            let ip = s.host_ip.value.trim()
+            let port = parse_u16_or(s.host_port.value, 7443)
+            let inv = create_support_invite(
+                s.local_device, s.local_fp, ip, port,
+                s.transport_cfg.rendezvous_host, s.transport_cfg.rendezvous_port,
+                SUPPORT_INVITE_DEFAULT_TTL_S, win_now_unix_s()
+            )
+            s.support_code = inv.short_code.clone()
+            s.support_link = format_support_invite_link(inv)
+            s.support_expires = inv.expires_unix_s
+            ui_set_status(mut s, "Generated 5-min single-use support code ${s.support_code} (host approval still required).", .Ok)
+        }
+        .CopySupportCode => {
+            if !s.headless_mode && !s.support_code.is_empty() { let _ = clipboard_write_text(s.support_code) }
+            ui_set_status(mut s, "Copied short support code ${s.support_code} to clipboard.", .Ok)
+        }
+        .CopySupportLink => {
+            if !s.headless_mode && !s.support_link.is_empty() { let _ = clipboard_write_text(s.support_link) }
+            ui_set_status(mut s, "Copied clickable haemo://support link to clipboard.", .Ok)
+        }
     }
     let _ = cmds
 }
 
 pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe, std.tasks.Tasks, ui.WindowHost } {
+    run_blood_desktop_ui_with_url("")
+}
+
+pub fn run_blood_desktop_ui_with_url(initial_url: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe, std.tasks.Tasks, ui.WindowHost } {
     let dev = std.sys.Env.var("COMPUTERNAME") ?? "haemo-local"
     let lid = WinShim.identity_create(std.bytes.of_str("haemo-local"), 1)
     let lfp = if lid != 0 { identity_fp_str(lid) } else { "" }
@@ -1506,6 +1589,19 @@ pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
         default_update_staging_manifest_path(),
         cfg_dir, dev, lfp, pref_ip, is_haemo_installed(), false
     )
+    if !initial_url.is_empty() {
+        st.invite_input.set(initial_url.clone())
+        let parsed = parse_any_connect_input(initial_url)
+        if parsed.ok {
+            if !parsed.host_name.is_empty() { st.peer_name.set(parsed.host_name.clone()) }
+            if !parsed.direct_ip.is_empty() { st.peer_ip.set(parsed.direct_ip.clone()) }
+            if parsed.direct_port > 0 { st.peer_port.set("${parsed.direct_port}") }
+            if !parsed.host_fp.is_empty() { st.peer_pin.set(parsed.host_fp.clone()) }
+            ui_set_status(mut st, "Opened invite link for review (${parsed.short_code}). Host approval is still required before connecting.", .Accent)
+        } else {
+            ui_set_status(mut st, "Opened link could not be parsed: ${parsed.error}", .Danger)
+        }
+    }
     let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
     defer r.close()
     // Windows supplies uppercase COMPUTERNAME. Enrollment uses lowercase actor IDs.
@@ -1651,9 +1747,15 @@ test "headless_blood_desktop_ui_workflows" {
                     let late = st.jobs[0].clone()
                     st.headless_mode = true
 
-                    // 2. Host & Invite studio view
+                    // 2. Host & Invite studio view (including One-Time Support code/link & Transport Provider toggle)
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
                     assert(!st.watch && st.pending.is_empty() && st.jobs.is_empty())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.GenerateSupportInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(!st.support_code.is_empty() && st.support_link.starts_with("haemo://support/"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTransportMode { idx: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.transport_cfg.transport_mode == "direct_first")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTransportMode { idx: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.transport_cfg.transport_mode == "tailscale_default")
                     fleet_record(mut st, late, probe_error("late failure"), 1)
                     assert((st.peer_telemetry.lookup("raider") ?? probe_error("missing")).ok)
                     assert(r.next(mut st, { _, mut sh => sh.window(ui.app.MAIN, "T", 1080.0, 740.0) }, { _, cur, mut v => ui_draw_app(cur, mut v) }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
