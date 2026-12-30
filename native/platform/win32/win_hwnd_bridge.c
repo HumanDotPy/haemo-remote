@@ -204,13 +204,21 @@ static LRESULT CALLBACK banner_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static HBRUSH g_banner_brush = NULL;
+
 static DWORD WINAPI banner_thread(LPVOID p) {
     HaemoHostBanner *b = (HaemoHostBanner *)p;
+    if (!g_banner_brush) {
+        HBRUSH br = CreateSolidBrush(RGB(185, 28, 28));
+        if (InterlockedCompareExchangePointer((PVOID *)&g_banner_brush, br, NULL) != NULL && br) {
+            DeleteObject(br);
+        }
+    }
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = banner_proc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(185, 28, 28));
+    wc.hbrBackground = g_banner_brush;
     wc.lpszClassName = L"HaemoHostBannerClass";
     RegisterClassExW(&wc);
     int sx = GetSystemMetrics(SM_CXSCREEN), w = 776, h = 44;

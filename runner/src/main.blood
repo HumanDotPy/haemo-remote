@@ -49,6 +49,11 @@ priv fn handle_runner_conn(tls: u64, mut sup: Supervisor) needs { std.sys.Fs, Wi
         let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str(std.json.encode(st)))
         return
     }
+    if cmd.op == "restart" {
+        let resp = supervisor_restart(mut sup, peer_fp)
+        let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str(std.json.encode(resp)))
+        return
+    }
     if cmd.op == "rollback" {
         let rb = supervisor_rollback(mut sup, peer_fp, "explicit_request")
         let resp = DeployResp {
@@ -115,9 +120,12 @@ priv fn run_serve(bind_ip: str, runner_port: u16, haemo_port: u16, dev_name: str
         let cs = RunnerShim.tcp_accept_timeout(ls, 250)
         if cs == std.u64.MAX { break }
         if cs == 0 {
-            // Periodic 2s child health refresh on idle
+            // Periodic 2s child health refresh + crash-recovery watchdog on idle
             tick += 1
-            if (tick % 8) == 0 { supervisor_refresh_ui(sup) }
+            if (tick % 8) == 0 {
+                let _ = supervisor_watchdog_tick(mut sup)
+                supervisor_refresh_ui(sup)
+            }
             continue
         }
         if ui_h != 0 && RunnerShim.ui_status_is_revoked(ui_h) != 0 {
@@ -531,7 +539,7 @@ pub fn main() -> u8 {
                         }
                         return run_sign_offline(pub_name, bin_p, seq, ver, ttl_s, out_p)
                     }
-                    if cmd == "status" || cmd == "rollback" {
+                    if cmd == "status" || cmd == "rollback" || cmd == "restart" {
                         if args.len() < 3 {
                             std.sys.Stdio.eprintln("Usage: haemo-runner $cmd <IP> <PORT> [--pin RUNNER_FP] [--name zerorequiem]")
                             return 2
@@ -552,7 +560,7 @@ pub fn main() -> u8 {
                         let bin_p = if args.len() >= 2 { args[1].clone() } else { "C:/Users/WillR/AppData/Local/HaemoScratch/haemo.exe" }
                         return run_selftest(bin_p)
                     }
-                    pout("Haemo Dev Runner (Blood-native)\nUsage: haemo-runner <ui|id|serve|deploy|status|rollback|selftest>\n")
+                    pout("Haemo Dev Runner (Blood-native)\nUsage: haemo-runner <ui|id|serve|deploy|status|restart|rollback|selftest>\n")
                     0
                 }
             }

@@ -33,7 +33,7 @@ priv fn find_window_by_title_substr(substr: str) -> (u64, str) needs { WinShim }
     (0, "")
 }
 
-priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool, allow_win_title: str, allow_all_wins: bool, mesh_policy_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
+pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool, allow_win_title: str, allow_all_wins: bool, mesh_policy_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
     if !is_safe_bind_ipv4(bind_ip) {
         std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
         return 1
@@ -83,6 +83,7 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
         let mesh_mode_on = mpol_conn.mode == PRODUCT_MODE_OWNER_MESH && !mpol_conn.kill_switch && !mpol_conn.root_grants.is_empty()
         let granted_scopes: Vec<str> = []
         let enrolled = trust_lookup_active(trust, peer_fp, 0)
+        let is_enrolled = enrolled.is_some()
         let approved = false
         if enrolled is .Some(ep) {
             approved = true
@@ -136,7 +137,12 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
             }
         }
         let short_fp = if peer_fp.len() > 12 { peer_fp[0..12].clone() } else { peer_fp.clone() }
-        let banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
+        // Start visible STOP/Revoke banner immediately for attended interactive approvals;
+        // for enrolled/mesh peers, start lazily on first non-CHAN_MESH frame so rapid mesh RPCs
+        // never churn Win32 GUI threads or global hotkeys while attended/desktop sessions stay 100% protected!
+        let banner: u64 = if !is_enrolled && !mesh_mode_on {
+            WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
+        } else { 0 }
         eng.banner_handle = banner
         eng.require_banner = banner != 0
         eng.yield_local_ms = 250
@@ -189,6 +195,11 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
                 let _ = flush_all_inputs(mut eng.input)
                 session_revoke(mut eng.session, "peer_closed")
                 break
+            }
+            if f.channel != CHAN_MESH && banner == 0 {
+                banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
+                eng.banner_handle = banner
+                eng.require_banner = banner != 0
             }
             if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
                 let resp = engine_dispatch_envelope(mut eng, f.payload)
@@ -523,7 +534,7 @@ pub fn extract_result_mon_rev(resp: str) -> (i64, str) {
     (rev, list[0].clone())
 }
 
-priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input_init: bool, codec_mode_init: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool, send_file_path: str, audio_init: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
+pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input_init: bool, codec_mode_init: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool, send_file_path: str, audio_init: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
     let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
@@ -1962,6 +1973,9 @@ pub fn main() -> u8 {
                     provide { WinShim } {
                     let args = std.os.args()
                     if args.len() == 0 || (args.len() >= 1 && args[0] == "ui") {
+                        return provide { ui.WindowHost } { run_blood_desktop_ui() }
+                    }
+                    if args.len() >= 1 && args[0] == "ui-legacy" {
                         let lid = WinShim.identity_create(std.bytes.of_str("haemo-local"), 1)
                         let lfp = if lid != 0 { identity_fp_str(lid) } else { "" }
                         if lid != 0 { WinShim.identity_destroy(lid) }
@@ -2025,7 +2039,38 @@ pub fn main() -> u8 {
                     }
                     let cmd = args[0]
                     if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.9)\nUsage: haemo <ui|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|mesh-contract|mesh-enroll|mesh-policy|mesh-delegate|mesh-call|bench|bench-remote|selftest>\n")
+                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.10)\nUsage: haemo <ui|install|uninstall|invite|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|mesh-contract|mesh-enroll|mesh-policy|mesh-delegate|mesh-call|bench|bench-remote|selftest>\n")
+                        return 0
+                    }
+                    if cmd == "install" {
+                        let (ok, msg) = install_haemo_self()
+                        print_out("$msg\n")
+                        return if ok { 0 } else { 1 }
+                    }
+                    if cmd == "uninstall" {
+                        let (ok, msg) = uninstall_haemo_shortcut()
+                        print_out("$msg\n")
+                        return if ok { 0 } else { 1 }
+                    }
+                    if cmd == "invite" {
+                        let inv_name = std.sys.Env.var("COMPUTERNAME") ?? "haemo-local"
+                        let inv_ip = detect_preferred_bind_ipv4()
+                        let inv_port: u16 = 7443
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i] == "--name" && i + 1 < args.len() { inv_name = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--ip" && i + 1 < args.len() { inv_ip = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--port" && i + 1 < args.len() {
+                                inv_port = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
+                                i += 2
+                            } else { i += 1 }
+                        }
+                        let lid = WinShim.identity_create(std.bytes.of_str(inv_name), 1)
+                        let lfp = if lid != 0 { identity_fp_str(lid) } else { "" }
+                        if lid != 0 { WinShim.identity_destroy(lid) }
+                        let pcode = pairing_code_from_fp(lfp)
+                        let link = format_invite_link(inv_name, inv_ip, inv_port, lfp)
+                        print_out("device=$inv_name\npairing_code=$pcode\ninvite=$link\n")
                         return 0
                     }
                     if cmd == "mesh-contract" {
@@ -2542,12 +2587,12 @@ pub fn main() -> u8 {
                         return run_host_server(bind_ip, port, dev_name, persisted, auto_ok, trust_p, audit_p, max_c, demo_t, allow_wt, allow_all_w, mesh_pol_p)
                     }
                     if cmd == "connect" {
-                        if args.len() < 3 {
-                            std.sys.Stdio.eprintln("Usage: haemo connect <IP> <PORT> [--name ID] [--device DEV] [--pin FP] [--view] [--input] [--cmd METHOD ARGS_JSON] [--save-capture FILE]")
+                        if args.len() < 2 {
+                            std.sys.Stdio.eprintln("Usage: haemo connect <IP> <PORT> [--name ID] [--device DEV] [--pin FP] [--view] [--input] [--audio] [--codec auto|h264|hrm1]  OR  haemo connect --invite haemo://...")
                             return 2
                         }
-                        let host_ip = args[1].clone()
-                        let port = (std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16()
+                        let host_ip = ""
+                        let port: u16 = 7443
                         let client_name = "zerorequiem"
                         let dev_name = "raider"
                         let pin = ""
@@ -2561,9 +2606,27 @@ pub fn main() -> u8 {
                         let clip_get = false
                         let send_file = ""
                         let want_aud = false
-                        let i: u64 = 3
+                        let i: u64 = 1
+                        if args[1] != "--invite" && args.len() >= 3 && !args[1].starts_with("--") {
+                            host_ip = args[1].clone()
+                            port = (std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16()
+                            i = 3
+                        }
                         while i < args.len() {
-                            if args[i] == "--name" && i + 1 < args.len() { client_name = args[i + 1].clone(); i += 2 }
+                            if args[i] == "--invite" && i + 1 < args.len() {
+                                let inv = parse_invite_link(args[i + 1])
+                                if !inv.ok {
+                                    std.sys.Stdio.eprintln("error: invalid invite: ${inv.error}")
+                                    return 2
+                                }
+                                host_ip = inv.ip
+                                port = inv.port
+                                dev_name = inv.name
+                                pin = inv.pin
+                                view = true
+                                i += 2
+                            }
+                            else if args[i] == "--name" && i + 1 < args.len() { client_name = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--device" && i + 1 < args.len() { dev_name = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--view" { view = true; i += 1 }
@@ -2576,6 +2639,10 @@ pub fn main() -> u8 {
                             else if args[i] == "--clip-get" { clip_get = true; i += 1 }
                             else if args[i] == "--send-file" && i + 1 < args.len() { send_file = args[i + 1].clone(); i += 2 }
                             else { i += 1 }
+                        }
+                        if host_ip.is_empty() || port == 0 {
+                            std.sys.Stdio.eprintln("error: missing host IP/port (pass <IP> <PORT> or --invite haemo://...)")
+                            return 2
                         }
                         return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, codec_mode, c_method, c_args, save_cap, clip_send, clip_get, send_file, want_aud)
                     }

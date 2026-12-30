@@ -53,6 +53,8 @@ pub struct Supervisor {
     pub status_win_h: u64
     pub last_event: str
     pub smoke_check: bool
+    pub crash_restarts: u64
+    pub last_restart_s: u64
 }
 
 priv fn load_slot(path: str) -> SlotMeta needs { std.sys.Fs } {
@@ -126,7 +128,9 @@ pub fn supervisor_init(bind_ip: str, haemo_port: u16, device_name: str, pinned_p
         child_h: 0,
         status_win_h,
         last_event: "initialized",
-        smoke_check: true
+        smoke_check: true,
+        crash_restarts: 0,
+        last_restart_s: 0
     }
     let _ = supervisor_start_active(mut sup)
     supervisor_refresh_ui(sup)
@@ -312,6 +316,48 @@ pub fn supervisor_apply_update(mut sup: Supervisor, peer_fp: str, m: SignedManif
         active_seq: sup.active.sequence, active_ver: sup.active.version.clone(),
         child_pid: RunnerShim.proc_pid(sup.child_h)
     }
+}
+
+pub fn supervisor_restart(mut sup: Supervisor, peer_fp: str) -> DeployResp needs { std.sys.Fs, WinDll, RunnerShim } {
+    sup.crash_restarts = 0
+    let ok = supervisor_start_active(mut sup)
+    sup.last_event = if ok { "restarted->seq#${sup.active.sequence}" } else { "restart_failed" }
+    runner_audit(sup.state_dir, peer_fp, "restart", sup.active.sequence, sup.active.sha256, if ok { "ok" } else { "failed" })
+    supervisor_refresh_ui(sup)
+    DeployResp {
+        ok, rolled_back: false, error: if ok { "" } else { "restart_failed" },
+        active_seq: sup.active.sequence, active_ver: sup.active.version.clone(),
+        child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 }
+    }
+}
+
+pub fn supervisor_watchdog_tick(mut sup: Supervisor) -> bool needs { std.sys.Fs, WinDll, RunnerShim } {
+    if sup.active.bin_path.is_empty() { return false }
+    let alive = if sup.child_h != 0 { RunnerShim.proc_is_alive(sup.child_h) != 0 } else { false }
+    if alive {
+        let now_s = now_unix_s()
+        if sup.crash_restarts > 0 && now_s > sup.last_restart_s + 300 {
+            sup.crash_restarts = 0
+        }
+        return false
+    }
+    let now_s = now_unix_s()
+    if now_s < sup.last_restart_s + 5 { return false }
+    if sup.crash_restarts >= 5 {
+        if sup.last_event != "watchdog_paused_crash_loop" {
+            sup.last_event = "watchdog_paused_crash_loop"
+            runner_audit(sup.state_dir, "watchdog", "watchdog_pause", sup.active.sequence, sup.active.sha256, "crash_loop")
+            supervisor_refresh_ui(sup)
+        }
+        return false
+    }
+    sup.crash_restarts += 1
+    sup.last_restart_s = now_s
+    let ok = supervisor_start_active(mut sup)
+    sup.last_event = if ok { "watchdog_restarted(#${sup.crash_restarts})" } else { "watchdog_restart_failed(#${sup.crash_restarts})" }
+    runner_audit(sup.state_dir, "watchdog", "watchdog_restart", sup.active.sequence, sup.active.sha256, if ok { "ok" } else { "failed" })
+    supervisor_refresh_ui(sup)
+    ok
 }
 
 pub fn supervisor_status(sup: Supervisor) -> RunnerStatusResp needs { RunnerShim } {

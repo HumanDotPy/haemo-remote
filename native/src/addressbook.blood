@@ -133,3 +133,155 @@ pub fn pairing_code_from_fp(fp: str) -> str {
     let s_lo = if lo < 10 { "00$lo" } else if lo < 100 { "0$lo" } else { "$lo" }
     "$s_hi-$s_lo"
 }
+
+// ---------- Human-Friendly Invite Links (haemo://[name@]ip:port/fingerprint) ----------
+
+pub struct ParsedInvite {
+    pub ok: bool
+    pub name: str
+    pub ip: str
+    pub port: u16
+    pub pin: str
+    pub error: str
+}
+
+priv fn is_hex_lower_or_upper(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+priv fn ab_lower_ascii(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn format_invite_link(name: str, ip: str, port: u16, fp: str) -> str {
+    let clean_name = name.trim().replace(" ", "-").replace("@", "").replace("/", "")
+    let clean_fp = ab_lower_ascii(fp.trim())
+    if clean_name.is_empty() {
+        "haemo://$ip:$port/$clean_fp"
+    } else {
+        "haemo://$clean_name@$ip:$port/$clean_fp"
+    }
+}
+
+pub fn parse_invite_link(raw: str) -> ParsedInvite {
+    let s = raw.trim()
+    if !s.starts_with("haemo://") {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "invite must start with haemo://" }
+    }
+    let body = s[8..s.len()].clone()
+    let slash_idx = body.find("/") catch { NotFound { .. } => {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "invite missing /<fingerprint>" }
+    } }
+    let authority = body[0..slash_idx].clone()
+    let pin_raw = ab_lower_ascii(body[(slash_idx + 1)..body.len()].trim())
+    if pin_raw.len() != 64 {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "fingerprint must be 64 hex chars" }
+    }
+    let pbytes: [u8] = pin_raw
+    for i in 0..pbytes.len() {
+        if !is_hex_lower_or_upper(pbytes[i]) {
+            return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "fingerprint contains non-hex char" }
+        }
+    }
+    let name = ""
+    let hostport = authority.clone()
+    let at_pos: i64 = -1
+    let ab: [u8] = authority
+    for i in 0..ab.len() {
+        if ab[i] == 64 { at_pos = i.to_i64(); break }
+    }
+    if at_pos >= 0 {
+        name = authority[0..at_pos.to_u64()].trim()
+        hostport = authority[(at_pos.to_u64() + 1)..authority.len()].clone()
+    }
+    let colon_pos: i64 = -1
+    let hb: [u8] = hostport
+    for i in 0..hb.len() {
+        if hb[i] == 58 { colon_pos = i.to_i64(); break }
+    }
+    let ip = if colon_pos >= 0 { hostport[0..colon_pos.to_u64()].trim() } else { hostport.trim() }
+    let port_u: u64 = if colon_pos >= 0 {
+        std.num.parse_u64(hostport[(colon_pos.to_u64() + 1)..hostport.len()].trim()) catch {
+            std.Malformed { .. } => 0, std.Overflow { .. } => 0
+        }
+    } else { 7443 }
+    if port_u == 0 || port_u > 65535 {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "invalid port" }
+    }
+    if !is_safe_bind_ipv4(ip) {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "unsafe or invalid IPv4 address" }
+    }
+    let final_name = if name.is_empty() { ip.clone() } else { name }
+    ParsedInvite { ok: true, name: final_name, ip, port: port_u.to_u16(), pin: pin_raw, error: "" }
+}
+
+// ---------- Standard-User App Installation & Start Menu Shortcut (Zero Downloads Friction) ----------
+
+pub fn default_install_bin_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${default_config_dir()}\\bin"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    "$dir\\haemo.exe"
+}
+
+pub fn default_start_menu_lnk_path() -> str needs { std.sys.Env } {
+    let roaming = std.sys.Env.var("APPDATA") ?? "."
+    "$roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Haemo Remote.lnk"
+}
+
+pub fn is_haemo_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let bin_p = default_install_bin_path()
+    let lnk_p = default_start_menu_lnk_path()
+    let has_bin = std.sys.Fs.exists(bin_p) catch { std.sys.IoError { .. } => false }
+    let has_lnk = std.sys.Fs.exists(lnk_p) catch { std.sys.IoError { .. } => false }
+    has_bin && has_lnk
+}
+
+pub fn install_haemo_self() -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinDll } {
+    let src = win_current_exe_path()
+    if src.is_empty() { return (false, "could not locate current executable") }
+    let dst = default_install_bin_path()
+    let same = ab_lower_ascii(src.replace("/", "\\")) == ab_lower_ascii(dst.replace("/", "\\"))
+    if !same {
+        let bytes = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => return (false, "failed to read current executable")
+        }
+        let stage = "$dst.stage"
+        let ok_w = true
+        try { std.sys.Fs.write(stage, bytes)? } catch { std.sys.IoError { .. } => { ok_w = false } }
+        if !ok_w { return (false, "failed to write staged executable") }
+        if !win_move_replace(stage, dst) {
+            // Windows allows renaming a running .exe even while locked (zero-downtime update!)
+            let old = "$dst.old"
+            win_delete_file_quiet(old)
+            let moved_old = win_move_replace(dst, old)
+            if !moved_old || !win_move_replace(stage, dst) {
+                win_delete_file_quiet(stage)
+                return (false, "failed to replace installed executable (close running installed Haemo first)")
+            }
+        }
+    }
+    let lnk = default_start_menu_lnk_path()
+    let work_dir = default_config_dir()
+    let ps_cmd = "$$ws = New-Object -ComObject WScript.Shell; $$s = $$ws.CreateShortcut('$lnk'); $$s.TargetPath = '$dst'; $$s.WorkingDirectory = '$work_dir'; $$s.Description = 'Haemo Remote - Blood-Native Remote Desktop and Mesh Agent'; $$s.Save()"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd]
+    cmd.timeout_ns = 10000000000
+    let res = try std.sys.Process.run_status(cmd)
+    if res is .Ok(out) && out.status == .Code(0) {
+        return (true, "Installed to $dst and Start Menu ('Haemo Remote')")
+    }
+    (false, "binary installed to $dst, but Start Menu shortcut creation failed")
+}
+
+pub fn uninstall_haemo_shortcut() -> (bool, str) needs { std.sys.Env, std.sys.Fs, WinDll } {
+    let lnk = default_start_menu_lnk_path()
+    let ex = std.sys.Fs.exists(lnk) catch { std.sys.IoError { .. } => false }
+    if ex { win_delete_file_quiet(lnk) }
+    (true, "Removed Start Menu shortcut (kept config/trust in ${default_config_dir()})")
+}

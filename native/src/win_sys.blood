@@ -172,6 +172,10 @@ pub shareable extern service WinDll {
     fn get_disk_free_space_ex_w(@ptr path: [u16], mut free: u64, mut total: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW";
     fn get_system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes";
     fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount";
+    fn get_module_file_name_w(hmod: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn create_process_w(app: u64, @ptr mut cmd: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, cwd: u64, @ptr si: [u8], @ptr mut pi: [u8]) -> i32 = "CreateProcessW";
+    fn get_exit_code_process(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn terminate_process(h: u64, code: u32) -> i32 = "TerminateProcess";
 }
 
 // Minimal C shims ONLY for Schannel TLS 1.3 structs, DXGI/UIA COM vtables, and Win32 WNDPROC pumps
@@ -474,6 +478,128 @@ pub fn tcp_close(sock: u64) needs { WinDll } {
     if sock != 0 && sock != std.u64.MAX {
         let _ = WinDll.sock_close(sock)
     }
+}
+
+pub fn win_current_exe_path() -> str needs { WinDll } {
+    let wbuf = Vec.with_capacity<u16>(520)
+    for _ in 0..520 { wbuf.push(0) }
+    let n = WinDll.get_module_file_name_w(0, mut wbuf, 519)
+    if n == 0 { return "" }
+    utf16_slice_to_utf8(wbuf, n.to_u64())
+}
+
+pub fn win_move_replace(src: str, dst: str) -> bool needs { WinDll } {
+    let sw = std.sys.utf8_to_utf16_nul(src.replace("/", "\\"))
+    let dw = std.sys.utf8_to_utf16_nul(dst.replace("/", "\\"))
+    WinDll.move_file_ex_w(sw, dw, 1 | 8) != 0 // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+}
+
+pub fn win_delete_file_quiet(path: str) needs { WinDll } {
+    let pw = std.sys.utf8_to_utf16_nul(path.replace("/", "\\"))
+    let _ = WinDll.delete_file_w(pw)
+}
+
+priv fn read_u64_le_bytes(b: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (b[off + i].to_u64() << (i * 8))
+    }
+    v
+}
+
+priv fn read_u32_le_bytes(b: [u8], off: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..4 {
+        v = v | (b[off + i].to_u32() << (i * 8).to_u32())
+    }
+    v
+}
+
+// Spawn ONLY our own running haemo.exe with the given argument string (CREATE_NO_WINDOW, zero arbitrary shell!).
+// Returns (process_handle, pid) or (0, 0) on failure.
+pub fn win_spawn_self_child(args_str: str) -> (u64, u32) needs { WinDll } {
+    let exe = win_current_exe_path()
+    if exe.is_empty() { return (0, 0) }
+    let full = "\"$exe\" $args_str"
+    let cmd_u16 = std.sys.utf8_to_utf16_nul(full)
+    let si = alloc_zero_bytes(104)
+    si[0] = 104 // STARTUPINFOW.cb = 104 on x64
+    let pi = alloc_zero_bytes(24)
+    let ok = WinDll.create_process_w(0, mut cmd_u16, 0, 0, 0, 0x08000000, 0, 0, si, mut pi)
+    if ok == 0 { return (0, 0) }
+    let h_proc = read_u64_le_bytes(pi, 0)
+    let h_thr = read_u64_le_bytes(pi, 8)
+    let pid = read_u32_le_bytes(pi, 16)
+    if h_thr != 0 { let _ = WinDll.close_handle(h_thr) }
+    (h_proc, pid)
+}
+
+pub fn win_child_is_alive(h: u64) -> bool needs { WinDll } {
+    if h == 0 { return false }
+    let code: u32 = 0
+    if WinDll.get_exit_code_process(h, mut code) == 0 { return false }
+    code == 259 // STILL_ACTIVE
+}
+
+pub fn win_child_kill(h: u64) needs { WinDll } {
+    if h == 0 { return }
+    let _ = WinDll.terminate_process(h, 0)
+    let _ = WinDll.close_handle(h)
+}
+
+pub fn win_child_detach(h: u64) needs { WinDll } {
+    if h != 0 { let _ = WinDll.close_handle(h) }
+}
+
+pub fn ipv4_nbo_to_str(nbo: u32) -> str {
+    let a = nbo & 255
+    let b = (nbo >> 8) & 255
+    let c = (nbo >> 16) & 255
+    let d = (nbo >> 24) & 255
+    "$a.$b.$c.$d"
+}
+
+priv fn udp_probe_local_ipv4(target_ip: str) -> str needs { WinDll } {
+    let .Some(addr_nbo) = parse_ipv4_nbo(target_ip) else { return "" }
+    wsa_init()
+    let s = WinDll.sock_create(2, 2, 17) // AF_INET, SOCK_DGRAM, IPPROTO_UDP (zero packets sent!)
+    if s == 0 || s == std.u64.MAX { return "" }
+    let addr = WinSockAddrIn {
+        sin_family: 2,
+        sin_port: htons_u16(53),
+        sin_addr: addr_nbo,
+        sin_zero: 0
+    }
+    if WinDll.sock_connect(s, addr, 16) != 0 {
+        let _ = WinDll.sock_close(s)
+        return ""
+    }
+    let local = WinSockAddrIn { sin_family: 0, sin_port: 0, sin_addr: 0, sin_zero: 0 }
+    let alen: i32 = 16
+    let rc = WinDll.sock_getsockname(s, mut local, mut alen)
+    let _ = WinDll.sock_close(s)
+    if rc != 0 || local.sin_addr == 0 { return "" }
+    ipv4_nbo_to_str(local.sin_addr)
+}
+
+// Auto-detect preferred safe bind IPv4 (Tailscale 100.64.0.0/10 first, then private LAN, else loopback)
+pub fn detect_preferred_bind_ipv4() -> str needs { WinDll } {
+    let ts = udp_probe_local_ipv4("100.100.100.100")
+    if ts.starts_with("100.") && is_safe_bind_ipv4(ts) { return ts }
+    let lan1 = udp_probe_local_ipv4("192.168.1.1")
+    if !lan1.is_empty() && lan1 != "127.0.0.1" && is_safe_bind_ipv4(lan1) { return lan1 }
+    let lan2 = udp_probe_local_ipv4("10.0.0.1")
+    if !lan2.is_empty() && lan2 != "127.0.0.1" && is_safe_bind_ipv4(lan2) { return lan2 }
+    "127.0.0.1"
+}
+
+pub fn tcp_probe_reachable_ms(ip: str, port: u16) -> i64 needs { WinDll } {
+    let t0 = std.perf.now_ns()
+    let s = tcp_connect_ipv4(ip, port)
+    if s == 0 { return -1 }
+    tcp_close(s)
+    let dt = (std.perf.now_ns() - t0) / 1000000
+    dt.to_i64()
 }
 
 pub fn tcp_send_all(sock: u64, data: [u8]) -> bool needs { WinDll } {
