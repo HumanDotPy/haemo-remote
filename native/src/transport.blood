@@ -23,6 +23,8 @@ pub const KIND_FRAME_PULL: u8 = 11
 pub const KIND_BLOB: u8 = 20
 pub const KIND_ARTIFACT_GET: u8 = 21
 pub const KIND_ARTIFACT_DATA: u8 = 22
+pub const KIND_CLIP_SEND: u8 = 23
+pub const KIND_CLIP_GET: u8 = 24
 
 pub const MAX_MEDIA_FRAME_BYTES: u64 = 16 * 1024 * 1024
 

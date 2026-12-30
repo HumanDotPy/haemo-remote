@@ -146,6 +146,43 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
         } else {
             out.push_str("  DXGI 1.2 Desktop Duplication: unavailable in current session\n")
         }
+
+        // One-pass Zero-Copy GPU DXGI -> ID3D11VideoProcessor (BGRA->NV12) -> MF HW H.264 MFT benchmark
+        let t_ginit0 = std.perf.now_ns()
+        let gpu_h = WinShim.gpu_h264_open(0, 60, 4000000)
+        let t_ginit1 = std.perf.now_ns()
+        if gpu_h != 0 {
+            let nbuf = alloc_zero_bytes(128)
+            let nn = WinShim.gpu_h264_name(gpu_h, mut nbuf)
+            let enc_name = if nn > 0 { std.text.from_utf8_slice(nbuf[0..nn.to_u64()]) catch { std.Malformed { .. } => "HW H.264" } } else { "HW H.264" }
+            let nal_buf = alloc_zero_bytes(2 * 1024 * 1024)
+            let t_idr0 = std.perf.now_ns()
+            let idr_len = WinShim.gpu_h264_capture_encode(gpu_h, 200, 1, mut nal_buf)
+            let t_idr1 = std.perf.now_ns()
+            let gpu_p_samples = Vec.with_capacity<u64>(n)
+            let gpu_bytes_sum: u64 = 0
+            let gpu_encoded: u64 = 0
+            let gpu_skips: u64 = 0
+            for _ in 0..n {
+                let t0 = std.perf.now_ns()
+                let blen = WinShim.gpu_h264_capture_encode(gpu_h, 16, 0, mut nal_buf)
+                let t1 = std.perf.now_ns()
+                if blen > 0 {
+                    gpu_p_samples.push(t1 - t0)
+                    gpu_bytes_sum += blen.to_u64()
+                    gpu_encoded += 1
+                } else if blen == 0 {
+                    gpu_skips += 1
+                }
+            }
+            sort_u64(mut gpu_p_samples)
+            let avg_p_b = if gpu_encoded > 0 { gpu_bytes_sum / gpu_encoded } else { 0 }
+            out.push_str("  GPU Zero-Copy DXGI->NV12->H.264 ($enc_name): init=${(t_ginit1 - t_ginit0) / 1000} us, IDR=${(t_idr1 - t_idr0) / 1000} us (${idr_len} B)\n")
+            out.push_str("  GPU H.264 P-frame (16ms poll): encoded=$gpu_encoded (med=${pct_us(gpu_p_samples, 50)} us, avg=${avg_p_b} B), static_skips=$gpu_skips\n")
+            WinShim.gpu_h264_close(gpu_h)
+        } else {
+            out.push_str("  GPU Zero-Copy DXGI->NV12->H.264: unavailable on current adapter\n")
+        }
     }
 
     // 2. Pure Blood HRM1 Codec Benchmarks (1920x1080 synthetic workloads: static, text scroll, moving grid)

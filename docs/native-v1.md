@@ -26,23 +26,33 @@ Built with `blood 0.0.22` into C: scratch (`--db C:/Users/WillR/AppData/Local/Ha
 
 | Metric | Measured Baseline | Notes / Cost Breakdown |
 | --- | --- | --- |
-| Binary size (`haemo.exe`) | **933 KiB** | vs RustDesk 1.5.5 x86_64 download 26,389,016 B (~28× smaller); OS DLLs only |
-| Cold idle CPU / RAM (1s quiescent) | **0.0% CPU / 3.0 MiB private / 8.0 MiB WS** | Pre-allocation idle footprint |
-| Post-stream idle CPU / RAM (2s) | **0.0% CPU / 52.3 MiB private / 62.5 MiB WS** | After multi-frame 1440p/1080p buffers |
-| Irreducible capture: GDI `BitBlt` (2560×1440) | **35.77 ms med / 39.76 ms p95** | CPU-bound fallback baseline |
-| Irreducible capture: DXGI 1.2 (2560×1440) | **6.21 ms first / 1.95 ms poll med (4.27 ms p95)** | 5.8× faster than GDI; 27/30 zero-copy static skips |
-| HRM1 1080p Keyframe Q0 (lossless, zero-div) | **5.79 ms enc / 5.31 ms dec / 301.7 KiB** | SSIM = **1.0000** (27.5× vs 8.29 MiB raw) |
-| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect) | **0.443 ms enc / 0.145 ms dec / 24.6 KiB** | 56 dirty 32×32 tiles; **0.588 ms** total enc+dec; SSIM = **1.0000** |
-| HRM1 1080p Static Skip (0% dirty) | **< 1 µs DXGI-skip / 4.22 ms sw-diff / 32 B wire** | Direct 32-byte header emit when DXGI reports 0 dirty rects |
-| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 4.75 ms enc, 1.50 ms dec, SSIM 1.0 / Q2: SSIM 0.9998** | 73.6 KiB wire |
-| Pure Blood PNG Snapshot (640×360) | **4.53 ms / 691.7 KiB** | Stored deflate (uncompressed zlib blocks) |
-| Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 100 µs med / mTLS 1.3: 88 µs med** | Coalesced single-record TLS + `TCP_NODELAY` |
-| Schannel mTLS 1.3 handshake / throughput | **38.2 ms handshake / 398–510 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG, stable SPKI SHA-256) |
-| Full loopback reconnect (mTLS + hello + keyframe) | **36.6 ms** | Fresh auth + keyframe; stuck keys flushed |
-| Warm E2E 1080p Text Scroll (enc→mTLS→dec→Viewer) | **14.10 ms med / 15.59 ms p95 / 0 stalls >100 ms** | Fits within 16.67 ms 60 Hz frame budget |
-| UIA `tree.read` (with password redaction) | **21.87 ms med / 23.42 ms p95** | One-time per UI update vs continuous video |
-| UIA `control.act` (background `Invoke`) | **5.77 ms med / 6.52 ms p95** | **0 video bytes**; foreground & cursor invariant |
-| Isolated `window.capture` (`PrintWindow`) | **8.39 ms med / 12.39 ms p95** | Respects `WDA_EXCLUDEFROMCAPTURE`; no fallback |
+| Binary size (`haemo.exe` / `haemo-runner.exe`) | **1,147 KiB / 749 KiB** | vs RustDesk 1.5.5 x86_64 download 26,389,016 B (~22.5× smaller); OS DLLs only |
+| Cold idle CPU / RAM (1s quiescent) | **0.0% CPU / 3.05 MiB private / 8.5 MiB WS** | Pre-allocation idle footprint |
+| Post-stream idle CPU / RAM (2s) | **0.0% CPU / 62.2 MiB private / 60.0 MiB WS** | After multi-frame 1440p/1080p + GPU MFT benchmarks |
+| Irreducible capture: GDI `BitBlt` (2560×1440) | **35.61 ms med / 39.80 ms p95** | CPU-bound fallback baseline |
+| Irreducible capture: DXGI 1.2 (2560×1440) | **5.72 ms first / 1.94 ms poll med (4.53 ms p95)** | 6.2× faster than GDI; 26/30 zero-copy static skips |
+| **GPU Zero-Copy `DXGI→NV12→H.264` (2560×1440 NVENC)** | **init 468 ms / IDR 8.29 ms (126.7 KiB) / P-frame 8.53 ms med (163 B avg)** | `NVIDIA H.264 Encoder MFT` (116× vs raw 1440p); 16/30 static skips; adapted from MIT BloodDesk |
+| HRM1 1080p Keyframe Q0 (lossless, zero-div) | **5.14 ms enc / 5.40 ms dec / 301.7 KiB** | SSIM = **1.0000** (27.5× vs 8.29 MiB raw) |
+| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect + SIMD diff) | **0.185 ms enc / 0.159 ms dec / 24.6 KiB** | **0.344 ms** total enc+dec; 56 dirty tiles; SSIM = **1.0000** |
+| HRM1 1080p Static Skip (0% dirty, SIMD `std.slice.eq`) | **< 1 µs DXGI-skip / 0.608 ms sw-diff / 32 B wire** | 6.9× faster pure Blood software diff via LLVM SIMD `memcmp` |
+| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 2.53 ms enc, 1.64 ms dec (SSIM 1.0) / Q2: 2.86 ms (SSIM 0.9998)** | 73.6 KiB wire |
+| Pure Blood PNG Snapshot (`640×360`, `std.compress.deflate`) | **1.28 ms / 4,031 B** | **171× smaller** & **3.5× faster** than stored deflate |
+| Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 105 µs med / mTLS 1.3: 79 µs med (101 µs p95)** | Coalesced single-record TLS + `TCP_NODELAY` |
+| Schannel mTLS 1.3 handshake / throughput | **38.7 ms handshake / 481 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG, stable SPKI SHA-256) |
+| Full loopback reconnect (mTLS + hello + keyframe) | **35.8 ms** | Fresh auth + keyframe; stuck keys flushed |
+| Warm E2E 1080p Text Scroll (enc→mTLS→dec→Viewer) | **14.83 ms med / 15.75 ms p95 / 0 stalls >100 ms** | Fits within 16.67 ms 60 Hz frame budget |
+| UIA `tree.read` (with password redaction) | **21.32 ms med / 23.41 ms p95** | One-time per UI update vs continuous video |
+| UIA `control.act` (background `Invoke`) | **5.73 ms med / 6.47 ms p95** | **0 video bytes**; foreground & cursor invariant |
+| Isolated `window.capture` (`PrintWindow`) | **8.76 ms med / 11.60 ms p95** | Respects `WDA_EXCLUDEFROMCAPTURE`; no fallback |
+
+## Independent Blood-Native Dev Runner (`runner/` → `haemo-runner.exe`)
+
+Separate from `haemo.exe` so failed Haemo updates cannot break recovery:
+- **Explicit one-click activation**: Double-clicking `haemo-runner.exe` opens an accessible Win32 activation dialog (standard user, zero startup persistence, zero admin, binds strictly to Tailscale/loopback IPv4, never `0.0.0.0`) transitioning into an always-visible status window with a red **STOP / REVOKE RUNNER (`Ctrl+Alt+Shift+R`)** control.
+- **Cryptographic signed-manifest updates (zero arbitrary command execution)**: Accepts only `status`, `rollback`, and `deploy` over Schannel mTLS 1.3 pinned to the trusted publisher's SPKI SHA-256 (`zerorequiem`). Verifies ECDSA-P256 signature (`BCryptVerifySignature`) over canonical `(publisher, channel="haemo-test", sequence > active_seq, version, expires_unix_s, size, sha256)` + payload SHA-256 before staging.
+- **Health gate & automatic rollback**: Stages into `runner-state/staging/`, runs bounded `catalog` + `validate` smoke tests, backs up current binary to `last-good/`, restarts only its own child `HANDLE`, probes liveness + port `7443`, and automatically rolls back to SHA-256-verified `last-good/` on crash — preserving existing `trust.json` untouched.
+- **Remote Veins alignment**: Signed manifest fields `(publisher, channel, sequence, version, expires_unix_s, size, sha256, pub_key_hex, sig_hex)` and quarantined atomic staging match Remote Veins' dependency manifest & stash discipline without requiring Remote Veins today.
+- **Local verification (`haemo-runner.exe selftest`)**: `8/8` passing (signed deploy + live child health, untrusted peer rejection, tampered signature rejection, downgrade rejection, corrupted SHA-256 rejection, smoke-check block, post-start crash automatic rollback to `seq=1`, and `trust.json` preservation).
 
 ## Live Two-Machine Tailscale Baselines (`zerorequiem` → `raider` @ `100.74.187.46:7443`, N=30)
 

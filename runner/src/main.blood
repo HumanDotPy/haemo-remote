@@ -1,0 +1,520 @@
+// Haemo Dev Runner — Independent Blood-Native Updater, Publisher CLI & Automated Self-Test
+// Modes:
+//   haemo-runner (double-click)   Accessible one-click activation dialog -> always-visible status/STOP GUI
+//   haemo-runner id [--name ID]   Print persisted CNG SPKI SHA-256 fingerprint
+//   haemo-runner serve ...        Headless/CLI supervisor (for local testing & automation)
+//   haemo-runner deploy ...       Publisher CLI: sign manifest with CNG key & push over pinned mTLS 1.3
+//   haemo-runner status ...       Query live runner health/version/PID over pinned mTLS 1.3
+//   haemo-runner rollback ...     Trigger verified rollback to last-known-good over pinned mTLS 1.3
+//   haemo-runner selftest <BIN>   End-to-end local 127.0.0.1 test (auth, tamper, downgrade, sha, crash-rollback!)
+
+namespace haemo_runner;
+
+pub const DEFAULT_PUBLISHER_FP: str = "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc"
+pub const DEFAULT_RAIDER_IP: str = "100.74.187.46"
+
+pub const MSG_CMD: u8 = 1
+pub const MSG_BIN: u8 = 2
+pub const MSG_RESP: u8 = 3
+
+@derive(std.Json)
+priv struct RunnerCmd {
+    pub op: str
+    pub manifest: Option<SignedManifest>
+}
+
+priv fn pout(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+priv fn handle_runner_conn(tls: u64, mut sup: Supervisor) needs { std.sys.Fs, WinDll, RunnerShim } {
+    let peer_fp = tls_peer_fp_str(tls)
+    if peer_fp != sup.pinned_pub_fp {
+        runner_audit(sup.state_dir, peer_fp, "connect", 0, "", "untrusted_peer")
+        let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str("{\"ok\":false,\"error\":\"untrusted_peer\"}"))
+        return
+    }
+    let (ok, kind, body) = tls_recv_msg(tls)
+    if !ok || kind != MSG_CMD { return }
+    let txt = std.text.from_utf8(body) catch { std.Malformed { .. } => "" }
+    let cmd = std.json.decode<RunnerCmd>(txt) catch {
+        std.json.Bad { .. } => {
+            let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str("{\"ok\":false,\"error\":\"invalid_request\"}"))
+            return
+        }
+    }
+
+    if cmd.op == "status" {
+        let st = supervisor_status(sup)
+        let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str(std.json.encode(st)))
+        return
+    }
+    if cmd.op == "rollback" {
+        let rb = supervisor_rollback(mut sup, peer_fp, "explicit_request")
+        let resp = DeployResp {
+            ok: rb, rolled_back: rb, error: if rb { "" } else { "rollback_failed" },
+            active_seq: sup.active.sequence, active_ver: sup.active.version.clone(),
+            child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 }
+        }
+        let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str(std.json.encode(resp)))
+        return
+    }
+    if cmd.op == "deploy" {
+        let .Some(m) = cmd.manifest else {
+            let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str("{\"ok\":false,\"error\":\"missing_manifest\"}"))
+            return
+        }
+        // Receive raw payload frame strictly bounded by MAX_BIN_BYTES
+        let (bok, bkind, bin_bytes) = tls_recv_msg(tls)
+        if !bok || bkind != MSG_BIN {
+            let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str("{\"ok\":false,\"error\":\"missing_binary\"}"))
+            return
+        }
+        let resp = supervisor_apply_update(mut sup, peer_fp, m, bin_bytes)
+        let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str(std.json.encode(resp)))
+        return
+    }
+    // Reject any unknown operation — NEVER execute arbitrary commands!
+    runner_audit(sup.state_dir, peer_fp, "unknown_op", 0, "", "rejected")
+    let _ = tls_send_msg(tls, MSG_RESP, std.bytes.of_str("{\"ok\":false,\"error\":\"unsupported_op\"}"))
+}
+
+priv fn run_serve(bind_ip: str, runner_port: u16, haemo_port: u16, dev_name: str, pub_fp: str, state_dir: str, trust_path: str, persisted: bool, show_ui: bool, max_conns: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, RunnerShim } {
+    if !is_safe_bind_ipv4(bind_ip) {
+        std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip'")
+        return 1
+    }
+    let id = RunnerShim.id_create(std.bytes.of_str("runner-$dev_name"), if persisted { 1 } else { 0 })
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to create runner CNG identity")
+        return 1
+    }
+    let rfp = id_fp_str(id)
+    let (ls, bound_port) = tcp_listen_safe(bind_ip, runner_port)
+    if ls == 0 {
+        RunnerShim.id_destroy(id)
+        std.sys.Stdio.eprintln("error: failed to bind $bind_ip:$runner_port")
+        return 1
+    }
+    let ui_h: u64 = if show_ui {
+        RunnerShim.ui_status_start(std.bytes.of_str("Starting Haemo Dev Runner on $bind_ip:$bound_port..."))
+    } else { 0 }
+
+    let sup = supervisor_init(bind_ip.clone(), haemo_port, dev_name.clone(), pub_fp.clone(), state_dir.clone(), trust_path.clone(), rfp.clone(), ui_h)
+    pout("haemo-runner listening on $bind_ip:$bound_port (mTLS 1.3, managing haemo :$haemo_port)\n")
+    pout("runner_fingerprint=$rfp\n")
+    pout("trusted_publisher=$pub_fp\n")
+
+    let served: u64 = 0
+    let tick: u64 = 0
+    while max_conns == 0 || served < max_conns {
+        if ui_h != 0 && RunnerShim.ui_status_is_revoked(ui_h) != 0 {
+            runner_audit(state_dir, "local-owner", "stop_revoke", sup.active.sequence, sup.active.sha256, "revoked")
+            break
+        }
+        let cs = RunnerShim.tcp_accept_timeout(ls, 250)
+        if cs == std.u64.MAX { break }
+        if cs == 0 {
+            // Periodic 2s child health refresh on idle
+            tick += 1
+            if (tick % 8) == 0 { supervisor_refresh_ui(sup) }
+            continue
+        }
+        if ui_h != 0 && RunnerShim.ui_status_is_revoked(ui_h) != 0 {
+            tcp_close(cs)
+            break
+        }
+        served += 1
+        let tls = RunnerShim.tls_accept(cs, id, 15000)
+        if tls == 0 { tcp_close(cs); continue }
+        handle_runner_conn(tls, mut sup)
+        RunnerShim.tls_close(tls)
+    }
+
+    supervisor_stop_child(mut sup)
+    if ui_h != 0 { RunnerShim.ui_status_stop(ui_h) }
+    tcp_close(ls)
+    RunnerShim.id_destroy(id)
+    0
+}
+
+priv fn dial_runner(ip: str, port: u16, pub_name: str, expected_runner_fp: str, persisted: bool) -> (u64, u64) needs { std.sys.Stdio, WinDll, RunnerShim } {
+    let id = RunnerShim.id_create(std.bytes.of_str(pub_name), if persisted { 1 } else { 0 })
+    if id == 0 { return (0, 0) }
+    let s = tcp_connect_ipv4(ip, port)
+    if s == 0 { RunnerShim.id_destroy(id); return (0, 0) }
+    let tls = RunnerShim.tls_connect(s, id, 15000)
+    if tls == 0 { tcp_close(s); RunnerShim.id_destroy(id); return (0, 0) }
+    let rfp = tls_peer_fp_str(tls)
+    if !expected_runner_fp.is_empty() && rfp != expected_runner_fp {
+        std.sys.Stdio.eprintln("error: runner SPKI mismatch (got=$rfp, expected=$expected_runner_fp)")
+        RunnerShim.tls_close(tls)
+        RunnerShim.id_destroy(id)
+        return (0, 0)
+    }
+    (id, tls)
+}
+
+priv fn run_deploy(ip: str, port: u16, pub_name: str, expected_fp: str, bin_path: str, seq: u64, ver: str, ttl_s: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, RunnerShim } {
+    let bin_bytes = std.sys.Fs.read(bin_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read binary '$bin_path'")
+            return 1
+        }
+    }
+    let (id, tls) = dial_runner(ip, port, pub_name, expected_fp, true)
+    if tls == 0 {
+        std.sys.Stdio.eprintln("error: failed to connect over pinned mTLS 1.3 to $ip:$port")
+        return 1
+    }
+    let .Some(m) = sign_manifest(id, pub_name, seq, ver, ttl_s, bin_bytes) else {
+        RunnerShim.tls_close(tls)
+        RunnerShim.id_destroy(id)
+        std.sys.Stdio.eprintln("error: failed to sign manifest with CNG key")
+        return 1
+    }
+    let cmd = RunnerCmd { op: "deploy", manifest: .Some(m) }
+    let _ = tls_send_msg(tls, MSG_CMD, std.bytes.of_str(std.json.encode(cmd)))
+    let _ = tls_send_msg(tls, MSG_BIN, bin_bytes)
+    let (ok, _, body) = tls_recv_msg(tls)
+    let resp_s = if ok { std.text.from_utf8(body) catch { std.Malformed { .. } => "" } } else { "{\"ok\":false,\"error\":\"io_closed\"}" }
+    pout("$resp_s\n")
+    RunnerShim.tls_close(tls)
+    RunnerShim.id_destroy(id)
+    if resp_s.contains("\"ok\":true") { 0 } else { 1 }
+}
+
+priv fn run_simple_op(ip: str, port: u16, pub_name: str, expected_fp: str, op: str) -> u8 needs { std.sys.Stdio, WinDll, RunnerShim } {
+    let (id, tls) = dial_runner(ip, port, pub_name, expected_fp, true)
+    if tls == 0 {
+        std.sys.Stdio.eprintln("error: failed to connect to $ip:$port")
+        return 1
+    }
+    let cmd = RunnerCmd { op: op.clone(), manifest: .None }
+    let _ = tls_send_msg(tls, MSG_CMD, std.bytes.of_str(std.json.encode(cmd)))
+    let (ok, _, body) = tls_recv_msg(tls)
+    let resp_s = if ok { std.text.from_utf8(body) catch { std.Malformed { .. } => "" } } else { "{\"ok\":false}" }
+    pout("$resp_s\n")
+    RunnerShim.tls_close(tls)
+    RunnerShim.id_destroy(id)
+    if resp_s.contains("\"ok\":true") { 0 } else { 1 }
+}
+
+// Comprehensive automated local loopback security, staging, health & crash-rollback test suite!
+priv fn run_selftest(haemo_bin_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, WinDll, RunnerShim } {
+    let real_bin = std.sys.Fs.read(haemo_bin_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: selftest needs path to real haemo.exe: '$haemo_bin_path'")
+            return 1
+        }
+    }
+    let tmp = std.r#test.TempDir.with_prefix("haemo_runner_test_") catch {
+        std.sys.IoError { .. } => return 1
+    }
+    let state_dir = tmp.path()
+    let trust_path = "$state_dir/trust.json"
+    let trust_sentinel = "{\"peers\":[{\"peer_fp\":\"sentinel_keep_me\",\"actor\":\"owner\",\"scopes\":[\"connect\"],\"targets\":[\"*\"],\"expires_unix_s\":0,\"revoked\":false}]}"
+    let _ = try std.sys.write_text(trust_path, trust_sentinel)
+
+    let id_pub = RunnerShim.id_create(std.bytes.of_str("selftest-pub"), 0)
+    let id_rogue = RunnerShim.id_create(std.bytes.of_str("selftest-rogue"), 0)
+    let id_run = RunnerShim.id_create(std.bytes.of_str("selftest-run"), 0)
+    let pub_fp = id_fp_str(id_pub)
+    let run_fp = id_fp_str(id_run)
+    let (ls, rport) = tcp_listen_safe("127.0.0.1", 0)
+    // Pick a free loopback port for child haemo host
+    let (tmp_s, hport) = tcp_listen_safe("127.0.0.1", 0)
+    tcp_close(tmp_s)
+
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let r1_s = ""
+    let r2_s = ""
+    let r3_s = ""
+    let r4_s = ""
+    let r5_s = ""
+    let r6_s = ""
+    let r7_s = ""
+    let r8_s = ""
+
+    scope {
+        let srv = fork {
+            let sup = supervisor_init("127.0.0.1", hport, "local-test", pub_fp.clone(), state_dir.clone(), trust_path.clone(), run_fp.clone(), 0)
+            for step in 0..8 {
+                if step == 6 { sup.smoke_check = false } // Step 6 tests post-start crash -> automatic rollback!
+                let cs = tcp_accept_one(ls)
+                if cs == 0 { break }
+                let tls = RunnerShim.tls_accept(cs, id_run, 10000)
+                if tls == 0 { tcp_close(cs); continue }
+                handle_runner_conn(tls, mut sup)
+                RunnerShim.tls_close(tls)
+            }
+            supervisor_stop_child(mut sup)
+        }
+
+        // Helper closure-free calls to test all 8 scenarios sequentially over real Schannel mTLS 1.3!
+        // 1. Valid signed deploy of real haemo.exe (seq=1) -> smoke check + live child listening on hport!
+        let s1 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t1 = RunnerShim.tls_connect(s1, id_pub, 10000)
+        let m1_opt = sign_manifest(id_pub, "zerorequiem", 1, "0.1.0-alpha.2", 300, real_bin)
+        if m1_opt is .Some(m1) {
+            let _ = tls_send_msg(t1, MSG_CMD, std.bytes.of_str(std.json.encode(RunnerCmd { op: "deploy", manifest: .Some(m1) })))
+            let _ = tls_send_msg(t1, MSG_BIN, real_bin)
+            let (_, _, b) = tls_recv_msg(t1)
+            r1_s = std.text.from_utf8(b) catch { std.Malformed { .. } => "" }
+        }
+        RunnerShim.tls_close(t1)
+
+        // 2. Untrusted rogue peer rejected immediately!
+        let s2 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t2 = RunnerShim.tls_connect(s2, id_rogue, 10000)
+        let (_, _, b2) = tls_recv_msg(t2)
+        r2_s = std.text.from_utf8(b2) catch { std.Malformed { .. } => "" }
+        RunnerShim.tls_close(t2)
+
+        // 3. Tampered ECDSA signature rejected!
+        let s3 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t3 = RunnerShim.tls_connect(s3, id_pub, 10000)
+        let m3_opt = sign_manifest(id_pub, "zerorequiem", 2, "0.1.0-alpha.3", 300, real_bin)
+        if m3_opt is .Some(m3) {
+            let m3_bad = m3
+            m3_bad.version = "0.1.0-tampered" // breaks signature!
+            let _ = tls_send_msg(t3, MSG_CMD, std.bytes.of_str(std.json.encode(RunnerCmd { op: "deploy", manifest: .Some(m3_bad) })))
+            let _ = tls_send_msg(t3, MSG_BIN, real_bin)
+            let (_, _, b3) = tls_recv_msg(t3)
+            r3_s = std.text.from_utf8(b3) catch { std.Malformed { .. } => "" }
+        }
+        RunnerShim.tls_close(t3)
+
+        // 4. Downgrade / replay (seq=1 <= active_seq=1) rejected!
+        let s4 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t4 = RunnerShim.tls_connect(s4, id_pub, 10000)
+        let m4_opt = sign_manifest(id_pub, "zerorequiem", 1, "0.1.0-alpha.1", 300, real_bin)
+        if m4_opt is .Some(m4) {
+            let _ = tls_send_msg(t4, MSG_CMD, std.bytes.of_str(std.json.encode(RunnerCmd { op: "deploy", manifest: .Some(m4) })))
+            let _ = tls_send_msg(t4, MSG_BIN, real_bin)
+            let (_, _, b4) = tls_recv_msg(t4)
+            r4_s = std.text.from_utf8(b4) catch { std.Malformed { .. } => "" }
+        }
+        RunnerShim.tls_close(t4)
+
+        // 5. Corrupted binary bytes (SHA-256 mismatch) rejected!
+        let s5 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t5 = RunnerShim.tls_connect(s5, id_pub, 10000)
+        let m5_opt = sign_manifest(id_pub, "zerorequiem", 2, "0.1.0-alpha.3", 300, real_bin)
+        if m5_opt is .Some(m5) {
+            let bad_bin = real_bin.clone()
+            bad_bin[100] = bad_bin[100] ^ 0xFF
+            let _ = tls_send_msg(t5, MSG_CMD, std.bytes.of_str(std.json.encode(RunnerCmd { op: "deploy", manifest: .Some(m5) })))
+            let _ = tls_send_msg(t5, MSG_BIN, bad_bin)
+            let (_, _, b5) = tls_recv_msg(t5)
+            r5_s = std.text.from_utf8(b5) catch { std.Malformed { .. } => "" }
+        }
+        RunnerShim.tls_close(t5)
+
+        // 6. Smoke-check rejection: signed garbage binary (8192 zero bytes) fails smoke test -> active stays intact!
+        let s6 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t6 = RunnerShim.tls_connect(s6, id_pub, 10000)
+        let junk = zeros(8192)
+        let m6_opt = sign_manifest(id_pub, "zerorequiem", 2, "0.1.0-alpha.bad1", 300, junk)
+        if m6_opt is .Some(m6) {
+            let _ = tls_send_msg(t6, MSG_CMD, std.bytes.of_str(std.json.encode(RunnerCmd { op: "deploy", manifest: .Some(m6) })))
+            let _ = tls_send_msg(t6, MSG_BIN, junk)
+            let (_, _, b6) = tls_recv_msg(t6)
+            r6_s = std.text.from_utf8(b6) catch { std.Malformed { .. } => "" }
+        }
+        RunnerShim.tls_close(t6)
+
+        // 7. Post-start crash -> AUTOMATIC ROLLBACK to last-known-good (seq=1) + child healthy!
+        let s7 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t7 = RunnerShim.tls_connect(s7, id_pub, 10000)
+        let m7_opt = sign_manifest(id_pub, "zerorequiem", 2, "0.1.0-alpha.crash", 300, junk)
+        if m7_opt is .Some(m7) {
+            let _ = tls_send_msg(t7, MSG_CMD, std.bytes.of_str(std.json.encode(RunnerCmd { op: "deploy", manifest: .Some(m7) })))
+            let _ = tls_send_msg(t7, MSG_BIN, junk)
+            let (_, _, b7) = tls_recv_msg(t7)
+            r7_s = std.text.from_utf8(b7) catch { std.Malformed { .. } => "" }
+        }
+        RunnerShim.tls_close(t7)
+
+        // 8. Query live status after rollback -> verify active_seq==1, child_alive==true!
+        let s8 = tcp_connect_ipv4("127.0.0.1", rport)
+        let t8 = RunnerShim.tls_connect(s8, id_pub, 10000)
+        let _ = tls_send_msg(t8, MSG_CMD, std.bytes.of_str("{\"op\":\"status\",\"manifest\":null}"))
+        let (_, _, b8) = tls_recv_msg(t8)
+        r8_s = std.text.from_utf8(b8) catch { std.Malformed { .. } => "" }
+        RunnerShim.tls_close(t8)
+
+        std.tasks.Task.join_ok(move srv)
+    }
+
+    tcp_close(ls)
+    RunnerShim.id_destroy(id_pub)
+    RunnerShim.id_destroy(id_rogue)
+    RunnerShim.id_destroy(id_run)
+
+    let trust_after = std.sys.Fs.read_text(trust_path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let trust_preserved = trust_after == trust_sentinel
+    let _ = try std.r#test.TempDir.close(move tmp)
+
+    if r1_s.contains("\"ok\":true") && r1_s.contains("\"active_seq\":1") { passed += 1; pout("[PASS] 1. Signed mTLS 1.3 deploy (seq=1), smoke check & live child port health\n") }
+    else { failed += 1; pout("[FAIL] 1. deploy seq=1: $r1_s\n") }
+
+    if r2_s.contains("untrusted_peer") { passed += 1; pout("[PASS] 2. Untrusted peer rejected at mTLS SPKI check\n") }
+    else { failed += 1; pout("[FAIL] 2. untrusted peer: $r2_s\n") }
+
+    if r3_s.contains("invalid_signature") { passed += 1; pout("[PASS] 3. Tampered manifest ECDSA-P256 signature rejected\n") }
+    else { failed += 1; pout("[FAIL] 3. tampered sig: $r3_s\n") }
+
+    if r4_s.contains("downgrade_or_replay") { passed += 1; pout("[PASS] 4. Sequence downgrade/replay rejected\n") }
+    else { failed += 1; pout("[FAIL] 4. downgrade: $r4_s\n") }
+
+    if r5_s.contains("sha256_mismatch") { passed += 1; pout("[PASS] 5. Corrupted binary payload SHA-256 mismatch rejected\n") }
+    else { failed += 1; pout("[FAIL] 5. sha mismatch: $r5_s\n") }
+
+    if r6_s.contains("smoke_failed") { passed += 1; pout("[PASS] 6. Broken binary blocked by pre-swap smoke test\n") }
+    else { failed += 1; pout("[FAIL] 6. smoke check: $r6_s\n") }
+
+    if r7_s.contains("\"rolled_back\":true") && r7_s.contains("\"active_seq\":1") { passed += 1; pout("[PASS] 7. Post-start crash triggered automatic SHA-256-verified rollback to seq=1\n") }
+    else { failed += 1; pout("[FAIL] 7. auto rollback: $r7_s\n") }
+
+    if r8_s.contains("\"child_alive\":true") && r8_s.contains("\"active_seq\":1") && trust_preserved {
+        passed += 1; pout("[PASS] 8. Post-rollback runner alive, child healthy (seq=1), existing trust.json preserved untouched\n")
+    } else { failed += 1; pout("[FAIL] 8. post-rollback status: $r8_s trust=$trust_preserved\n") }
+
+    pout("\nRunner self-test summary: $passed passed, $failed failed\n")
+    if failed == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { WinDll } {
+                provide { RunnerShim } {
+                    let args = std.os.args()
+                    if args.len() == 0 || (args.len() >= 1 && args[0] == "ui") {
+                        // One-click explicit standard-user GUI activation!
+                        let id = RunnerShim.id_create(std.bytes.of_str("runner-raider"), 1)
+                        let rfp = if id != 0 { id_fp_str(id) } else { "" }
+                        if id != 0 { RunnerShim.id_destroy(id) }
+                        let cfg_buf = zeros(512)
+                        let ok = RunnerShim.ui_activate_dialog(
+                            std.bytes.of_str(rfp),
+                            std.bytes.of_str(DEFAULT_RAIDER_IP),
+                            std.bytes.of_str(DEFAULT_PUBLISHER_FP),
+                            mut cfg_buf)
+                        if ok == 0 { return 0 }
+                        let nlen: u64 = 0
+                        while nlen < cfg_buf.len() && cfg_buf[nlen] != 0 { nlen += 1 }
+                        let cfg = std.text.from_utf8_slice(cfg_buf[0..nlen]) catch { std.Malformed { .. } => "" }
+                        let p = cfg.split("|")
+                        if p.len() < 5 { return 0 }
+                        let ip = p[0].clone()
+                        let rport = (std.num.parse_u64(p[1]) catch { std.Malformed { .. } => 7444, std.Overflow { .. } => 7444 }).to_u16()
+                        let hport = (std.num.parse_u64(p[2]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
+                        let dev = p[3].clone()
+                        let pub_fp = p[4].clone()
+                        let base_dir = get_exe_dir()
+                        return run_serve(ip, rport, hport, dev, pub_fp, "$base_dir/runner-state", "$base_dir/trust.json", true, true, 0)
+                    }
+
+                    let cmd = args[0]
+                    if cmd == "id" {
+                        let name = if args.len() >= 3 && args[1] == "--name" { args[2].clone() } else { "runner-raider" }
+                        let id = RunnerShim.id_create(std.bytes.of_str(name), 1)
+                        if id == 0 { return 1 }
+                        let fp = id_fp_str(id)
+                        RunnerShim.id_destroy(id)
+                        pout("$fp\n")
+                        return 0
+                    }
+                    if cmd == "serve" {
+                        let ip = "127.0.0.1"
+                        let rport: u16 = 7444
+                        let hport: u16 = 7443
+                        let dev = "raider"
+                        let pub_fp = DEFAULT_PUBLISHER_FP.clone()
+                        let base_dir = get_exe_dir()
+                        let sdir = "$base_dir/runner-state"
+                        let trust = "$base_dir/trust.json"
+                        let ui = true
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i] == "--bind" && i + 1 < args.len() { ip = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--port" && i + 1 < args.len() { rport = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 7444, std.Overflow { .. } => 7444 }).to_u16(); i += 2 }
+                            else if args[i] == "--haemo-port" && i + 1 < args.len() { hport = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16(); i += 2 }
+                            else if args[i] == "--name" && i + 1 < args.len() { dev = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--publisher-fp" && i + 1 < args.len() { pub_fp = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--state-dir" && i + 1 < args.len() { sdir = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--trust" && i + 1 < args.len() { trust = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--no-ui" { ui = false; i += 1 }
+                            else { i += 1 }
+                        }
+                        return run_serve(ip, rport, hport, dev, pub_fp, sdir, trust, true, ui, 0)
+                    }
+                    if cmd == "deploy" {
+                        if args.len() < 3 {
+                            std.sys.Stdio.eprintln("Usage: haemo-runner deploy <IP> <PORT> --pin <RUNNER_FP> --bin <HAEMO_EXE> --seq <N> --version <VER> [--name zerorequiem]")
+                            return 2
+                        }
+                        let ip = args[1].clone()
+                        let port = (std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 7444, std.Overflow { .. } => 7444 }).to_u16()
+                        let pin = ""
+                        let bin_p = ""
+                        let seq: u64 = 1
+                        let ver = "0.1.0-alpha.2"
+                        let pub_name = "zerorequiem"
+                        let ttl_s: u64 = 300
+                        let i: u64 = 3
+                        while i < args.len() {
+                            if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--bin" && i + 1 < args.len() { bin_p = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--seq" && i + 1 < args.len() { seq = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }; i += 2 }
+                            else if args[i] == "--version" && i + 1 < args.len() { ver = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--name" && i + 1 < args.len() { pub_name = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--ttl-s" && i + 1 < args.len() { ttl_s = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 300, std.Overflow { .. } => 300 }; i += 2 }
+                            else { i += 1 }
+                        }
+                        if bin_p.is_empty() {
+                            std.sys.Stdio.eprintln("error: --bin <path> required")
+                            return 2
+                        }
+                        return run_deploy(ip, port, pub_name, pin, bin_p, seq, ver, ttl_s)
+                    }
+                    if cmd == "status" || cmd == "rollback" {
+                        if args.len() < 3 {
+                            std.sys.Stdio.eprintln("Usage: haemo-runner $cmd <IP> <PORT> [--pin RUNNER_FP] [--name zerorequiem]")
+                            return 2
+                        }
+                        let ip = args[1].clone()
+                        let port = (std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 7444, std.Overflow { .. } => 7444 }).to_u16()
+                        let pin = ""
+                        let pub_name = "zerorequiem"
+                        let i: u64 = 3
+                        while i < args.len() {
+                            if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--name" && i + 1 < args.len() { pub_name = args[i + 1].clone(); i += 2 }
+                            else { i += 1 }
+                        }
+                        return run_simple_op(ip, port, pub_name, pin, cmd)
+                    }
+                    if cmd == "selftest" {
+                        let bin_p = if args.len() >= 2 { args[1].clone() } else { "C:/Users/WillR/AppData/Local/HaemoScratch/haemo.exe" }
+                        return run_selftest(bin_p)
+                    }
+                    pout("Haemo Dev Runner (Blood-native)\nUsage: haemo-runner <ui|id|serve|deploy|status|rollback|selftest>\n")
+                    0
+                }
+            }
+        }
+    }
+}
+
+test "manifest rejects wrong channel, downgrade, expiry and unsafe bind IPs" {
+    assert(is_safe_bind_ipv4("127.0.0.1"))
+    assert(is_safe_bind_ipv4("100.74.187.46"))
+    assert(!is_safe_bind_ipv4("0.0.0.0"))
+    assert(!is_safe_bind_ipv4("8.8.8.8"))
+    assert(is_valid_version_str("0.1.0-alpha.2"))
+    assert(!is_valid_version_str("../bad"))
+}

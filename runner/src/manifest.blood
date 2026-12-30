@@ -1,0 +1,108 @@
+// Haemo Dev Runner — Signed Update Manifest Validation & ECDSA-P256 Verification
+// Enforces:
+// - Channel MUST be "haemo-test"
+// - Publisher SPKI SHA-256 MUST equal explicitly pinned trusted_publisher_fp
+// - Monotonic sequence > active_seq (anti-replay / anti-downgrade)
+// - Expiring timestamp (expires_unix_s > now_unix_s)
+// - Bounded payload size [4096, 33554432] and valid SemVer token
+// - Cryptographic ECDSA-P256 signature (BCryptVerifySignature) over canonical payload
+
+namespace haemo_runner;
+
+pub const ALLOWED_CHANNEL: str = "haemo-test"
+pub const MIN_BIN_BYTES: u64 = 4096
+pub const MAX_BIN_BYTES: u64 = 32 * 1024 * 1024
+
+@derive(std.Json)
+pub struct SignedManifest {
+    pub publisher: str
+    pub channel: str
+    pub sequence: u64
+    pub version: str
+    pub expires_unix_s: u64
+    pub size: u64
+    pub sha256: str
+    pub pub_key_hex: str
+    pub sig_hex: str
+}
+
+pub fn is_valid_version_str(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 3 || b.len() > 32 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                 c == 46 || c == 45 || c == 95
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64 { return false }
+    for i in 0..64 {
+        let c = b[i]
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn manifest_canonical_payload(m: SignedManifest) -> str {
+    "haemo-test-v1|${m.publisher}|${m.channel}|${m.sequence}|${m.version}|${m.expires_unix_s}|${m.size}|${m.sha256}"
+}
+
+// Create a signed manifest using the publisher's OS-protected CNG ECDSA-P256 key.
+pub fn sign_manifest(id_h: u64, publisher: str, sequence: u64, version: str, ttl_s: u64, bin_bytes: [u8]) -> Option<SignedManifest> needs { WinDll, RunnerShim } {
+    let pub_buf = zeros(128)
+    let pub_n = RunnerShim.id_export_pub(id_h, mut pub_buf)
+    if pub_n != 65 { return .None }
+    let pub_hex = hex_encode(pub_buf[0..65])
+    let sha = sha256_hex(bin_bytes)
+    if sha.len() != 64 { return .None }
+    let exp = now_unix_s() + ttl_s
+    let m = SignedManifest {
+        publisher: publisher.clone(),
+        channel: ALLOWED_CHANNEL.clone(),
+        sequence,
+        version: version.clone(),
+        expires_unix_s: exp,
+        size: bin_bytes.len(),
+        sha256: sha,
+        pub_key_hex: pub_hex,
+        sig_hex: ""
+    }
+    let canon = manifest_canonical_payload(m)
+    let sig_buf = zeros(64)
+    let sig_n = RunnerShim.id_sign(id_h, std.bytes.of_str(canon), mut sig_buf)
+    if sig_n != 64 { return .None }
+    m.sig_hex = hex_encode(sig_buf)
+    .Some(m)
+}
+
+// Verify manifest fields, channel, expiry, monotonic sequence, pinned publisher SPKI, and ECDSA-P256 signature.
+// Returns "" on valid, or a short error code on rejection.
+pub fn verify_manifest(m: SignedManifest, pinned_pub_fp: str, active_seq: u64, now_s: u64) -> str needs { WinDll, RunnerShim } {
+    if m.channel != ALLOWED_CHANNEL { return "wrong_channel" }
+    if m.publisher.is_empty() || m.publisher.len() > 64 { return "bad_publisher" }
+    if !is_valid_version_str(m.version) { return "bad_version" }
+    if m.sequence <= active_seq { return "downgrade_or_replay" }
+    if m.expires_unix_s <= now_s { return "manifest_expired" }
+    if m.size < MIN_BIN_BYTES || m.size > MAX_BIN_BYTES { return "bad_size" }
+    if !is_valid_sha256_hex(m.sha256) { return "bad_sha256" }
+
+    let .Some(pub_bytes) = hex_decode(m.pub_key_hex) else { return "bad_pubkey" }
+    if pub_bytes.len() != 65 { return "bad_pubkey" }
+    // Verify the embedded ECDSA public key hashes to the EXACT explicitly pinned publisher SPKI!
+    let pub_spki_fp = sha256_hex(pub_bytes)
+    if pub_spki_fp != pinned_pub_fp { return "untrusted_publisher" }
+
+    let .Some(sig_bytes) = hex_decode(m.sig_hex) else { return "bad_sig" }
+    if sig_bytes.len() != 64 { return "bad_sig" }
+
+    let canon = manifest_canonical_payload(m)
+    let ok = RunnerShim.verify_ecdsa_pub(pub_bytes, std.bytes.of_str(canon), sig_bytes)
+    if ok != 1 { return "invalid_signature" }
+    ""
+}

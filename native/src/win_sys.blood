@@ -148,6 +148,15 @@ pub shareable extern service WinDll {
     fn get_process_mem(h: u64, mut pmc: WinProcMemCountersEx, cb: u32) -> i32 = "GetProcessMemoryInfo";
     fn get_tick_count() -> u32 = "GetTickCount";
     fn sleep_ms(ms: u32) = "Sleep";
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard";
+    fn close_clipboard() -> i32 = "CloseClipboard";
+    fn empty_clipboard() -> i32 = "EmptyClipboard";
+    fn get_clipboard_data(fmt: u32) -> u64 = "GetClipboardData";
+    fn set_clipboard_data(fmt: u32, hmem: u64) -> u64 = "SetClipboardData";
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
+    fn global_lock(hmem: u64) -> std.ffi.MutPtr<u8> = "GlobalLock";
+    fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock";
+    fn global_size(hmem: u64) -> u64 = "GlobalSize";
 }
 
 // Minimal C shims ONLY for Schannel TLS 1.3 structs, DXGI/UIA COM vtables, and Win32 WNDPROC pumps
@@ -183,6 +192,11 @@ pub shareable extern service WinShim {
     fn viewer_poll_event(h: u64, mut out3: [i32]) -> i32 = "haemo_viewer_poll_event";
     fn viewer_close(h: u64) = "haemo_viewer_close";
     fn ui_launcher(local_fp: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_launcher";
+
+    fn gpu_h264_open(mon_index: i32, fps: u32, bitrate_bps: u32) -> u64 = "haemo_gpu_h264_open";
+    fn gpu_h264_name(h: u64, mut out: [u8]) -> i32 = "haemo_gpu_h264_name";
+    fn gpu_h264_capture_encode(h: u64, timeout_ms: u32, force_idr: i32, mut out_nal: [u8]) -> i32 = "haemo_gpu_h264_capture_encode";
+    fn gpu_h264_close(h: u64) = "haemo_gpu_h264_close";
 
     fn synth_open() -> u64 = "haemo_synth_target_open";
     fn synth_hwnd(h: u64) -> u64 = "haemo_synth_target_hwnd";
@@ -704,4 +718,45 @@ pub fn tls_peer_fp_str(tls: u64) -> str needs { WinShim } {
     let n = WinShim.tls_peer_fp(tls, mut buf)
     if n != 64 { return "" }
     std.text.from_utf8(buf) catch { std.Malformed { .. } => "" }
+}
+
+// Pure Blood Windows Clipboard UTF-8 read/write via CF_TEXT (bounded <= 64 KiB, zero C wrapper!)
+pub fn clipboard_read_text() -> Option<str> needs { WinDll, std.Unsafe } {
+    if WinDll.open_clipboard(0) == 0 { return .None }
+    let h = WinDll.get_clipboard_data(1) // CF_TEXT
+    if h == 0 { let _ = WinDll.close_clipboard(); return .None }
+    let sz = WinDll.global_size(h)
+    let cap = if sz > 65536 { 65536 } else { sz }
+    let p = WinDll.global_lock(h)
+    let out = Vec.with_capacity<u8>(cap)
+    if !p.is_null() {
+        for i in 0..cap {
+            let b = p.add(i).read()
+            if b == 0 { break }
+            out.push(b)
+        }
+        let _ = WinDll.global_unlock(h)
+    }
+    let _ = WinDll.close_clipboard()
+    let s = std.text.from_utf8(out) catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+pub fn clipboard_write_text(text: str) -> bool needs { WinDll, std.Unsafe } {
+    let b: [u8] = text
+    if b.len() > 65535 { return false }
+    if WinDll.open_clipboard(0) == 0 { return false }
+    let _ = WinDll.empty_clipboard()
+    let h = WinDll.global_alloc(0x0002, b.len() + 1) // GMEM_MOVEABLE
+    if h == 0 { let _ = WinDll.close_clipboard(); return false }
+    let p = WinDll.global_lock(h)
+    if p.is_null() { let _ = WinDll.close_clipboard(); return false }
+    for i in 0..b.len() {
+        p.add(i).write(b[i])
+    }
+    p.add(b.len()).write(0)
+    let _ = WinDll.global_unlock(h)
+    let ok = WinDll.set_clipboard_data(1, h) != 0
+    let _ = WinDll.close_clipboard()
+    ok
 }

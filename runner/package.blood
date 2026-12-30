@@ -1,0 +1,74 @@
+Package {
+    name: "haemo_runner"
+    entry: "haemo_runner.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Net, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            // Direct Win32 DLL bindings called straight from pure Blood
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCloseAlgorithmProvider",
+            "BCryptCreateHash",
+            "BCryptDestroyHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "WSAStartup",
+            "socket",
+            "bind",
+            "listen",
+            "accept",
+            "connect",
+            "send",
+            "recv",
+            "closesocket",
+            "setsockopt",
+            "getsockname",
+            "GetSystemTimeAsFileTime",
+            "MoveFileExW",
+            "DeleteFileW",
+            "CopyFileW",
+            "Sleep",
+            // Minimal unavoidable C shims: Schannel TLS 1.3 + CNG ECDSA sign/verify + Win32 GUI/CreateProcessW
+            "runner_identity_create",
+            "runner_identity_fp",
+            "runner_identity_export_pub",
+            "runner_identity_sign",
+            "runner_verify_ecdsa_pub",
+            "runner_identity_destroy",
+            "runner_tls_accept",
+            "runner_tls_connect",
+            "runner_tls_peer_fp",
+            "runner_tls_send",
+            "runner_tls_recv_exact",
+            "runner_tls_close",
+            "runner_tcp_accept_timeout",
+            "runner_proc_run_wait",
+            "runner_proc_spawn",
+            "runner_proc_is_alive",
+            "runner_proc_pid",
+            "runner_proc_kill",
+            "runner_ui_activate_dialog",
+            "runner_ui_status_start",
+            "runner_ui_status_update",
+            "runner_ui_status_is_revoked",
+            "runner_ui_status_stop",
+            "runner_exe_dir"
+        ]
+        windows: Link {
+            c_sources: [
+                "platform/win32/runner_tls_sign.c",
+                "platform/win32/runner_ui_proc.c"
+            ]
+            c_flags: ["-std=c11", "-Oz", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: [
+                "ws2_32",
+                "secur32",
+                "crypt32",
+                "ncrypt",
+                "bcrypt",
+                "user32",
+                "gdi32",
+                "kernel32"
+            ]
+        }
+    }
+}

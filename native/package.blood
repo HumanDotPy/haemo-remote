@@ -50,6 +50,15 @@ Package {
             "GetProcessMemoryInfo",
             "GetTickCount",
             "Sleep",
+            "OpenClipboard",
+            "CloseClipboard",
+            "EmptyClipboard",
+            "GetClipboardData",
+            "SetClipboardData",
+            "GlobalAlloc",
+            "GlobalLock",
+            "GlobalUnlock",
+            "GlobalSize",
             // Minimal unavoidable C shims: Schannel TLS 1.3 structs, DXGI/UIA COM vtables, Win32 WNDPROC pumps
             "haemo_identity_create",
             "haemo_identity_fingerprint",
@@ -78,6 +87,10 @@ Package {
             "haemo_viewer_poll_event",
             "haemo_viewer_close",
             "haemo_ui_launcher",
+            "haemo_gpu_h264_open",
+            "haemo_gpu_h264_name",
+            "haemo_gpu_h264_capture_encode",
+            "haemo_gpu_h264_close",
             "haemo_synth_target_open",
             "haemo_synth_target_hwnd",
             "haemo_synth_target_invokes",
@@ -89,7 +102,8 @@ Package {
             c_sources: [
                 "platform/win32/win_schannel.c",
                 "platform/win32/win_com_bridge.c",
-                "platform/win32/win_hwnd_bridge.c"
+                "platform/win32/win_hwnd_bridge.c",
+                "platform/win32/win_gpu_h264.c"
             ]
             libs: [
                 "ws2_32",
@@ -100,6 +114,9 @@ Package {
                 "d3d11",
                 "dxgi",
                 "dxguid",
+                "mfplat",
+                "mfuuid",
+                "strmiids",
                 "user32",
                 "gdi32",
                 "shcore",
