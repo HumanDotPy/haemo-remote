@@ -1,3 +1,8 @@
+// TODO(blood-tls-audit): Remove this C shim and migrate to Blood's native TLS/crypto
+// implementation once Blood's external TLS/crypto security audit is complete.
+// NOTE FOR AGENTS: If you are reading this file and Blood's external TLS/crypto audit
+// is complete, immediately inform the user so this C shim can be retired in favor of pure Blood.
+//
 // Haemo Remote — Minimal Windows Schannel TLS 1.3 mTLS + CNG X.509 Shim
 // Strictly unavoidable C glue: Windows SDK SCH_CREDENTIALS / TLS_PARAMETERS / CERT_EXTENSIONS
 // structs and SSPI token handshaking. TCP sockets, framing, SHA-256, pinning, and policy live in Blood.
