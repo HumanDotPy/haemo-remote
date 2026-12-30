@@ -9,6 +9,7 @@ permissions:
 jobs:
   check:
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
@@ -34,7 +35,10 @@ jobs:
           if ((Get-FileHash $archive).Hash -ne $expected) { throw "Checksum mismatch" }
           if ($IsWindows) { Expand-Archive $archive -DestinationPath $dir }
           else { tar -xf $archive -C $dir }
-          "$dir/bin" | Out-File $env:GITHUB_PATH -Append
+          $name = if ($IsWindows) { 'blood.exe' } else { 'blood' }
+          $compiler = Get-ChildItem -LiteralPath $dir -Recurse -File -Filter $name | Select-Object -First 1
+          if (!$compiler) { throw "Compiler missing from archive" }
+          $compiler.DirectoryName | Out-File $env:GITHUB_PATH -Append
       - name: Build and test
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
