@@ -33,6 +33,99 @@ priv fn find_window_by_title_substr(substr: str) -> (u64, str) needs { WinShim }
     (0, "")
 }
 
+// Synchronize ONLY windows explicitly authorized for `peer_fp` by local active `mesh_policy.json`
+// (`mode == owner_agent_mesh && !kill_switch`, non-revoked, non-expired `cua` scopes on `device_name`).
+// Never widens scopes beyond the owner-approved grant; fails closed on protected windows (`WDA_EXCLUDEFROMCAPTURE`).
+priv fn sync_mesh_cua_grant_windows(mut eng: HostEngine, mpol: OwnerPolicy, peer_fp: str, device_name: str, mut mesh_synth_h: u64, now_s: u64) -> (bool, u64) needs { std.sys.Fs, WinDll, WinShim } {
+    if mpol.mode != PRODUCT_MODE_OWNER_MESH || mpol.kill_switch || mpol.machine_id != device_name {
+        engine_revoke_window(mut eng, "mesh_synth")
+        if mesh_synth_h != 0 {
+            WinShim.synth_close(mesh_synth_h)
+            mesh_synth_h = 0
+        }
+        return (false, mpol.policy_generation)
+    }
+
+    let any_cua = false
+    let allow_synth = false
+    let want_read = false
+    let want_act = false
+    let idx_extra: u64 = 0
+
+    for gi in 0..mpol.root_grants.len() {
+        let g = mpol.root_grants[gi]
+        if g.revoked || g.subject_fp != peer_fp { continue }
+        if mpol.revoked_grant_ids.contains(g.grant_id) || mpol.revoked_actors.contains(g.subject_actor) { continue }
+        if now_s >= g.expires_unix_s { continue }
+        for si in 0..g.scopes.len() {
+            let sc = g.scopes[si]
+            if sc.service != "cua" || !sc.machines.contains(device_name) { continue }
+            for ai in 0..sc.actions.len() {
+                let a = sc.actions[ai]
+                if a == "discover" || a == "observe" || a == "verify" { want_read = true }
+                if a == "act" || a == "lease" { want_act = true }
+            }
+            for ri in 0..sc.resources.len() {
+                let res = sc.resources[ri]
+                if !res.starts_with("window:") || res.len() <= 7 { continue }
+                let sub = res[7..res.len()].clone()
+                if sub == "Haemo Synthetic Target" {
+                    allow_synth = true
+                    let (wh, _) = find_window_by_title_substr(sub)
+                    if wh == 0 {
+                        if mesh_synth_h == 0 { mesh_synth_h = WinShim.synth_open() }
+                        wh = if mesh_synth_h != 0 { WinShim.synth_hwnd(mesh_synth_h) } else { 0 }
+                    }
+                    if wh != 0 {
+                        let aff: u32 = 0
+                        if !(WinDll.get_window_display_affinity(wh, mut aff) != 0 && (aff == 1 || aff == 0x11)) {
+                            engine_register_window(mut eng, "mesh_synth", wh)
+                            any_cua = true
+                        }
+                    }
+                } else {
+                    let (wh, _) = find_window_by_title_substr(sub)
+                    if wh != 0 {
+                        let aff: u32 = 0
+                        if !(WinDll.get_window_display_affinity(wh, mut aff) != 0 && (aff == 1 || aff == 0x11)) {
+                            let wid = if idx_extra == 0 { "mesh_win" } else { "mesh_win_${idx_extra + 1}" }
+                            engine_register_window(mut eng, wid, wh)
+                            idx_extra += 1
+                            any_cua = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !allow_synth {
+        engine_revoke_window(mut eng, "mesh_synth")
+        if mesh_synth_h != 0 {
+            WinShim.synth_close(mesh_synth_h)
+            mesh_synth_h = 0
+        }
+    }
+
+    if any_cua {
+        let add_sc = Vec.new<str>()
+        let cur_sc = eng.session.scopes.items_view()
+        for i in 0..cur_sc.len() { add_sc.push(cur_sc[i].clone()) }
+        if want_read {
+            if !add_sc.contains("connect") { add_sc.push("connect") }
+            if !add_sc.contains("view") { add_sc.push("view") }
+            if !add_sc.contains("window") { add_sc.push("window") }
+            if !add_sc.contains("inspect") { add_sc.push("inspect") }
+        }
+        if want_act {
+            if !add_sc.contains("semantic") { add_sc.push("semantic") }
+            if !add_sc.contains("input") { add_sc.push("input") }
+        }
+        session_grant_scopes(mut eng.session, add_sc)
+    }
+    (any_cua, mpol.policy_generation)
+}
+
 pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool, allow_win_title: str, allow_all_wins: bool, mesh_policy_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
     if !is_safe_bind_ipv4(bind_ip) {
         std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
@@ -169,6 +262,7 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
         let audio_cap: u64 = 0
         let audio_pcm: Vec<u8> = []
         let cur_bitrate_bps: u32 = 4000000
+        let mesh_synth_h: u64 = 0
 
         loop () {
             if eng.require_banner && WinShim.banner_is_revoked(banner) != 0 {
@@ -205,7 +299,18 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
                 let resp = engine_dispatch_envelope(mut eng, f.payload)
                 if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp)) { break }
             } else if f.channel == CHAN_CONTROL && f.kind == KIND_CUA_REQ {
+                let mpol_cua = mesh_policy_load(eff_mesh_pol, device_name)
+                let (mesh_cua_ok, mgen) = sync_mesh_cua_grant_windows(mut eng, mpol_cua, peer_fp, device_name, mut mesh_synth_h, win_now_unix_s())
                 let resp = cua_dispatch_envelope(mut eng, f.payload)
+                if mesh_cua_ok {
+                    let req_txt = std.text.from_utf8(f.payload) catch { std.Malformed { .. } => "{}" }
+                    let cmethod = extract_json_str_field(req_txt, "method")
+                    let out_s = if resp.contains("\"ok\":true") { "ok" } else { "denied" }
+                    let ts_u = win_now_unix_s()
+                    let pshort = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
+                    let audit_ln = "{\"ts\":$ts_u,\"machine\":\"${json_escape_str(device_name)}\",\"mode\":\"owner_agent_mesh\",\"gen\":$mgen,\"peer\":\"$pshort\",\"service\":\"cua\",\"resource\":\"window:Haemo Synthetic Target\",\"action\":\"${json_escape_str(cmethod)}\",\"outcome\":\"$out_s\"}"
+                    mesh_audit_append(eff_mesh_aud, audit_ln)
+                }
                 if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_RESP, std.bytes.of_str(resp)) { break }
             } else if f.channel == CHAN_MESH && f.kind == KIND_MESH_REQ {
                 let resp = mesh_dispatch_wire(mut mesh_rt, mut eng, peer_fp, f.payload)
@@ -422,6 +527,7 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
                 if dxgi == 0 || dxgi_mon != eng.active_stream_mon {
                     file_recv_abort(mut file_rx)
         host_engine_cleanup(mut eng)
+        if mesh_synth_h != 0 { WinShim.synth_close(mesh_synth_h) }
         if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
         if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
         if dxgi != 0 { WinShim.dxgi_close(dxgi) }
@@ -478,6 +584,7 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
 
         file_recv_abort(mut file_rx)
         host_engine_cleanup(mut eng)
+        if mesh_synth_h != 0 { WinShim.synth_close(mesh_synth_h) }
         if audio_cap != 0 { WinShim.audio_cap_close(audio_cap) }
         if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
         if dxgi != 0 { WinShim.dxgi_close(dxgi) }

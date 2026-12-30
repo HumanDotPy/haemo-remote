@@ -326,7 +326,7 @@ priv fn try_winblood_zrq_gov() -> str needs { std.sys.Process } {
     "null"
 }
 
-priv fn handle_mesh_resource(mut rt: MeshRuntime, req: MeshRequest, payload_json: str, now_s: u64, gen: u64, depth: u32) -> str needs { std.sys.Process, WinDll } {
+priv fn handle_mesh_resource(mut rt: MeshRuntime, req: MeshRequest, payload_json: str, now_s: u64, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process, WinDll } {
     prune_expired_leases(mut rt, now_s)
     let cur = std.json.Cursor.new(std.bytes.of_str(payload_json))
     let (cores, cpu_free, ram_tot, ram_avail, disk_free) = sample_win32_capacity("C:\\")
@@ -340,7 +340,30 @@ priv fn handle_mesh_resource(mut rt: MeshRuntime, req: MeshRequest, payload_json
             try_winblood_zrq_gov()
         } else { "null" }
         let data = "{\"machine\":\"${json_escape_str(rt.machine_id)}\",\"cpuCores\":$cores,\"cpuFreeSlots\":$eff_cpu,\"ramTotalMiB\":$ram_tot,\"ramAvailMiB\":$eff_ram,\"diskFreeMiB\":$eff_disk,\"activeLeases\":${rt.leases.len()},\"reserved\":{\"cpu\":$res_cpu,\"ramMiB\":$res_ram,\"diskMiB\":$res_disk},\"winbloodGov\":$wb_json}"
-        return mesh_ok_json(req.request_id, "resource", req.action, gen, depth, data)
+        let out_data = if req.action == "health" && !rt.audit_path.is_empty() {
+            let ex = std.sys.Fs.exists(rt.audit_path) catch { std.sys.IoError { .. } => false }
+            if ex {
+                let txt = std.sys.Fs.read_text(rt.audit_path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+                let lines = txt.lines()
+                let total_l: u64 = 0
+                let cua_tail = Vec.new<str>()
+                for i in 0..lines.len() {
+                    let ln = lines[i].trim()
+                    if ln.is_empty() { continue }
+                    total_l += 1
+                    if ln.contains("cua") {
+                        cua_tail.push("\"${json_escape_str(ln)}\"")
+                    }
+                }
+                let start_t = if cua_tail.len() > 12 { cua_tail.len() - 12 } else { 0 }
+                let recent = Vec.new<str>()
+                for i in start_t..cua_tail.len() { recent.push(cua_tail[i].clone()) }
+                let joined = std.text.join(recent, ",")
+                let prefix = data[0..(data.len() - 1)].clone()
+                "$prefix,\"auditTotal\":$total_l,\"recentCuaAudit\":[$joined]}"
+            } else { data }
+        } else { data }
+        return mesh_ok_json(req.request_id, "resource", req.action, gen, depth, out_data)
     }
 
     if req.action == "reserve" {
