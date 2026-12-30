@@ -1,0 +1,19 @@
+# Desktop acceptance criteria
+
+## Human path
+
+Launch to Host or Connect, with keyboard navigation, accessible labels and a prominent status indicator. Pair by an authenticated invitation, show the peer and requested abilities on the host and default to view only. List recent devices separately from trusted devices. Show connecting, waiting for consent, active, reconnecting and ended states with understandable failures. Both sides can end a session. A host-only stop button and shortcut remain available throughout. Never obscure the session indicator. Show every connected human or agent and let the host remove one or all.
+
+Select a screen or window with [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture). Evaluate [Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) for monitor capture and dirty rectangles. Respect protected surfaces. Never expand a failed window capture to full screen. Support monitor switching, simultaneous views, fit and 1:1 modes, rotation, mixed DPI, negative origins, cursor metadata and color conversion. On hotplug, lock or capture loss invalidate targets and pause until the selection is valid again.
+
+Negotiate codec and resolution per endpoint. Evaluate platform hardware encoding and a reviewed software fallback. Use bounded latest-frame queues, keyframes after loss, and independent prioritized control traffic. Reduce work on static screens, limit background sessions, back off reconnects with jitter and a finite deadline. Flush depressed keys, buttons, frames and queued actions on loss. Resume only with fresh authentication, policy evaluation, topology and keyframe.
+
+Prefer [UI Automation patterns](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-controlpatternsoverview) on known background-safe controls. If focus behavior is unknown return unsupported. Test cursor and foreground invariance. Redact password fields. Physical input requires a separate explicit grant and yields to local activity. Use [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) within integrity boundaries. Never elevate, automate secure desktop, install privileged persistence or bypass UAC.
+
+## Trust and recovery
+
+Use a maintained, reviewed platform [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446) implementation with mutual endpoint authentication, no early data, and OS-protected private keys. Confirm peer fingerprints out of band during enrollment. Authenticate media as well as control, binding channel IDs to the authenticated session. Reject identity substitution, replay and downgrade even on a trusted LAN, overlay or relay.
+
+Only an owner may explicitly enroll their own peer for persistent access. Bind grants to peer key, actor, targets, scopes and review deadline. Other owners must explicitly approve each session locally. No inherited trust through delegation. New scopes or identity changes require fresh consent. Check current policy on every action. Revocation immediately terminates channels, invalidates resume state, cancels queued actions and deletes temporary blobs. On key loss revoke locally and pair again. Fail closed if authority or visible session UI is lost.
+
+Require a separate direction-specific approval for every clipboard or file transfer. Preview type, size and destination, reject links and traversal, stage in isolation, verify integrity, confirm replacement and never execute. Record peer, actor, decision, action class, time, outcome and revocation in a restricted local log with retention controls. Exclude pixels, paths, text, keystrokes and secrets. Test revoked reconnects, locked screens, wrong keys, spoofed offers, resource exhaustion and interrupted writes before exposing a listener.

@@ -1,0 +1,11 @@
+# Paired benchmark protocol
+
+Reference [RustDesk Windows client](https://rustdesk.com/docs/en/client/windows/) and [release 1.5.5](https://github.com/rustdesk/rustdesk/releases/tag/1.5.5). The official x86_64 executable asset is 26,389,016 bytes per GitHub release metadata. This is download size only. No live comparison has been run.
+
+Use dedicated consenting endpoints and synthetic content. Freeze both product versions, OS, power profile, GPU driver, monitor, resolution, scaling, frame cap, codec and quality. Record any unavoidable differences. Randomize order within 30 paired repetitions per scenario. Use matched direct LAN, direct Tailscale and relay paths separately. Record actual path, RTT, bandwidth and loss. Repeat with the broker enabled as another arm. Keep setup failures in the denominator.
+
+1. Warm up for 30 seconds. Sample five minutes static and disconnected idle separately. Collect one-second per-process-tree CPU time divided by elapsed time in core equivalents, private bytes, working set and GPU load at both ends.
+2. Replay the same 60-second text scroll, moving grid, video and rapid pointer workload at 1080p60 and 4K. Use a high-speed camera with input LED and display in frame to measure input-to-visible delay, typing response and time to first useful frame. Count missed actions, dropped frames and stalls over 100 ms.
+3. Align synthetic frame IDs with lossless viewer captures. Report SSIM, text errors, delivered fps and wire bytes per second at equal quality and equal bitrate. Measure a separate consented file transfer in useful MiB/s with verified digest.
+4. Interrupt the link for five seconds. Measure link restoration to first usable input, expired consent, success rate and stuck keys. Compare fresh setup, session switching, monitor hotplug, clipboard, files, audio and accessibility support. Mark missing features explicitly.
+5. Report download bytes, expanded application bytes and runtime prerequisites separately. Publish raw anonymized samples, medians, p95, paired differences and confidence intervals. Require functional parity for each claim, no safety failures, and investigate regressions before promotion. Never substitute simulator timings for desktop data.
