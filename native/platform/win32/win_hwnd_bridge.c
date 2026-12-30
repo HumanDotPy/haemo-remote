@@ -1,0 +1,345 @@
+// Haemo Remote — Minimal Win32 WNDPROC Message-Pump Bridge
+// Strictly unavoidable C glue: Win32 WNDPROC callbacks dispatched asynchronously by DispatchMessageW
+// on dedicated GUI threads with GWLP_USERDATA + CRITICAL_SECTION (Host Banner, Viewer, Synthetic Target).
+// Consent dialogs, monitor enumeration, capture, SendInput, and telemetry live in pure Blood.
+
+#define _WIN32_WINNT 0x0A00
+#define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#define _UNICODE
+#define _CRT_SECURE_NO_WARNINGS
+
+#include <windows.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ID_BTN_STOP_REVOKE 4001
+#define HOTKEY_REVOKE_ID   4002
+
+typedef struct HaemoHostBanner {
+    HWND          hwnd;
+    HANDLE        thread;
+    HANDLE        ready_evt;
+    volatile LONG revoked;
+    wchar_t       label[256];
+} HaemoHostBanner;
+
+static LRESULT CALLBACK banner_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            b = (HaemoHostBanner *)((CREATESTRUCTW *)lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)b);
+            CreateWindowExW(0, L"STATIC", b->label, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                            10, 10, 340, 26, hwnd, NULL, NULL, NULL);
+            CreateWindowExW(0, L"BUTTON", L"STOP / REVOKE (Ctrl+Alt+Shift+End)",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                            356, 6, 250, 30, hwnd, (HMENU)(uintptr_t)ID_BTN_STOP_REVOKE, NULL, NULL);
+            RegisterHotKey(hwnd, HOTKEY_REVOKE_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_END);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == ID_BTN_STOP_REVOKE && b) { InterlockedExchange(&b->revoked, 1); DestroyWindow(hwnd); }
+            return 0;
+        case WM_HOTKEY:
+            if (wp == HOTKEY_REVOKE_ID && b) { InterlockedExchange(&b->revoked, 1); DestroyWindow(hwnd); }
+            return 0;
+        case WM_CLOSE:
+            if (b) InterlockedExchange(&b->revoked, 1);
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            UnregisterHotKey(hwnd, HOTKEY_REVOKE_ID);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI banner_thread(LPVOID p) {
+    HaemoHostBanner *b = (HaemoHostBanner *)p;
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = banner_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(RGB(185, 28, 28));
+    wc.lpszClassName = L"HaemoHostBannerClass";
+    RegisterClassExW(&wc);
+    int sx = GetSystemMetrics(SM_CXSCREEN), w = 620, h = 44;
+    b->hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                              wc.lpszClassName, L"Haemo Remote — Active Session",
+                              WS_POPUP | WS_BORDER | WS_VISIBLE,
+                              (sx - w) / 2, 8, w, h, NULL, NULL, wc.hInstance, b);
+    SetEvent(b->ready_evt);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    return 0;
+}
+
+uint64_t haemo_ui_banner_start(const uint8_t *status_text, size_t len) {
+    HaemoHostBanner *b = (HaemoHostBanner *)calloc(1, sizeof(HaemoHostBanner));
+    if (!b) return 0;
+    b->ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (status_text && len > 0) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)status_text, (int)len, b->label, 255);
+        b->label[n > 0 ? n : 0] = 0;
+    } else wcscpy(b->label, L"Haemo Remote: Active Session");
+    b->thread = CreateThread(NULL, 0, banner_thread, b, 0, NULL);
+    if (b->thread) WaitForSingleObject(b->ready_evt, 2000);
+    return (uint64_t)(uintptr_t)b;
+}
+
+int32_t haemo_ui_banner_is_revoked(uint64_t h) {
+    HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)h;
+    if (!b || !b->hwnd || !IsWindow(b->hwnd)) return 1;
+    return InterlockedCompareExchange(&b->revoked, 0, 0) ? 1 : 0;
+}
+
+void haemo_ui_banner_stop(uint64_t h) {
+    HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)h;
+    if (!b) return;
+    if (b->hwnd && IsWindow(b->hwnd)) PostMessageW(b->hwnd, WM_CLOSE, 0, 0);
+    if (b->thread) { WaitForSingleObject(b->thread, 2000); CloseHandle(b->thread); }
+    if (b->ready_evt) CloseHandle(b->ready_evt);
+    free(b);
+}
+
+typedef struct HaemoViewer {
+    HWND hwnd; HANDLE thread; HANDLE ready_evt;
+    CRITICAL_SECTION cs;
+    uint8_t *fb; int32_t fb_w, fb_h, fit_mode;
+    volatile LONG closed;
+    wchar_t title[256];
+} HaemoViewer;
+
+static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)((CREATESTRUCTW *)lp)->lpCreateParams);
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_F11 && v) { v->fit_mode = !v->fit_mode; InvalidateRect(hwnd, NULL, FALSE); }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
+            if (v) {
+                EnterCriticalSection(&v->cs);
+                if (v->fb && v->fb_w > 0 && v->fb_h > 0) {
+                    RECT cr; GetClientRect(hwnd, &cr);
+                    BITMAPINFO bmi; memset(&bmi, 0, sizeof(bmi));
+                    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth = v->fb_w; bmi.bmiHeader.biHeight = -v->fb_h;
+                    bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+                    SetStretchBltMode(hdc, HALFTONE);
+                    StretchDIBits(hdc, 0, 0, v->fit_mode ? (cr.right - cr.left) : v->fb_w,
+                                  v->fit_mode ? (cr.bottom - cr.top) : v->fb_h,
+                                  0, 0, v->fb_w, v->fb_h, v->fb, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                }
+                LeaveCriticalSection(&v->cs);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CLOSE:
+            if (v) InterlockedExchange(&v->closed, 1);
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI viewer_thread(LPVOID p) {
+    HaemoViewer *v = (HaemoViewer *)p;
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = viewer_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = L"HaemoViewerWindowClass";
+    RegisterClassExW(&wc);
+    v->hwnd = CreateWindowExW(0, wc.lpszClassName, v->title, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, NULL, NULL, wc.hInstance, v);
+    SetEvent(v->ready_evt);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    return 0;
+}
+
+uint64_t haemo_viewer_open(const uint8_t *title, size_t len) {
+    HaemoViewer *v = (HaemoViewer *)calloc(1, sizeof(HaemoViewer));
+    if (!v) return 0;
+    InitializeCriticalSection(&v->cs);
+    v->fit_mode = 1;
+    v->ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (title && len > 0) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)title, (int)len, v->title, 255);
+        v->title[n > 0 ? n : 0] = 0;
+    } else wcscpy(v->title, L"Haemo Remote Viewer");
+    v->thread = CreateThread(NULL, 0, viewer_thread, v, 0, NULL);
+    if (v->thread) WaitForSingleObject(v->ready_evt, 2000);
+    return (uint64_t)(uintptr_t)v;
+}
+
+int32_t haemo_viewer_present(uint64_t h, const uint8_t *bgra, size_t len, int32_t w, int32_t h_px) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    if (!v || InterlockedCompareExchange(&v->closed, 0, 0)) return -1;
+    size_t need = (size_t)w * (size_t)h_px * 4;
+    if (!bgra || len < need || w <= 0 || h_px <= 0) return -2;
+    EnterCriticalSection(&v->cs);
+    if (v->fb_w != w || v->fb_h != h_px) {
+        uint8_t *nb = (uint8_t *)realloc(v->fb, need);
+        if (!nb) { LeaveCriticalSection(&v->cs); return -3; }
+        v->fb = nb; v->fb_w = w; v->fb_h = h_px;
+    }
+    memcpy(v->fb, bgra, need);
+    LeaveCriticalSection(&v->cs);
+    InvalidateRect(v->hwnd, NULL, FALSE);
+    return 0;
+}
+
+int32_t haemo_viewer_is_open(uint64_t h) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    return (v && !InterlockedCompareExchange(&v->closed, 0, 0) && v->hwnd && IsWindow(v->hwnd)) ? 1 : 0;
+}
+
+void haemo_viewer_close(uint64_t h) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    if (!v) return;
+    InterlockedExchange(&v->closed, 1);
+    if (v->hwnd && IsWindow(v->hwnd)) PostMessageW(v->hwnd, WM_CLOSE, 0, 0);
+    if (v->thread) { WaitForSingleObject(v->thread, 2000); CloseHandle(v->thread); }
+    if (v->ready_evt) CloseHandle(v->ready_evt);
+    DeleteCriticalSection(&v->cs);
+    if (v->fb) free(v->fb);
+    free(v);
+}
+
+#define ID_SYNTH_SUBMIT 5001
+#define ID_SYNTH_CHECK  5002
+#define ID_SYNTH_PWD    5003
+
+typedef struct HaemoSynthTarget {
+    HWND hwnd; HANDLE thread; HANDLE ready_evt;
+    volatile LONG invoke_count; volatile LONG check_state;
+} HaemoSynthTarget;
+
+static LRESULT CALLBACK synth_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            t = (HaemoSynthTarget *)((CREATESTRUCTW *)lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)t);
+            CreateWindowExW(0, L"BUTTON", L"Submit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                            20, 20, 120, 32, hwnd, (HMENU)(uintptr_t)ID_SYNTH_SUBMIT, NULL, NULL);
+            CreateWindowExW(0, L"BUTTON", L"EnableSync", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                            20, 64, 160, 28, hwnd, (HMENU)(uintptr_t)ID_SYNTH_CHECK, NULL, NULL);
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"TopSecretPassword123!",
+                            WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
+                            20, 104, 240, 26, hwnd, (HMENU)(uintptr_t)ID_SYNTH_PWD, NULL, NULL);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == ID_SYNTH_SUBMIT && t) InterlockedIncrement(&t->invoke_count);
+            else if (LOWORD(wp) == ID_SYNTH_CHECK && t) {
+                LRESULT st = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0);
+                InterlockedExchange(&t->check_state, (LONG)(st == BST_CHECKED ? 1 : 0));
+            }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
+            RECT r = { 20, 148, 360, 240 };
+            HBRUSH br = CreateSolidBrush(RGB(28, 72, 128));
+            FillRect(hdc, &r, br); DeleteObject(br);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CLOSE: DestroyWindow(hwnd); return 0;
+        case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI synth_thread(LPVOID p) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)p;
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = synth_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"HaemoSynthTargetClass";
+    RegisterClassExW(&wc);
+    t->hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Haemo Synthetic Target",
+                              WS_OVERLAPPEDWINDOW, 60, 60, 420, 300, NULL, NULL, wc.hInstance, t);
+    ShowWindow(t->hwnd, SW_SHOWNOACTIVATE);
+    UpdateWindow(t->hwnd);
+    SetEvent(t->ready_evt);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    return 0;
+}
+
+uint64_t haemo_synth_target_open(void) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)calloc(1, sizeof(HaemoSynthTarget));
+    if (!t) return 0;
+    t->ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    t->thread = CreateThread(NULL, 0, synth_thread, t, 0, NULL);
+    if (t->thread) WaitForSingleObject(t->ready_evt, 2000);
+    return (uint64_t)(uintptr_t)t;
+}
+uint64_t haemo_synth_target_hwnd(uint64_t h) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)(uintptr_t)h;
+    return t ? (uint64_t)(uintptr_t)t->hwnd : 0;
+}
+int32_t haemo_synth_target_invokes(uint64_t h) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)(uintptr_t)h;
+    return t ? (int32_t)InterlockedCompareExchange(&t->invoke_count, 0, 0) : -1;
+}
+int32_t haemo_synth_target_checked(uint64_t h) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)(uintptr_t)h;
+    return t ? (int32_t)InterlockedCompareExchange(&t->check_state, 0, 0) : -1;
+}
+void haemo_synth_target_close(uint64_t h) {
+    HaemoSynthTarget *t = (HaemoSynthTarget *)(uintptr_t)h;
+    if (!t) return;
+    if (t->hwnd && IsWindow(t->hwnd)) PostMessageW(t->hwnd, WM_CLOSE, 0, 0);
+    if (t->thread) { WaitForSingleObject(t->thread, 2000); CloseHandle(t->thread); }
+    if (t->ready_evt) CloseHandle(t->ready_evt);
+    free(t);
+}
+
+// Tiny callback adapter for EnumDisplayMonitors so Blood receives flat monitor rects without a C callback thunk
+typedef struct MonRect { int32_t x, y, w, h; uint32_t primary; uint64_t hmon; } MonRect;
+typedef struct MonList { MonRect items[16]; int32_t count; } MonList;
+static BOOL CALLBACK enum_mon_cb(HMONITOR hMon, HDC hdc, LPRECT lprc, LPARAM data) {
+    (void)hdc; (void)lprc;
+    MonList *ml = (MonList *)data;
+    if (ml->count >= 16) return FALSE;
+    MONITORINFO mi; mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
+    MonRect *r = &ml->items[ml->count++];
+    r->x = mi.rcMonitor.left; r->y = mi.rcMonitor.top;
+    r->w = mi.rcMonitor.right - mi.rcMonitor.left;
+    r->h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    r->primary = (mi.dwFlags & MONITORINFOF_PRIMARY) ? 1u : 0u;
+    r->hmon = (uint64_t)(uintptr_t)hMon;
+    return TRUE;
+}
+// Returns number of monitors; fills 6 i64s per monitor: [x, y, w, h, primary, hmon]
+int32_t haemo_enum_monitors_raw(int64_t *out_rows, size_t out_cap_i64) {
+    MonList ml; memset(&ml, 0, sizeof(ml));
+    EnumDisplayMonitors(NULL, NULL, enum_mon_cb, (LPARAM)&ml);
+    int32_t max_m = (int32_t)(out_cap_i64 / 6);
+    int32_t n = ml.count < max_m ? ml.count : max_m;
+    for (int32_t i = 0; i < n; i++) {
+        out_rows[i * 6 + 0] = ml.items[i].x;
+        out_rows[i * 6 + 1] = ml.items[i].y;
+        out_rows[i * 6 + 2] = ml.items[i].w;
+        out_rows[i * 6 + 3] = ml.items[i].h;
+        out_rows[i * 6 + 4] = ml.items[i].primary;
+        out_rows[i * 6 + 5] = (int64_t)ml.items[i].hmon;
+    }
+    return n;
+}

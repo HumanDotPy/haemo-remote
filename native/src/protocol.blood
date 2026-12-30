@@ -1,0 +1,303 @@
+// Haemo Remote — Pure Blood v1 Control Protocol Validator & Contract
+// Enforces protocol/v1.json identically to sdk.mjs:
+// - 64 KiB max message size before parsing
+// - Closed JSON schemas (no extra keys, exact required fields)
+// - Duplicate JSON key rejection at every object level
+// - Strict ID/handle regex ^[A-Za-z0-9_-]{1,64}$, ttlMs in [1, 30000], revision/coords in [0, 2147483647]
+// - Exact {id, result} or {id, error} responses
+
+namespace haemo;
+
+pub const MAX_CONTROL_LINE_BYTES: u64 = 65536
+pub const MAX_I32_INT: i64 = 2147483647
+
+pub struct ValidatedCall {
+    pub method: str
+    pub scope: str
+    pub id: str
+    pub ttl_ms: i64
+    pub session: str
+    // Method-specific arguments
+    pub device: str
+    pub monitor: str
+    pub window: str
+    pub element: str
+    pub action: str
+    pub mode: str
+    pub button: str
+    pub edge: str
+    pub artifact: str
+    pub direction: str
+    pub revision: i64
+    pub has_revision: bool
+    pub x: i64
+    pub y: i64
+    pub scan: i64
+}
+
+pub fn empty_call(method: str, scope: str) -> ValidatedCall {
+    ValidatedCall {
+        method: method.clone(), scope: scope.clone(), id: "", ttl_ms: 0, session: "",
+        device: "", monitor: "", window: "", element: "",
+        action: "", mode: "", button: "", edge: "",
+        artifact: "", direction: "", revision: 0, has_revision: false,
+        x: 0, y: 0, scan: 0
+    }
+}
+
+pub fn method_scope(method: str) -> Option<str> {
+    if method == "session.open" || method == "session.close" { return .Some("connect") }
+    if method == "monitor.list" || method == "stream.start" || method == "screen.capture" { return .Some("view") }
+    if method == "window.capture" { return .Some("window") }
+    if method == "tree.read" { return .Some("inspect") }
+    if method == "control.act" { return .Some("semantic") }
+    if method == "pointer.send" || method == "key.send" { return .Some("input") }
+    if method == "clipboard.offer" { return .Some("clipboard") }
+    if method == "file.offer" { return .Some("file") }
+    .None
+}
+
+pub fn all_v1_methods() -> Vec<str> {
+    [
+        "session.open", "session.close", "monitor.list", "stream.start",
+        "screen.capture", "window.capture", "tree.read", "control.act",
+        "pointer.send", "key.send", "clipboard.offer", "file.offer"
+    ]
+}
+
+// Strict ^[A-Za-z0-9_-]{1,64}$ validation
+pub fn is_valid_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 64 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                 (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+// Parse strict integer in [min_v, max_v] — rejects floats, booleans, strings, overflow
+priv fn cursor_strict_int(c: std.json.Cursor, min_v: i64, max_v: i64) -> Option<i64> {
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Number { return .None }
+    let v = c.as_i64() catch { std.json.Bad { .. } => return .None }
+    if v < min_v || v > max_v { return .None }
+    .Some(v)
+}
+
+priv fn cursor_strict_str(c: std.json.Cursor) -> Option<str> {
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Str { return .None }
+    let s = c.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+// Validate closed JSON params object against protocol/v1.json, rejecting duplicate keys,
+// unknown keys, oversized payloads, floats, out-of-range integers, or wrong enums.
+pub fn validate_v1_params(method: str, params_json: [u8]) -> Result<ValidatedCall, str> {
+    if params_json.len() == 0 || params_json.len() > MAX_CONTROL_LINE_BYTES {
+        return .Err("invalid_request")
+    }
+    let .Some(scope) = method_scope(method) else {
+        return .Err("invalid_request")
+    }
+    let cur = std.json.Cursor.new(params_json)
+    let k0 = cur.kind() catch { std.json.Bad { .. } => return .Err("invalid_request") }
+    if k0 != std.json.Kind.Object { return .Err("invalid_request") }
+
+    let call = empty_call(method, scope)
+    let seen_top = Set.new<str>()
+    let has_ver = false
+    let has_id = false
+    let has_ttl = false
+    let has_sess = false
+    let has_args = false
+    let need_sess = method != "session.open"
+
+    // Walk top-level object fields via Cursor.next_field
+    loop () {
+        let nf = cur.next_field() catch { std.json.Bad { .. } => return .Err("invalid_request") }
+        let .Some(fld) = nf else { break }
+        let key = std.text.from_utf8_slice(fld.key_raw) catch { std.Malformed { .. } => return .Err("invalid_request") }
+        if !seen_top.insert(key.clone()) {
+            return .Err("invalid_request") // Duplicate JSON key rejected!
+        }
+        let val = fld.value
+        if key == "version" {
+            let .Some(v) = cursor_strict_str(val) else { return .Err("invalid_request") }
+            if v != "1" { return .Err("invalid_request") }
+            has_ver = true
+        } else if key == "id" {
+            let .Some(v) = cursor_strict_str(val) else { return .Err("invalid_request") }
+            if !is_valid_token(v) { return .Err("invalid_request") }
+            call.id = v
+            has_id = true
+        } else if key == "ttlMs" {
+            let .Some(v) = cursor_strict_int(val, 1, 30000) else { return .Err("invalid_request") }
+            call.ttl_ms = v
+            has_ttl = true
+        } else if key == "session" {
+            if !need_sess { return .Err("invalid_request") }
+            let .Some(v) = cursor_strict_str(val) else { return .Err("invalid_request") }
+            if !is_valid_token(v) { return .Err("invalid_request") }
+            call.session = v
+            has_sess = true
+        } else if key == "args" {
+            let ak = val.kind() catch { std.json.Bad { .. } => return .Err("invalid_request") }
+            if ak != std.json.Kind.Object { return .Err("invalid_request") }
+            if !validate_method_args(method, mut val, mut call) {
+                return .Err("invalid_request")
+            }
+            has_args = true
+        } else {
+            return .Err("invalid_request") // Closed schema: unknown top-level key rejected!
+        }
+    }
+
+    // Ensure no trailing garbage after top-level JSON object
+    if !cur.at_end() { return .Err("invalid_request") }
+    if !has_ver || !has_id || !has_ttl || !has_args { return .Err("invalid_request") }
+    if need_sess && !has_sess { return .Err("invalid_request") }
+    .Ok(call)
+}
+
+priv fn validate_method_args(method: str, mut acur: std.json.Cursor, mut call: ValidatedCall) -> bool {
+    let seen = Set.new<str>()
+    let count: u64 = 0
+    loop () {
+        let nf = acur.next_field() catch { std.json.Bad { .. } => return false }
+        let .Some(fld) = nf else { break }
+        let key = std.text.from_utf8_slice(fld.key_raw) catch { std.Malformed { .. } => return false }
+        if !seen.insert(key.clone()) { return false } // Duplicate arg key rejected!
+        let val = fld.value
+        count += 1
+
+        if method == "session.open" {
+            if key != "device" { return false }
+            let .Some(v) = cursor_strict_str(val) else { return false }
+            if !is_valid_token(v) { return false }
+            call.device = v
+        } else if method == "session.close" || method == "monitor.list" {
+            return false // args must be empty {}
+        } else if method == "stream.start" || method == "screen.capture" {
+            if key == "monitor" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if !is_valid_token(v) { return false }
+                call.monitor = v
+            } else if key == "revision" {
+                let .Some(v) = cursor_strict_int(val, 0, MAX_I32_INT) else { return false }
+                call.revision = v
+                call.has_revision = true
+            } else { return false }
+        } else if method == "window.capture" || method == "tree.read" {
+            if key != "window" { return false }
+            let .Some(v) = cursor_strict_str(val) else { return false }
+            if !is_valid_token(v) { return false }
+            call.window = v
+        } else if method == "control.act" {
+            if key == "window" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if !is_valid_token(v) { return false }
+                call.window = v
+            } else if key == "revision" {
+                let .Some(v) = cursor_strict_int(val, 0, MAX_I32_INT) else { return false }
+                call.revision = v
+                call.has_revision = true
+            } else if key == "element" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if !is_valid_token(v) { return false }
+                call.element = v
+            } else if key == "action" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if v != "invoke" && v != "toggle" && v != "select" { return false }
+                call.action = v
+            } else if key == "mode" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if v != "background" { return false }
+                call.mode = v
+            } else { return false }
+        } else if method == "pointer.send" {
+            if key == "monitor" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if !is_valid_token(v) { return false }
+                call.monitor = v
+            } else if key == "revision" {
+                let .Some(v) = cursor_strict_int(val, 0, MAX_I32_INT) else { return false }
+                call.revision = v
+                call.has_revision = true
+            } else if key == "x" {
+                let .Some(v) = cursor_strict_int(val, 0, MAX_I32_INT) else { return false }
+                call.x = v
+            } else if key == "y" {
+                let .Some(v) = cursor_strict_int(val, 0, MAX_I32_INT) else { return false }
+                call.y = v
+            } else if key == "button" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if v != "move" && v != "left" && v != "right" { return false }
+                call.button = v
+            } else { return false }
+        } else if method == "key.send" {
+            if key == "scan" {
+                let .Some(v) = cursor_strict_int(val, 0, MAX_I32_INT) else { return false }
+                call.scan = v
+            } else if key == "edge" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if v != "down" && v != "up" { return false }
+                call.edge = v
+            } else { return false }
+        } else if method == "clipboard.offer" || method == "file.offer" {
+            if key == "artifact" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if !is_valid_token(v) { return false }
+                call.artifact = v
+            } else if key == "direction" {
+                let .Some(v) = cursor_strict_str(val) else { return false }
+                if v != "send" && v != "receive" { return false }
+                call.direction = v
+            } else { return false }
+        } else {
+            return false
+        }
+    }
+
+    // Verify exact required field count per method
+    if method == "session.open" { return count == 1 }
+    if method == "session.close" || method == "monitor.list" { return count == 0 }
+    if method == "stream.start" || method == "screen.capture" { return count == 2 }
+    if method == "window.capture" || method == "tree.read" { return count == 1 }
+    if method == "control.act" { return count == 5 }
+    if method == "pointer.send" { return count == 5 }
+    if method == "key.send" { return count == 2 }
+    if method == "clipboard.offer" || method == "file.offer" { return count == 2 }
+    false
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 34 { out.push_str("\\\"") }
+        else if c == 92 { out.push_str("\\\\") }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c >= 32 { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn ok_response_json(id: str, result_raw_json: str) -> str {
+    "{\"id\":\"${json_escape_str(id)}\",\"result\":$result_raw_json}"
+}
+
+pub fn err_response_json(id: str, err_code: str) -> str {
+    "{\"id\":\"${json_escape_str(id)}\",\"error\":\"${json_escape_str(err_code)}\"}"
+}
+
+// Negotiate version before dispatch: returns negotiated version or "" if incompatible.
+pub fn negotiate_version(client_min: u32, client_max: u32) -> u32 {
+    if client_min <= 1 && client_max >= 1 { 1 } else { 0 }
+}

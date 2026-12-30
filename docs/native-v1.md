@@ -1,0 +1,59 @@
+# Haemo Remote — Blood-Native Windows Vertical Slice (v1-compatible)
+
+Branch: `haemo/blood-native-v1` (preserving `protocol/v1.json`, `sdk.mjs`, `cli.mjs`, `gates.mjs`, and `build.mjs` unchanged).
+
+## Architecture & Language Boundary
+
+The native implementation under `native/` is built in **Blood 0.0.22** (`3,363` lines across 9 `.blood` modules) with **zero third-party dependencies** and **zero vendored crypto/codecs**. Direct Win32 DLL bindings (`BCrypt`, `Winsock2`, `User32`, `GDI32`, `Shcore`, `Kernel32`, `Psapi`) are called directly from pure Blood (`native/src/win_sys.blood`).
+
+### Explicitly Justified Native Win32 C Glue (`native/platform/win32/`)
+
+1. **`win_schannel.c`**: Windows Schannel TLS 1.3 mTLS + CNG (`NCrypt`/`CryptoAPI`) X.509 self-signed identity creation. Strictly required because `docs/desktop.md` mandates a maintained, reviewed platform TLS 1.3 stack with mutual authentication and OS-protected private keys (Blood's `std.crypto`/`pkg/tls` are unaudited pre-alpha), and `SCH_CREDENTIALS`/`TLS_PARAMETERS`/`CERT_EXTENSIONS`/`SecBufferDesc` require Windows SDK C headers. All TCP networking, framing, SHA-256 (`BCrypt`), CSPRNG, peer pinning, and revocation live in Blood.
+2. **`win_com_bridge.c`**: Windows COM vtable bridge for DXGI 1.2 Desktop Duplication (`ID3D11Device`, `IDXGIOutputDuplication`, `GetFrameDirtyRects`) and Windows UI Automation (`IUIAutomation`, `Invoke`/`Toggle`/`SelectionItem` patterns, `IsPassword` redaction). Strictly required for Windows SDK GUIDs, multi-slot COM vtables (`COBJMACROS`), and `BSTR` marshaling.
+3. **`win_hwnd_bridge.c`**: Win32 `WNDPROC` and `EnumDisplayMonitors` callback bridge for the topmost Host Status Banner (`STOP / REVOKE` button + `Ctrl+Alt+Shift+End` hotkey), Viewer `StretchDIBits` window (Fit / `F11` 1:1 toggle), and standard-user Synthetic Test Target window. Strictly required because `DispatchMessageW` invokes C callbacks synchronously on OS-dispatched GUI threads with `GWLP_USERDATA` + `CRITICAL_SECTION`.
+
+## Working Features
+
+- **Strict v1 Protocol (`native/src/protocol.blood`)**: Closed schemas for all 12 `protocol/v1.json` methods, 64 KiB cap before parsing, duplicate-key rejection, strict token/integer/enum bounds, version negotiation before dispatch, exact `{id, result}` / `{id, error}` responses.
+- **Trust, Consent, Revocation & Audit (`native/src/policy.blood`)**: Separate scopes (`connect`, `view`, `window`, `inspect`, `semantic`, `input`, `clipboard`, `file`), explicit revocable peer-fingerprint trust store for user-owned devices, local attended consent dialog defaulting to view-only, always-visible Host Status Banner with instant revoke (fail-closed if banner closes), monotonic TTL, per-session request-ID dedup, scoped SHA-256 verified artifacts with path-traversal rejection, restricted JSONL audit log excluding pixels/paths/text/keystrokes/secrets.
+- **Capture & Media (`native/src/win_sys.blood`, `native/src/codec.blood`)**: Multi-monitor enumeration (mixed DPI, negative origins, topology revision), DXGI 1.2 Desktop Duplication with dirty rects and zero-copy static skips, isolated `PrintWindow` window capture respecting `WDA_EXCLUDEFROMCAPTURE` (never expanding failed window capture to full screen), pure Blood `HRM1` dirty-region adaptive tile codec (Q0 lossless SSIM=1.0, Q1 6-bit, Q2 5-bit, 32-byte static skip), pure Blood PNG encoder, pure Blood SSIM evaluator.
+- **Semantic Background Controls & Scoped Input (`native/src/win_sys.blood`, `native/src/engine.blood`)**: UIA `tree.read` with `IsPassword`/`ES_PASSWORD` redaction, background `control.act` (`invoke`/`toggle`/`select`) verified for cursor and foreground-window invariance, scoped `SendInput` with monitor bounds, local human activity yield (`GetLastInputInfo`), restricted combo blocking (`Ctrl+Alt+Del`, `Win+L`), and held-key flush on close/revoke.
+- **Native CLI & Stdio MCP (`native/src/main.blood`, `native/src/mcp.blood`)**: Standalone `haemo.exe` (`catalog`, `validate`, `mcp`, `host`, `connect`, `bench`, `selftest`), loopback-only (`127.0.0.1`) during development, zero public listeners, zero services/elevation.
+
+## Measured Desktop Baselines (Windows 11 26300, RTX 2080 SUPER, 3-Monitor Mixed DPI, N=30)
+
+Built with `blood 0.0.22` into C: scratch (`--db C:/Users/WillR/AppData/Local/HaemoScratch/haemo-db`).
+
+| Metric | Measured Baseline | Notes / Cost Breakdown |
+| --- | --- | --- |
+| Binary size (`haemo.exe`) | **830,976 B (811.5 KiB)** | vs RustDesk 1.5.5 x86_64 download 26,389,016 B (31.8× smaller); OS DLLs only |
+| Cold idle CPU / RAM (1s quiescent) | **0.0% CPU / 3.0 MiB private / 8.0 MiB WS** | Pre-allocation idle footprint |
+| Post-stream idle CPU / RAM (2s) | **0.0% CPU / 52.3 MiB private / 62.5 MiB WS** | After multi-frame 1440p/1080p buffers |
+| Irreducible capture: GDI `BitBlt` (2560×1440) | **35.77 ms med / 39.76 ms p95** | CPU-bound fallback baseline |
+| Irreducible capture: DXGI 1.2 (2560×1440) | **6.21 ms first / 1.95 ms poll med (4.27 ms p95)** | 5.8× faster than GDI; 27/30 zero-copy static skips |
+| HRM1 1080p Keyframe Q0 (lossless, isolated) | **8.73 ms enc / 9.37 ms dec / 107.3 KiB** | SSIM = **1.0000** (77.3× vs 8.29 MiB raw) |
+| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect) | **0.524 ms enc / 0.271 ms dec / 19.2 KiB** | 56 dirty 32×32 tiles; SSIM = **1.0000** |
+| HRM1 1080p Static Skip (0% dirty) | **4.16 ms sw-diff / 32 B wire** | Drops to <0.01 ms when DXGI signals 0 dirty rects |
+| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 5.39 ms, SSIM 1.0 / Q2: 5.75 ms, SSIM 0.9998** | 20.1 KiB wire |
+| Pure Blood PNG Snapshot (640×360) | **4.53 ms / 691.7 KiB** | Stored deflate (uncompressed zlib blocks) |
+| Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 73 µs med / mTLS 1.3: 123 µs med** | **+50 µs** platform TLS 1.3 overhead |
+| Schannel mTLS 1.3 handshake / throughput | **38.2 ms handshake / 510 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG) |
+| Full reconnect (mTLS + hello + 1080p keyframe) | **36.6 ms** | Fresh auth + keyframe; stuck keys flushed |
+| Warm E2E 1080p Text Scroll (enc→mTLS→dec→Viewer) | **13.82 ms med / 14.96 ms p95 / 0 stalls >100 ms** | Fits within 16.67 ms 60 Hz frame budget |
+| UIA `tree.read` (with password redaction) | **21.87 ms med / 23.42 ms p95** | One-time per UI update vs continuous video |
+| UIA `control.act` (background `Invoke`) | **5.77 ms med / 6.52 ms p95** | **0 video bytes**; foreground & cursor invariant |
+| Isolated `window.capture` (`PrintWindow`) | **8.39 ms med / 12.39 ms p95** | Respects `WDA_EXCLUDEFROMCAPTURE`; no fallback |
+
+## Coordination Notes for Remote Veins (Astra)
+
+- `protocol/v1.json` is preserved byte-for-byte with zero breaking changes.
+- Haemo's `transport.blood` (`RouteProvider` + `CHAN_CONTROL`/`CHAN_MEDIA`/`CHAN_TRANSFER` over Schannel mTLS 1.3) accepts any pre-dialed opaque duplex socket/route from Remote Veins without Remote Veins ever holding desktop grants or plaintext media.
+- Proposed additive v1 capability extensions for future coordination (never unilateral):
+  1. Monitor descriptor metadata in `monitor.list` extension (`width`, `height`, `x`, `y`, `dpiX`, `dpiY`, `rotation`) negotiated via the pre-dispatch `hello` capability string.
+  2. Explicit target picker window handle enumeration & revocation notification push frames on `CHAN_CONTROL`.
+  3. Chunked artifact fetch/upload negotiation on `CHAN_TRANSFER` bound to consented `clipboard.offer` / `file.offer` handles.
+
+## Current Limitations & Next Testable Milestones
+
+- **Not yet implemented**: Hardware H.264/HEVC/AV1 video codec (Media Foundation) for full-motion 4K video alongside HRM1 lossless text mode; interactive mouse/keyboard event forwarding inside the Win32 Viewer `WNDPROC` (currently control API & CLI drive scoped input); interactive consent dialog for clipboard/file offer acceptance & chunked file staging; audio; macOS (`ScreenCaptureKit`/`AXUIElement`/Security.framework) and Linux (`PipeWire`/Portal/`AT-SPI`/OpenSSL) adapters; Windows MSIX signing and App Installer release feed.
+- **Next milestone**: Wire continuous multi-monitor streaming + live Viewer interactive input forwarding + monitor-switch toolbar + consented clipboard/file transfer staging, then run paired LAN/Tailscale benchmarks against RustDesk 1.5.5 following `docs/performance.md`.
