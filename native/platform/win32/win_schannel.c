@@ -186,6 +186,68 @@ int32_t haemo_identity_fingerprint(uint64_t id_handle, uint8_t *out_hex, size_t 
     return 64;
 }
 
+static int sha256_raw_bytes(const uint8_t *data, size_t len, uint8_t out32[32]) {
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) return -1;
+    if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) < 0) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        return -2;
+    }
+    NTSTATUS st = BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0);
+    if (st >= 0) st = BCryptFinishHash(hash, out32, 32, 0);
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return (st >= 0) ? 0 : -3;
+}
+
+// Export 65-byte uncompressed SEC1 ECDSA-P256 public key (0x04||X||Y) from CNG identity
+int32_t haemo_identity_export_pub(uint64_t id_handle, uint8_t *out_pub, size_t out_cap) {
+    HaemoIdentity *id = (HaemoIdentity *)(uintptr_t)id_handle;
+    if (!id || !id->pCert || !id->pCert->pCertInfo || !out_pub) return -1;
+    const uint8_t *pk = id->pCert->pCertInfo->SubjectPublicKeyInfo.PublicKey.pbData;
+    ULONG pk_len = id->pCert->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData;
+    if (!pk || pk_len == 0 || pk_len > out_cap) return -2;
+    memcpy(out_pub, pk, pk_len);
+    return (int32_t)pk_len;
+}
+
+// Sign SHA-256(msg) with OS-protected CNG ECDSA-P256 private key -> 64-byte raw (r||s)
+int32_t haemo_identity_sign(uint64_t id_handle, const uint8_t *msg, size_t msg_len, uint8_t *out_sig, size_t out_cap) {
+    HaemoIdentity *id = (HaemoIdentity *)(uintptr_t)id_handle;
+    if (!id || !out_sig || out_cap < 64) return -1;
+    uint8_t digest[32];
+    if (sha256_raw_bytes(msg, msg_len, digest) != 0) return -2;
+    DWORD sig_len = 0;
+    SECURITY_STATUS st = NCryptSignHash(id->hKey, NULL, digest, 32, out_sig, (DWORD)out_cap, &sig_len, 0);
+    return (st == ERROR_SUCCESS) ? (int32_t)sig_len : -3;
+}
+
+// Verify 64-byte raw ECDSA-P256 signature over SHA-256(msg) against 65-byte SEC1 public key
+int32_t haemo_verify_ecdsa_pub(const uint8_t *pub, size_t pub_len,
+                               const uint8_t *msg, size_t msg_len,
+                               const uint8_t *sig, size_t sig_len) {
+    if (!pub || pub_len != 65 || pub[0] != 0x04 || !sig || sig_len != 64) return 0;
+    uint8_t digest[32];
+    if (sha256_raw_bytes(msg, msg_len, digest) != 0) return 0;
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64];
+    BCRYPT_ECCKEY_BLOB *hdr = (BCRYPT_ECCKEY_BLOB *)blob;
+    hdr->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    hdr->cbKey = 32;
+    memcpy(blob + sizeof(BCRYPT_ECCKEY_BLOB), pub + 1, 64);
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_KEY_HANDLE key = NULL;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) < 0) return 0;
+    NTSTATUS st = BCryptImportKeyPair(alg, NULL, BCRYPT_ECCPUBLIC_BLOB, &key, blob, (ULONG)sizeof(blob), 0);
+    int32_t ok = 0;
+    if (st >= 0 && key) {
+        if (BCryptVerifySignature(key, NULL, digest, 32, (PUCHAR)sig, (ULONG)sig_len, 0) == 0) ok = 1;
+        BCryptDestroyKey(key);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
 void haemo_identity_destroy(uint64_t id_handle) {
     HaemoIdentity *id = (HaemoIdentity *)(uintptr_t)id_handle;
     if (!id) return;

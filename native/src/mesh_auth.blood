@@ -1,0 +1,582 @@
+// Haemo Remote + Remote Veins + WinBlood — Pure-Blood All-to-All Mesh Authorization Engine (v1)
+//
+// Implements:
+// - Explicit product-mode separation: `attended_support` vs `owner_agent_mesh`
+// - Named machine / service / resource / action capability scopes (zero wildcard machines)
+// - Canonical path & resource confinement (anti-traversal, anti-UNC, anti-ADS, secret-file hard block)
+// - Non-amplifying attenuated delegation chains (Lead -> Subagent -> Leaf, bounded depth, cycle-free)
+// - Monotonic TTL enforcement, policy generation pinning (aligned with Remote Veins `Registration.generation`),
+//   instant cascading revocation, and local emergency kill switch
+// - Scoped `admin_jea` allowlist (strictly rejecting arbitrary shell/cmd/powershell verbs)
+// - Reviewed Windows CNG ECDSA-P256 cryptographic signing & verification over canonical payloads
+// - Credential-free JSONL audit formatting & Remote Veins advisory grant coordination
+
+namespace haemo;
+
+pub const PRODUCT_MODE_ATTENDED: str = "attended_support"
+pub const PRODUCT_MODE_OWNER_MESH: str = "owner_agent_mesh"
+pub const MAX_DELEGATION_DEPTH: u32 = 4
+pub const MAX_CLOCK_SKEW_S: u64 = 60
+
+@derive(std.Json)
+pub struct CapabilityScope {
+    pub machines: Vec<str>   // explicit enrolled machine aliases (e.g. ["raider"]); NEVER "*"
+    pub service: str         // "fs" | "compute" | "agent" | "cua" | "resource" | "admin_jea"
+    pub resources: Vec<str>  // canonical resource prefixes or exact JEA verbs
+    pub actions: Vec<str>    // explicit allowed verbs for `service`
+}
+
+@derive(std.Json)
+pub struct RootGrant {
+    pub grant_id: str
+    pub subject_actor: str
+    pub subject_fp: str      // 64-hex CNG SPKI SHA-256 of root subject
+    pub scopes: Vec<CapabilityScope>
+    pub issued_unix_s: u64
+    pub expires_unix_s: u64
+    pub max_depth: u32       // <= MAX_DELEGATION_DEPTH
+    pub revoked: bool
+}
+
+@derive(std.Json)
+pub struct OwnerPolicy {
+    pub version: u32
+    pub machine_id: str
+    pub mode: str            // PRODUCT_MODE_ATTENDED or PRODUCT_MODE_OWNER_MESH
+    pub policy_generation: u64
+    pub kill_switch: bool
+    pub owner_fp: str
+    pub root_grants: Vec<RootGrant>
+    pub revoked_grant_ids: Vec<str>
+    pub revoked_actors: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DelegatedLink {
+    pub grant_id: str
+    pub parent_grant_id: str
+    pub issuer_actor: str
+    pub issuer_pub_hex: str  // 65-byte uncompressed SEC1 P-256 pubkey (130 hex chars); SHA-256 == parent subject_fp
+    pub subject_actor: str
+    pub subject_fp: str      // 64-hex SPKI SHA-256 of delegated child actor
+    pub root_generation: u64
+    pub scopes: Vec<CapabilityScope>
+    pub issued_unix_s: u64
+    pub expires_unix_s: u64
+    pub remaining_depth: u32
+    pub sig_hex: str         // 64-byte raw ECDSA-P256 (r||s) hex over delegated_link_canonical_payload
+}
+
+@derive(std.Json)
+pub struct MeshRequest {
+    pub request_id: str
+    pub machine: str
+    pub service: str
+    pub resource: str
+    pub action: str
+    pub presenter_actor: str
+    pub presenter_fp: str
+    pub root_grant_id: str
+    pub chain: Vec<DelegatedLink>
+    pub desktop_locked: bool
+    pub protected_window: bool
+}
+
+@derive(std.Json)
+pub struct AuthDecision {
+    pub allowed: bool
+    pub code: str
+    pub detail: str
+    pub effective_depth: u32
+    pub policy_generation: u64
+}
+
+// Mirrors Remote Veins `Grant` (`F:/RemoteVeins/src/veins.blood`) for read-only cross-contract checks.
+// A Remote Veins placement/scheduler grant NEVER confers desktop/fs/admin access by itself.
+@derive(std.Json)
+pub struct VeinsAdvisoryGrant {
+    pub actor: str
+    pub node: str
+    pub agent: str
+    pub tool: str
+    pub generation: u64
+    pub expires_ms: u64
+}
+
+priv fn mesh_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_valid_id_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 64 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_service(svc: str) -> bool {
+    svc == "fs" || svc == "compute" || svc == "agent" || svc == "cua" || svc == "resource" || svc == "admin_jea"
+}
+
+priv fn is_valid_action_for_service(svc: str, act: str) -> bool {
+    if svc == "fs" {
+        return act == "list" || act == "stat" || act == "read" || act == "write" || act == "patch" || act == "digest" || act == "watch"
+    }
+    if svc == "compute" {
+        return act == "build" || act == "test" || act == "check" || act == "run_profile" || act == "cancel"
+    }
+    if svc == "agent" {
+        return act == "delegate" || act == "status" || act == "observe" || act == "cancel"
+    }
+    if svc == "cua" {
+        return act == "discover" || act == "observe" || act == "act" || act == "verify" || act == "lease"
+    }
+    if svc == "resource" {
+        return act == "sample" || act == "quota" || act == "health"
+    }
+    if svc == "admin_jea" {
+        return act == "invoke" || act == "status"
+    }
+    false
+}
+
+// Rejects forbidden arbitrary shell/admin verbs even if misconfigured in a JEA resource string.
+pub fn is_safe_jea_resource(res: str) -> bool {
+    let low = mesh_ascii_lower(res)
+    if !low.starts_with("jea:") || low.len() < 7 || low.len() > 64 { return false }
+    if low.contains("*") || low.contains("..") || low.contains(" ") || low.contains(";") || low.contains("|") || low.contains("&") {
+        return false
+    }
+    let verb = low[4..low.len()].clone()
+    if verb.contains("powershell") || verb.contains("pwsh") || verb.contains("cmd") || verb.contains("shell") ||
+       verb.contains("bash") || verb.contains("exec") || verb.contains("eval") || verb.contains("regedit") ||
+       verb.contains("net_user") || verb.contains("schtasks") || verb.contains("runas") {
+        return false
+    }
+    is_valid_id_token(verb)
+}
+
+// Hard-block sensitive credential, private key, and trust-store filenames across all FS/resource scopes.
+pub fn is_forbidden_secret_resource(raw: str) -> bool {
+    let low = mesh_ascii_lower(raw.replace("\\", "/"))
+    let parts = low.split("/")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() { continue }
+        if seg == ".env" || seg.starts_with(".env.") || seg == ".credentials.yaml" ||
+           seg == "credentials.yaml" || seg == "service.json" || seg == "auth.json" ||
+           seg == "key.pem" || seg.ends_with(".key") || seg.ends_with(".pfx") || seg.ends_with(".p12") ||
+           seg == "id_rsa" || seg == "id_ed25519" || seg == "trust.json" ||
+           seg == "policy.json" || seg == "mesh_policy.json" || seg == "sam" || seg == "ntds.dit" {
+            return true
+        }
+    }
+    false
+}
+
+// Canonicalize a path/resource and reject traversal, UNC escapes, NUL/control chars, and Windows ADS tricks.
+pub fn canonicalize_mesh_resource(svc: str, raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > 260 { return .None }
+    let b: [u8] = raw
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 32 || c == 127 || c == 63 || c == 42 || c == 34 || c == 60 || c == 62 || c == 124 {
+            return .None
+        }
+    }
+    if svc == "admin_jea" {
+        if !is_safe_jea_resource(raw) { return .None }
+        return .Some(mesh_ascii_lower(raw))
+    }
+    if svc == "cua" || svc == "agent" || svc == "resource" || svc == "compute" {
+        // Structured named resources: e.g. "window:Codex", "profile:blood-build", "harness:codex", "telemetry:capacity"
+        if raw.contains("..") || raw.starts_with("/") || raw.starts_with("\\") { return .None }
+        if raw.contains(":") && !raw.starts_with("window:") && !raw.starts_with("profile:") &&
+           !raw.starts_with("harness:") && !raw.starts_with("telemetry:") && !raw.starts_with("workspace:") {
+            // Allow Windows drive paths for compute workspaces too, checked below
+            let norm_w = raw.replace("\\", "/")
+            if norm_w.len() < 3 || norm_w.byte(1) != 58 || norm_w.byte(2) != 47 { return .None }
+        } else {
+            return .Some(raw.clone())
+        }
+    }
+    // Filesystem or drive-rooted workspace path canonicalization
+    let s = raw.replace("\\", "/")
+    // Reject UNC paths ("//server/share") and relative paths without drive prefix
+    if s.starts_with("//") || s.starts_with("/") { return .None }
+    if s.len() < 3 || s.byte(1) != 58 || s.byte(2) != 47 { return .None }
+    let drive = s.byte(0)
+    let is_alpha = (drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)
+    if !is_alpha { return .None }
+    let drive_low = if drive >= 65 && drive <= 90 { drive + 32 } else { drive }
+
+    let rest = s[3..s.len()].clone()
+    // Reject any second colon (Windows Alternate Data Stream like "file.txt:stream")
+    if rest.contains(":") { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_byte(drive_low)
+    out.push_byte(58)
+    out.push_byte(47)
+
+    let segs = rest.split("/")
+    let emitted: u64 = 0
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() { continue }
+        if seg == "." || seg == ".." { return .None }
+        // Reject Windows trailing dot/space filename normalization bypasses
+        let last_b = seg.byte(seg.len() - 1)
+        if last_b == 46 || last_b == 32 { return .None }
+        if emitted > 0 { out.push_byte(47) }
+        out.push_str(mesh_ascii_lower(seg))
+        emitted += 1
+    }
+    let canon = out.to_str() catch { std.Malformed { .. } => return .None }
+    if is_forbidden_secret_resource(canon) { return .None }
+    .Some(canon)
+}
+
+// Boundary-safe containment: child_res must equal parent_res OR lie strictly under parent_res + "/".
+// For `admin_jea`, exact match ONLY (never prefix inheritance).
+pub fn resource_is_confined(svc: str, parent_raw: str, child_raw: str) -> bool {
+    let .Some(p) = canonicalize_mesh_resource(svc, parent_raw) else { return false }
+    let .Some(c) = canonicalize_mesh_resource(svc, child_raw) else { return false }
+    if svc == "admin_jea" { return p == c }
+    if p == c { return true }
+    if p.ends_with("/") { return c.starts_with(p) }
+    c.starts_with("$p/")
+}
+
+// Validate a CapabilityScope structure (no wildcards in machines, valid service/actions/resources).
+pub fn scope_is_valid(sc: CapabilityScope) -> bool {
+    if !is_valid_service(sc.service) { return false }
+    if sc.machines.is_empty() || sc.machines.len() > 16 { return false }
+    if sc.resources.is_empty() || sc.resources.len() > 32 { return false }
+    if sc.actions.is_empty() || sc.actions.len() > 16 { return false }
+    for i in 0..sc.machines.len() {
+        let m = sc.machines[i]
+        if m == "*" || !is_valid_id_token(m) { return false }
+    }
+    for i in 0..sc.actions.len() {
+        if !is_valid_action_for_service(sc.service, sc.actions[i]) { return false }
+    }
+    for i in 0..sc.resources.len() {
+        if canonicalize_mesh_resource(sc.service, sc.resources[i]).is_none() { return false }
+    }
+    true
+}
+
+// Non-amplification check: every (machine, resource, action) tuple allowed by `child`
+// MUST be allowed by at least one scope in `parents`.
+pub fn scope_is_attenuated_from(parents: [CapabilityScope], child: CapabilityScope) -> bool {
+    if !scope_is_valid(child) { return false }
+    for mi in 0..child.machines.len() {
+        let cm = child.machines[mi]
+        for ri in 0..child.resources.len() {
+            let cr = child.resources[ri]
+            for ai in 0..child.actions.len() {
+                let ca = child.actions[ai]
+                let covered = false
+                for pi in 0..parents.len() {
+                    let ps = parents[pi]
+                    if ps.service != child.service { continue }
+                    if !ps.machines.contains(cm) { continue }
+                    if !ps.actions.contains(ca) { continue }
+                    for pri in 0..ps.resources.len() {
+                        if resource_is_confined(child.service, ps.resources[pri], cr) {
+                            covered = true
+                            break
+                        }
+                    }
+                    if covered { break }
+                }
+                if !covered { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn scopes_allow_request(scopes: [CapabilityScope], machine: str, service: str, resource: str, action: str) -> bool {
+    if !is_valid_service(service) || !is_valid_action_for_service(service, action) { return false }
+    if canonicalize_mesh_resource(service, resource).is_none() { return false }
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if sc.service != service { continue }
+        if !sc.machines.contains(machine) { continue }
+        if !sc.actions.contains(action) { continue }
+        for ri in 0..sc.resources.len() {
+            if resource_is_confined(service, sc.resources[ri], resource) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn delegated_link_canonical_payload(link: DelegatedLink) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("haemo-mesh-del-v1|${link.grant_id}|${link.parent_grant_id}|${link.issuer_actor}|${link.subject_actor}|${link.subject_fp}|${link.root_generation}|${link.issued_unix_s}|${link.expires_unix_s}|${link.remaining_depth}|")
+    for i in 0..link.scopes.len() {
+        let sc = link.scopes[i]
+        if i > 0 { b.push_byte(59) }
+        b.push_str("${sc.service}:")
+        for m in 0..sc.machines.len() { if m > 0 { b.push_byte(44) }; b.push_str(sc.machines[m]) }
+        b.push_byte(47)
+        for r in 0..sc.resources.len() { if r > 0 { b.push_byte(44) }; b.push_str(sc.resources[r]) }
+        b.push_byte(47)
+        for a in 0..sc.actions.len() { if a > 0 { b.push_byte(44) }; b.push_str(sc.actions[a]) }
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn hex_decode_mesh(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    if (b.len() % 2) != 0 { return .None }
+    let out = Vec.with_capacity<u8>(b.len() / 2)
+    let i: u64 = 0
+    while i < b.len() {
+        let h1 = b[i]
+        let h2 = b[i + 1]
+        let v1: u8 = if h1 >= 48 && h1 <= 57 { h1 - 48 }
+                     else if h1 >= 97 && h1 <= 102 { h1 - 87 }
+                     else if h1 >= 65 && h1 <= 70 { h1 - 55 }
+                     else { return .None }
+        let v2: u8 = if h2 >= 48 && h2 <= 57 { h2 - 48 }
+                     else if h2 >= 97 && h2 <= 102 { h2 - 87 }
+                     else if h2 >= 65 && h2 <= 70 { h2 - 55 }
+                     else { return .None }
+        out.push((v1 << 4) | v2)
+        i += 2
+    }
+    .Some(out)
+}
+
+// Sign a DelegatedLink using the issuer's OS-protected CNG ECDSA-P256 identity.
+pub fn sign_delegated_link(issuer_id_h: u64, link: DelegatedLink) -> Option<DelegatedLink> needs { WinShim } {
+    let out = link.clone()
+    let pub_buf = alloc_zero_bytes(128)
+    let pn = WinShim.identity_export_pub(issuer_id_h, mut pub_buf)
+    if pn != 65 { return .None }
+    out.issuer_pub_hex = hex_encode(pub_buf[0..65])
+    let canon = delegated_link_canonical_payload(out)
+    let sig_buf = alloc_zero_bytes(64)
+    let sn = WinShim.identity_sign(issuer_id_h, std.bytes.of_str(canon), mut sig_buf)
+    if sn != 64 { return .None }
+    out.sig_hex = hex_encode(sig_buf)
+    .Some(out)
+}
+
+priv fn deny_decision(code: str, detail: str, gen: u64) -> AuthDecision {
+    AuthDecision { allowed: false, code: code.clone(), detail: detail.clone(), effective_depth: 0, policy_generation: gen }
+}
+
+// Authoritative local host evaluation of a MeshRequest against the local OwnerPolicy.
+// Set `verify_crypto = true` in production / live CNG tests; `false` for pure structural unit tests.
+pub fn authorize_mesh_request(policy: OwnerPolicy, req: MeshRequest, now_s: u64, verify_crypto: bool) -> AuthDecision needs { WinDll, WinShim } {
+    // 1. Explicit product-mode separation: Attended Human Support NEVER accepts mesh delegation tokens!
+    if policy.mode != PRODUCT_MODE_OWNER_MESH {
+        return deny_decision("mode_mismatch", "target machine is not in owner_agent_mesh mode", policy.policy_generation)
+    }
+    // 2. Local emergency kill switch (fail closed immediately!)
+    if policy.kill_switch {
+        return deny_decision("kill_switch_active", "local owner kill switch is active", policy.policy_generation)
+    }
+    // 3. Target machine binding
+    if req.machine != policy.machine_id || !is_valid_id_token(req.machine) {
+        return deny_decision("machine_mismatch", "request target machine does not match local machine", policy.policy_generation)
+    }
+    // 4. OS security boundary hard checks (NEVER bypass secure desktop / protected windows / secret files!)
+    if req.service == "cua" {
+        if req.desktop_locked {
+            return deny_decision("desktop_locked", "locked or secure desktop fails closed", policy.policy_generation)
+        }
+        if req.protected_window {
+            return deny_decision("protected_window", "protected window excluded from capture/control", policy.policy_generation)
+        }
+    }
+    if req.service == "fs" && is_forbidden_secret_resource(req.resource) {
+        return deny_decision("secret_path_blocked", "credential/key/policy files are unconditionally blocked", policy.policy_generation)
+    }
+    if req.service == "admin_jea" && !is_safe_jea_resource(req.resource) {
+        return deny_decision("unsafe_jea_verb", "only fixed non-shell JEA verbs are permitted", policy.policy_generation)
+    }
+    if canonicalize_mesh_resource(req.service, req.resource).is_none() {
+        return deny_decision("invalid_resource", "resource failed canonical path/confinement check", policy.policy_generation)
+    }
+    if !is_valid_service(req.service) || !is_valid_action_for_service(req.service, req.action) {
+        return deny_decision("invalid_action", "unknown service or action", policy.policy_generation)
+    }
+
+    // 5. Locate authoritative local RootGrant
+    let found_root = false
+    let root_idx: u64 = 0
+    for i in 0..policy.root_grants.len() {
+        if policy.root_grants[i].grant_id == req.root_grant_id {
+            found_root = true
+            root_idx = i
+            break
+        }
+    }
+    if !found_root {
+        return deny_decision("unknown_root_grant", "root grant not found in local owner policy", policy.policy_generation)
+    }
+    let root = policy.root_grants[root_idx]
+    if root.revoked || policy.revoked_grant_ids.contains(root.grant_id) || policy.revoked_actors.contains(root.subject_actor) {
+        return deny_decision("revoked", "root grant or subject actor has been revoked", policy.policy_generation)
+    }
+    if root.max_depth > MAX_DELEGATION_DEPTH {
+        return deny_decision("invalid_root_depth", "root max_depth exceeds bound", policy.policy_generation)
+    }
+    if now_s >= root.expires_unix_s || root.issued_unix_s > now_s + MAX_CLOCK_SKEW_S {
+        return deny_decision("root_expired", "root grant expired or not yet valid", policy.policy_generation)
+    }
+    for i in 0..root.scopes.len() {
+        if !scope_is_valid(root.scopes[i]) {
+            return deny_decision("invalid_root_scope", "root policy contains invalid scope", policy.policy_generation)
+        }
+    }
+
+    // 6. Walk and verify every hop in the non-amplifying delegation chain
+    if req.chain.len() > MAX_DELEGATION_DEPTH.to_u64() {
+        return deny_decision("depth_exceeded", "delegation chain exceeds maximum depth", policy.policy_generation)
+    }
+    let seen_grants: Vec<str> = [root.grant_id.clone()]
+    let seen_actors: Vec<str> = [root.subject_actor.clone()]
+
+    let cur_grant_id = root.grant_id.clone()
+    let cur_actor = root.subject_actor.clone()
+    let cur_fp = root.subject_fp.clone()
+    let cur_expires = root.expires_unix_s
+    let cur_depth = root.max_depth
+    let cur_scopes = root.scopes.clone()
+
+    for hop in 0..req.chain.len() {
+        let link = req.chain[hop]
+        if link.parent_grant_id != cur_grant_id {
+            return deny_decision("broken_chain", "parent_grant_id mismatch", policy.policy_generation)
+        }
+        if link.issuer_actor != cur_actor {
+            return deny_decision("issuer_mismatch", "link issuer does not match parent subject", policy.policy_generation)
+        }
+        if link.root_generation != policy.policy_generation {
+            return deny_decision("stale_generation", "delegation generation does not match local policy", policy.policy_generation)
+        }
+        if policy.revoked_grant_ids.contains(link.grant_id) || policy.revoked_actors.contains(link.subject_actor) {
+            return deny_decision("revoked", "delegated grant or actor has been revoked", policy.policy_generation)
+        }
+        // Cycle detection (duplicate grant_id or actor in chain)
+        if seen_grants.contains(link.grant_id) || seen_actors.contains(link.subject_actor) {
+            return deny_decision("cycle_detected", "delegation cycle rejected", policy.policy_generation)
+        }
+        // Monotonic depth attenuation: child MUST strictly decrease remaining_depth!
+        if cur_depth == 0 || link.remaining_depth >= cur_depth {
+            return deny_decision("depth_amplification", "child remaining_depth must strictly decrease", policy.policy_generation)
+        }
+        // Monotonic time attenuation: child CANNOT extend expiry past parent!
+        if now_s >= link.expires_unix_s || link.issued_unix_s > now_s + MAX_CLOCK_SKEW_S || link.expires_unix_s > cur_expires {
+            return deny_decision("ttl_amplification_or_expired", "delegated link expired or exceeds parent TTL", policy.policy_generation)
+        }
+        // Cryptographic CNG ECDSA-P256 chain binding check (when verify_crypto=true)
+        if verify_crypto {
+            let .Some(pub_b) = hex_decode_mesh(link.issuer_pub_hex) else {
+                return deny_decision("bad_pubkey", "invalid issuer public key hex", policy.policy_generation)
+            }
+            if pub_b.len() != 65 { return deny_decision("bad_pubkey", "expected 65-byte SEC1 P-256 pubkey", policy.policy_generation) }
+            if sha256_hex_win(pub_b) != cur_fp {
+                return deny_decision("issuer_key_mismatch", "issuer public key does not hash to parent subject_fp", policy.policy_generation)
+            }
+            let .Some(sig_b) = hex_decode_mesh(link.sig_hex) else {
+                return deny_decision("bad_signature", "invalid signature hex", policy.policy_generation)
+            }
+            if sig_b.len() != 64 { return deny_decision("bad_signature", "expected 64-byte ECDSA signature", policy.policy_generation) }
+            let canon = delegated_link_canonical_payload(link)
+            if WinShim.verify_ecdsa_pub(pub_b, std.bytes.of_str(canon), sig_b) != 1 {
+                return deny_decision("invalid_signature", "ECDSA-P256 delegation signature failed verification", policy.policy_generation)
+            }
+        }
+        // Strict scope attenuation: every child scope MUST be a strict subset of current parent scopes!
+        if link.scopes.is_empty() {
+            return deny_decision("empty_scope", "delegated link must carry at least one scope", policy.policy_generation)
+        }
+        for si in 0..link.scopes.len() {
+            if !scope_is_attenuated_from(cur_scopes, link.scopes[si]) {
+                return deny_decision("scope_amplification", "delegated scope exceeds parent authority", policy.policy_generation)
+            }
+        }
+
+        seen_grants.push(link.grant_id.clone())
+        seen_actors.push(link.subject_actor.clone())
+        cur_grant_id = link.grant_id.clone()
+        cur_actor = link.subject_actor.clone()
+        cur_fp = link.subject_fp.clone()
+        cur_expires = link.expires_unix_s
+        cur_depth = link.remaining_depth
+        cur_scopes = link.scopes.clone()
+    }
+
+    // 7. Presenter identity binding: mTLS/session caller MUST match leaf subject!
+    if req.presenter_actor != cur_actor || req.presenter_fp != cur_fp {
+        return deny_decision("presenter_mismatch", "authenticated presenter does not match leaf grant subject", policy.policy_generation)
+    }
+
+    // 8. Final leaf capability check for the requested (machine, service, resource, action)
+    if !scopes_allow_request(cur_scopes, req.machine, req.service, req.resource, req.action) {
+        return deny_decision("scope_denied", "requested machine/service/resource/action not covered by grant", policy.policy_generation)
+    }
+
+    AuthDecision {
+        allowed: true,
+        code: "allow",
+        detail: "authorized",
+        effective_depth: req.chain.len().to_u32(),
+        policy_generation: policy.policy_generation
+    }
+}
+
+// Local owner revocation & recovery operations (immediate effect, zero restart needed)
+pub fn owner_policy_revoke_grant(mut policy: OwnerPolicy, grant_id: str) {
+    if !policy.revoked_grant_ids.contains(grant_id) {
+        policy.revoked_grant_ids.push(grant_id.clone())
+    }
+    for i in 0..policy.root_grants.len() {
+        if policy.root_grants[i].grant_id == grant_id {
+            policy.root_grants[i].revoked = true
+        }
+    }
+}
+
+pub fn owner_policy_revoke_actor(mut policy: OwnerPolicy, actor: str) {
+    if !policy.revoked_actors.contains(actor) {
+        policy.revoked_actors.push(actor.clone())
+    }
+}
+
+pub fn owner_policy_bump_generation(mut policy: OwnerPolicy) {
+    policy.policy_generation += 1
+}
+
+// Remote Veins advisory compatibility check:
+// Verifies a Remote Veins placement grant aligns on node, generation, and expiry — while NEVER
+// substituting for a local Haemo OwnerPolicy authorization decision.
+pub fn veins_advisory_matches_policy(policy: OwnerPolicy, vg: VeinsAdvisoryGrant, now_s: u64) -> bool {
+    let now_ms = now_s * 1000
+    vg.node == policy.machine_id && vg.generation == policy.policy_generation && now_ms < vg.expires_ms
+}
+
+// Credential-free JSONL audit line (records request_id, actor, root_grant, depth, service, action, decision, code)
+pub fn mesh_audit_entry_json(policy: OwnerPolicy, req: MeshRequest, dec: AuthDecision, now_s: u64) -> str {
+    let res_tag = if is_forbidden_secret_resource(req.resource) { "[REDACTED_PATH]" } else { json_escape_str(req.resource) }
+    "{\"ts\":$now_s,\"machine\":\"${json_escape_str(policy.machine_id)}\",\"gen\":${policy.policy_generation},\"req\":\"${json_escape_str(req.request_id)}\",\"actor\":\"${json_escape_str(req.presenter_actor)}\",\"root\":\"${json_escape_str(req.root_grant_id)}\",\"depth\":${req.chain.len()},\"svc\":\"${json_escape_str(req.service)}\",\"act\":\"${json_escape_str(req.action)}\",\"res\":\"$res_tag\",\"allow\":${dec.allowed},\"code\":\"${json_escape_str(dec.code)}\"}"
+}

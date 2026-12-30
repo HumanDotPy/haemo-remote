@@ -71,6 +71,9 @@ Package {
             // Minimal unavoidable C shims: Schannel TLS 1.3 structs, DXGI/UIA COM vtables, Win32 WNDPROC pumps
             "haemo_identity_create",
             "haemo_identity_fingerprint",
+            "haemo_identity_export_pub",
+            "haemo_identity_sign",
+            "haemo_verify_ecdsa_pub",
             "haemo_identity_destroy",
             "haemo_tls_accept",
             "haemo_tls_connect",

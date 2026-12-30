@@ -172,6 +172,9 @@ pub shareable extern service WinDll {
 pub shareable extern service WinShim {
     fn identity_create(label: [u8], persisted: i32) -> u64 = "haemo_identity_create";
     fn identity_fp(id: u64, mut out_hex: [u8]) -> i32 = "haemo_identity_fingerprint";
+    fn identity_export_pub(id: u64, mut out_pub: [u8]) -> i32 = "haemo_identity_export_pub";
+    fn identity_sign(id: u64, msg: [u8], mut out_sig: [u8]) -> i32 = "haemo_identity_sign";
+    fn verify_ecdsa_pub(pub_key: [u8], msg: [u8], sig: [u8]) -> i32 = "haemo_verify_ecdsa_pub";
     fn identity_destroy(id: u64) = "haemo_identity_destroy";
     fn tls_accept(sock: u64, id: u64, timeout_ms: u32) -> u64 = "haemo_tls_accept";
     fn tls_connect(sock: u64, id: u64, timeout_ms: u32) -> u64 = "haemo_tls_connect";
