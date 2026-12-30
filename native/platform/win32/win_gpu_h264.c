@@ -47,6 +47,8 @@ typedef struct HaemoGpuH264 {
     uint32_t                       w, h, fps;
     uint64_t                       frame_idx;
     char                           encoder_name[128];
+    uint8_t                        sps_pps[512];
+    size_t                         sps_pps_len;
 } HaemoGpuH264;
 
 static int mft_prio(IMFActivate *act, char name_out[128]) {
@@ -369,5 +371,208 @@ void haemo_gpu_h264_close(uint64_t h) {
     if (g->ctx) ID3D11DeviceContext_Release(g->ctx);
     if (g->dev) ID3D11Device_Release(g->dev);
     free(g);
+    MFShutdown();
+}
+
+// ---------- Windows Media Foundation H.264 Decoder MFT (Annex-B -> BGRA for Viewer) ----------
+
+static inline uint8_t clamp_u8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+// Fast integer BT.601 studio-swing NV12 -> BGRA conversion
+static void nv12_to_bgra(const uint8_t *nv12, uint32_t stride, uint32_t w, uint32_t h, uint8_t *bgra) {
+    const uint8_t *y_plane = nv12;
+    const uint8_t *uv_plane = nv12 + (size_t)stride * (size_t)h;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *yp = y_plane + (size_t)y * (size_t)stride;
+        const uint8_t *uvp = uv_plane + (size_t)(y >> 1) * (size_t)stride;
+        uint8_t *dst = bgra + (size_t)y * (size_t)w * 4u;
+        for (uint32_t x = 0; x < w; x++) {
+            int c = (int)yp[x] - 16;
+            int d = (int)uvp[(x & ~1u)] - 128;
+            int e = (int)uvp[(x & ~1u) + 1u] - 128;
+            int c298 = 298 * c;
+            dst[x * 4 + 0] = clamp_u8((c298 + 516 * d + 128) >> 8);             // B
+            dst[x * 4 + 1] = clamp_u8((c298 - 100 * d - 208 * e + 128) >> 8);   // G
+            dst[x * 4 + 2] = clamp_u8((c298 + 409 * e + 128) >> 8);             // R
+            dst[x * 4 + 3] = 255;
+        }
+    }
+}
+
+typedef struct HaemoH264Dec {
+    IMFTransform *mft;
+    uint32_t      w, h, stride;
+    uint64_t      frame_idx;
+    int           provides_samp;
+    DWORD         out_buf_min;
+} HaemoH264Dec;
+
+static int dec_set_nv12_output(HaemoH264Dec *d) {
+    for (DWORD idx = 0; idx < 32; idx++) {
+        IMFMediaType *mt = NULL;
+        if (FAILED(IMFTransform_GetOutputAvailableType(d->mft, 0, idx, &mt)) || !mt) break;
+        GUID sub;
+        if (SUCCEEDED(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &sub)) &&
+            IsEqualGUID(&sub, &MFVideoFormat_NV12)) {
+            HRESULT hr = IMFTransform_SetOutputType(d->mft, 0, mt, 0);
+            if (SUCCEEDED(hr)) {
+                UINT64 fsz = 0;
+                if (SUCCEEDED(IMFMediaType_GetUINT64(mt, &MF_MT_FRAME_SIZE, &fsz))) {
+                    d->w = (uint32_t)(fsz >> 32);
+                    d->h = (uint32_t)(fsz & 0xFFFFFFFFu);
+                }
+                UINT32 st = 0;
+                if (SUCCEEDED(IMFMediaType_GetUINT32(mt, &MF_MT_DEFAULT_STRIDE, &st)) && st >= d->w) {
+                    d->stride = st;
+                } else {
+                    d->stride = d->w;
+                }
+                MFT_OUTPUT_STREAM_INFO osi; memset(&osi, 0, sizeof(osi));
+                IMFTransform_GetOutputStreamInfo(d->mft, 0, &osi);
+                d->provides_samp = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+                d->out_buf_min = osi.cbSize > (d->stride * d->h * 3u / 2u) ? osi.cbSize : (d->stride * d->h * 3u / 2u);
+                IMFMediaType_Release(mt);
+                return 1;
+            }
+        }
+        IMFMediaType_Release(mt);
+    }
+    return 0;
+}
+
+uint64_t haemo_h264_dec_open(uint32_t w, uint32_t h) {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return 0;
+
+    MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate **acts = NULL; UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                           MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                           &inInfo, NULL, &acts, &count);
+    if (FAILED(hr) || !acts || count == 0) return 0;
+
+    IMFTransform *mft = NULL;
+    for (UINT32 i = 0; i < count; i++) {
+        if (SUCCEEDED(IMFActivate_ActivateObject(acts[i], &IID_IMFTransform, (void **)&mft)) && mft) break;
+    }
+    for (UINT32 i = 0; i < count; i++) IMFActivate_Release(acts[i]);
+    CoTaskMemFree(acts);
+    if (!mft) return 0;
+
+    IMFAttributes *attrs = NULL;
+    if (SUCCEEDED(IMFTransform_GetAttributes(mft, &attrs)) && attrs) {
+        IMFAttributes_SetUINT32(attrs, &CODECAPI_AVLowLatencyMode, 1);
+        IMFAttributes_Release(attrs);
+    }
+    ICodecAPI *dcapi = NULL;
+    if (SUCCEEDED(IMFTransform_QueryInterface(mft, &IID_ICodecAPI, (void **)&dcapi)) && dcapi) {
+        VARIANT v; v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+        ICodecAPI_SetValue(dcapi, &CODECAPI_AVLowLatencyMode, &v);
+        ICodecAPI_Release(dcapi);
+    }
+
+    IMFMediaType *inT = NULL; MFCreateMediaType(&inT);
+    IMFMediaType_SetGUID(inT, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(inT, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+    IMFMediaType_SetUINT64(inT, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | h);
+    hr = IMFTransform_SetInputType(mft, 0, inT, 0);
+    IMFMediaType_Release(inT);
+    if (FAILED(hr)) { IMFTransform_Release(mft); return 0; }
+
+    HaemoH264Dec *d = (HaemoH264Dec *)calloc(1, sizeof(HaemoH264Dec));
+    d->mft = mft; d->w = w; d->h = h; d->stride = w;
+    if (!dec_set_nv12_output(d)) { IMFTransform_Release(mft); free(d); return 0; }
+    IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    return (uint64_t)(uintptr_t)d;
+}
+
+// Decode Annex-B H.264 access unit into BGRA buffer. Returns >0 (BGRA byte count) on frame output, 0 if buffering, <0 on error.
+int32_t haemo_h264_dec_decode(uint64_t h_u64, const uint8_t *nal, size_t nal_len,
+                              uint8_t *out_bgra, size_t out_cap, int32_t *out_wh2, size_t wh_len) {
+    HaemoH264Dec *d = (HaemoH264Dec *)(uintptr_t)h_u64;
+    if (!d || !nal || nal_len == 0 || !out_bgra || !out_wh2 || wh_len < 2) return -1;
+
+    IMFSample *in_s = NULL; IMFMediaBuffer *in_mb = NULL;
+    if (FAILED(MFCreateMemoryBuffer((DWORD)nal_len, &in_mb))) return -2;
+    BYTE *p = NULL;
+    if (SUCCEEDED(IMFMediaBuffer_Lock(in_mb, &p, NULL, NULL)) && p) {
+        memcpy(p, nal, nal_len);
+        IMFMediaBuffer_Unlock(in_mb);
+        IMFMediaBuffer_SetCurrentLength(in_mb, (DWORD)nal_len);
+    }
+    MFCreateSample(&in_s);
+    IMFSample_AddBuffer(in_s, in_mb);
+    IMFMediaBuffer_Release(in_mb);
+    IMFSample_SetSampleTime(in_s, (LONGLONG)d->frame_idx * 166666LL);
+    IMFSample_SetSampleDuration(in_s, 166666LL);
+    if (d->frame_idx == 0) {
+        IMFSample_SetUINT32(in_s, &MFSampleExtension_CleanPoint, 1);
+        IMFSample_SetUINT32(in_s, &MFSampleExtension_Discontinuity, 1);
+    }
+    d->frame_idx++;
+
+    HRESULT hr = IMFTransform_ProcessInput(d->mft, 0, in_s, 0);
+    IMFSample_Release(in_s);
+    if (FAILED(hr)) return -3;
+
+    for (int tries = 0; tries < 4; tries++) {
+        MFT_OUTPUT_DATA_BUFFER odb; memset(&odb, 0, sizeof(odb));
+        if (!d->provides_samp) {
+            IMFSample *os = NULL; IMFMediaBuffer *ob = NULL;
+            MFCreateSample(&os); MFCreateMemoryBuffer(d->out_buf_min, &ob);
+            IMFSample_AddBuffer(os, ob); IMFMediaBuffer_Release(ob);
+            odb.pSample = os;
+        }
+        DWORD status = 0;
+        hr = IMFTransform_ProcessOutput(d->mft, 0, 1, &odb, &status);
+        if (odb.pEvents) IMFCollection_Release(odb.pEvents);
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (odb.pSample) IMFSample_Release(odb.pSample);
+            if (!dec_set_nv12_output(d)) return -4;
+            continue;
+        }
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            if (odb.pSample) IMFSample_Release(odb.pSample);
+            return 0;
+        }
+        if (FAILED(hr) || !odb.pSample) {
+            if (odb.pSample) IMFSample_Release(odb.pSample);
+            return -5;
+        }
+
+        IMFMediaBuffer *omb = NULL;
+        int32_t ret = -6;
+        if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(odb.pSample, &omb)) && omb) {
+            BYTE *nv12 = NULL; DWORD cur_len = 0;
+            if (SUCCEEDED(IMFMediaBuffer_Lock(omb, &nv12, NULL, &cur_len)) && nv12) {
+                size_t need_nv12 = (size_t)d->stride * (size_t)d->h * 3u / 2u;
+                size_t need_bgra = (size_t)d->w * (size_t)d->h * 4u;
+                if (cur_len >= need_nv12 && out_cap >= need_bgra) {
+                    nv12_to_bgra(nv12, d->stride, d->w, d->h, out_bgra);
+                    out_wh2[0] = (int32_t)d->w;
+                    out_wh2[1] = (int32_t)d->h;
+                    ret = (int32_t)need_bgra;
+                }
+                IMFMediaBuffer_Unlock(omb);
+            }
+            IMFMediaBuffer_Release(omb);
+        }
+        IMFSample_Release(odb.pSample);
+        return ret;
+    }
+    return 0;
+}
+
+void haemo_h264_dec_close(uint64_t h_u64) {
+    HaemoH264Dec *d = (HaemoH264Dec *)(uintptr_t)h_u64;
+    if (!d) return;
+    if (d->mft) {
+        IMFTransform_ProcessMessage(d->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        IMFTransform_Release(d->mft);
+    }
+    free(d);
     MFShutdown();
 }

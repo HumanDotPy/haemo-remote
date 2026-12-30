@@ -31,12 +31,13 @@ Built with `blood 0.0.22` into C: scratch (`--db C:/Users/WillR/AppData/Local/Ha
 | Post-stream idle CPU / RAM (2s) | **0.0% CPU / 62.2 MiB private / 60.0 MiB WS** | After multi-frame 1440p/1080p + GPU MFT benchmarks |
 | Irreducible capture: GDI `BitBlt` (2560×1440) | **35.61 ms med / 39.80 ms p95** | CPU-bound fallback baseline |
 | Irreducible capture: DXGI 1.2 (2560×1440) | **5.72 ms first / 1.94 ms poll med (4.53 ms p95)** | 6.2× faster than GDI; 26/30 zero-copy static skips |
-| **GPU Zero-Copy `DXGI→NV12→H.264` (2560×1440 NVENC)** | **init 468 ms / IDR 8.29 ms (126.7 KiB) / P-frame 8.53 ms med (163 B avg)** | `NVIDIA H.264 Encoder MFT` (116× vs raw 1440p); 16/30 static skips; adapted from MIT BloodDesk |
-| HRM1 1080p Keyframe Q0 (lossless, zero-div) | **5.14 ms enc / 5.40 ms dec / 301.7 KiB** | SSIM = **1.0000** (27.5× vs 8.29 MiB raw) |
-| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect + SIMD diff) | **0.185 ms enc / 0.159 ms dec / 24.6 KiB** | **0.344 ms** total enc+dec; 56 dirty tiles; SSIM = **1.0000** |
-| HRM1 1080p Static Skip (0% dirty, SIMD `std.slice.eq`) | **< 1 µs DXGI-skip / 0.608 ms sw-diff / 32 B wire** | 6.9× faster pure Blood software diff via LLVM SIMD `memcmp` |
-| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 2.53 ms enc, 1.64 ms dec (SSIM 1.0) / Q2: 2.86 ms (SSIM 0.9998)** | 73.6 KiB wire |
-| Pure Blood PNG Snapshot (`640×360`, `std.compress.deflate`) | **1.28 ms / 4,031 B** | **171× smaller** & **3.5× faster** than stored deflate |
+| **GPU Zero-Copy `DXGI→NV12→H.264` (2560×1440 NVENC)** | **init 384 ms / IDR 6.29 ms (99.4 KiB) / P-frame 11.6 ms med (155 B avg)** | `NVIDIA H.264 Encoder MFT` (148× vs 14.75 MiB raw); adapted from MIT BloodDesk |
+| **MF H.264 Decode (2560×1440 → 14.75 MiB BGRA)** | **IDR 41.6 ms / P-frame 19.4 ms** | Includes scalar CPU NV12→BGRA blit (next optimization: GPU NV12→BGRA) |
+| HRM1 1080p Keyframe Q0 (lossless, zero-div) | **5.11 ms enc / 5.31 ms dec / 301.7 KiB** | SSIM = **1.0000** (27.5× vs 8.29 MiB raw) |
+| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect + SIMD diff) | **0.195 ms enc / 0.153 ms dec / 24.6 KiB** | **0.348 ms** total enc+dec; 56 dirty tiles; SSIM = **1.0000** |
+| HRM1 1080p Static Skip (0% dirty, SIMD `std.slice.eq`) | **< 1 µs DXGI-skip / 0.552 ms sw-diff / 32 B wire** | 7.6× faster pure Blood software diff via LLVM SIMD `memcmp` |
+| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 2.20 ms enc, 1.43 ms dec (SSIM 1.0) / Q2: 2.69 ms (SSIM 0.9998)** | 73.6 KiB wire |
+| Pure Blood PNG Snapshot (`640×360`, `std.compress.deflate`) | **1.22 ms / 4,031 B** | **171× smaller** & **3.7× faster** than stored deflate |
 | Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 105 µs med / mTLS 1.3: 79 µs med (101 µs p95)** | Coalesced single-record TLS + `TCP_NODELAY` |
 | Schannel mTLS 1.3 handshake / throughput | **38.7 ms handshake / 481 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG, stable SPKI SHA-256) |
 | Full loopback reconnect (mTLS + hello + keyframe) | **35.8 ms** | Fresh auth + keyframe; stuck keys flushed |
@@ -53,6 +54,10 @@ Separate from `haemo.exe` so failed Haemo updates cannot break recovery:
 - **Health gate & automatic rollback**: Stages into `runner-state/staging/`, runs bounded `catalog` + `validate` smoke tests, backs up current binary to `last-good/`, restarts only its own child `HANDLE`, probes liveness + port `7443`, and automatically rolls back to SHA-256-verified `last-good/` on crash — preserving existing `trust.json` untouched.
 - **Remote Veins alignment**: Signed manifest fields `(publisher, channel, sequence, version, expires_unix_s, size, sha256, pub_key_hex, sig_hex)` and quarantined atomic staging match Remote Veins' dependency manifest & stash discipline without requiring Remote Veins today.
 - **Local verification (`haemo-runner.exe selftest`)**: `8/8` passing (signed deploy + live child health, untrusted peer rejection, tampered signature rejection, downgrade rejection, corrupted SHA-256 rejection, smoke-check block, post-start crash automatic rollback to `seq=1`, and `trust.json` preservation).
+- **Live two-machine verification (`zerorequiem → raider:7444`, Tailscale mTLS 1.3)**:
+  - Signed OTA deploy `seq=1` (`0.1.0-alpha.2`): succeeded in **705 ms** (`child_alive=true`, `1.51 ms` median Tailscale control RTT, `29.7 ms` cold mTLS 1.3 handshake).
+  - Live automatic rollback (`seq=2` with `SO_EXCLUSIVEADDRUSE` detecting a pre-runner orphan process on port `7443`): detected `health_failed` and rolled back cleanly to SHA-256-verified `seq=1` in **929 ms** with zero human intervention.
+- **Exhaustive security model check (`native/src/verify_tests.blood`)**: BFS over all reachable states of Haemo's v1 session/consent/scope/dedup/TTL/revocation/banner machine verified 6 mandatory invariants with zero violations.
 
 ## Live Two-Machine Tailscale Baselines (`zerorequiem` → `raider` @ `100.74.187.46:7443`, N=30)
 

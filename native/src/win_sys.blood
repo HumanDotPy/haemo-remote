@@ -197,6 +197,9 @@ pub shareable extern service WinShim {
     fn gpu_h264_name(h: u64, mut out: [u8]) -> i32 = "haemo_gpu_h264_name";
     fn gpu_h264_capture_encode(h: u64, timeout_ms: u32, force_idr: i32, mut out_nal: [u8]) -> i32 = "haemo_gpu_h264_capture_encode";
     fn gpu_h264_close(h: u64) = "haemo_gpu_h264_close";
+    fn h264_dec_open(w: u32, h: u32) -> u64 = "haemo_h264_dec_open";
+    fn h264_dec_decode(h: u64, nal: [u8], mut out_bgra: [u8], mut out_wh2: [i32]) -> i32 = "haemo_h264_dec_decode";
+    fn h264_dec_close(h: u64) = "haemo_h264_dec_close";
 
     fn synth_open() -> u64 = "haemo_synth_target_open";
     fn synth_hwnd(h: u64) -> u64 = "haemo_synth_target_hwnd";
@@ -306,7 +309,8 @@ pub fn tcp_listen_ipv4(ip: str, port: u16) -> (u64, u16) needs { WinDll } {
     let s = WinDll.sock_create(2, 1, 6) // AF_INET, SOCK_STREAM, IPPROTO_TCP
     if s == 0 || s == std.u64.MAX { return (0, 0) }
     let one: Vec<i32> = [1]
-    let _ = WinDll.sock_setopt_i32(s, 0xFFFF, 0x0004, one, 4) // SO_REUSEADDR
+    // SO_EXCLUSIVEADDRUSE (-5) prevents Windows port-sharing / hijacking by stale or rogue processes!
+    let _ = WinDll.sock_setopt_i32(s, 0xFFFF, -5, one, 4)
     let addr = WinSockAddrIn {
         sin_family: 2,
         sin_port: htons_u16(port),

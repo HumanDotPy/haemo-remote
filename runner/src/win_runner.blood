@@ -217,7 +217,8 @@ pub fn tcp_listen_safe(ip: str, port: u16) -> (u64, u16) needs { WinDll } {
     let s = WinDll.sock_create(2, 1, 6)
     if s == 0 || s == std.u64.MAX { return (0, 0) }
     let one: Vec<i32> = [1]
-    let _ = WinDll.sock_setopt_i32(s, 0xFFFF, 0x0004, one, 4)
+    // SO_EXCLUSIVEADDRUSE (-5) prevents Windows port-sharing / hijacking!
+    let _ = WinDll.sock_setopt_i32(s, 0xFFFF, -5, one, 4)
     let addr = SockAddrIn { sin_family: 2, sin_port: htons_u16(port), sin_addr: nbo, sin_zero: 0 }
     if WinDll.sock_bind(s, addr, 16) != 0 { let _ = WinDll.sock_close(s); return (0, 0) }
     if WinDll.sock_listen(s, 8) != 0 { let _ = WinDll.sock_close(s); return (0, 0) }

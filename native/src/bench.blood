@@ -159,10 +159,16 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
             let t_idr0 = std.perf.now_ns()
             let idr_len = WinShim.gpu_h264_capture_encode(gpu_h, 200, 1, mut nal_buf)
             let t_idr1 = std.perf.now_ns()
+            // Save IDR bytes before P-frame loop overwrites nal_buf!
+            let idr_copy = Vec.with_capacity<u8>(if idr_len > 0 { idr_len.to_u64() } else { 0 })
+            if idr_len > 0 {
+                for bi in 0..idr_len.to_u64() { idr_copy.push(nal_buf[bi]) }
+            }
             let gpu_p_samples = Vec.with_capacity<u64>(n)
             let gpu_bytes_sum: u64 = 0
             let gpu_encoded: u64 = 0
             let gpu_skips: u64 = 0
+            let last_p_copy: Vec<u8> = []
             for _ in 0..n {
                 let t0 = std.perf.now_ns()
                 let blen = WinShim.gpu_h264_capture_encode(gpu_h, 16, 0, mut nal_buf)
@@ -171,6 +177,9 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
                     gpu_p_samples.push(t1 - t0)
                     gpu_bytes_sum += blen.to_u64()
                     gpu_encoded += 1
+                    if last_p_copy.len() == 0 {
+                        for bi in 0..blen.to_u64() { last_p_copy.push(nal_buf[bi]) }
+                    }
                 } else if blen == 0 {
                     gpu_skips += 1
                 }
@@ -179,6 +188,27 @@ pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.T
             let avg_p_b = if gpu_encoded > 0 { gpu_bytes_sum / gpu_encoded } else { 0 }
             out.push_str("  GPU Zero-Copy DXGI->NV12->H.264 ($enc_name): init=${(t_ginit1 - t_ginit0) / 1000} us, IDR=${(t_idr1 - t_idr0) / 1000} us (${idr_len} B)\n")
             out.push_str("  GPU H.264 P-frame (16ms poll): encoded=$gpu_encoded (med=${pct_us(gpu_p_samples, 50)} us, avg=${avg_p_b} B), static_skips=$gpu_skips\n")
+            // Benchmark MF H.264 Decoder MFT on the saved IDR (+ P-frame)!
+            if idr_copy.len() > 0 && mons.len() > 0 {
+                let dec_h = WinShim.h264_dec_open(mons[0].width.to_u32(), mons[0].height.to_u32())
+                if dec_h != 0 {
+                    let dec_bgra = alloc_zero_bytes(mons[0].width.to_u64() * mons[0].height.to_u64() * 4)
+                    let wh2: Vec<i32> = [0, 0]
+                    let td0 = std.perf.now_ns()
+                    let drc = WinShim.h264_dec_decode(dec_h, idr_copy, mut dec_bgra, mut wh2)
+                    let td1 = std.perf.now_ns()
+                    let p_us: u64 = 0
+                    let prc: i32 = 0
+                    if last_p_copy.len() > 0 {
+                        let tp0 = std.perf.now_ns()
+                        prc = WinShim.h264_dec_decode(dec_h, last_p_copy, mut dec_bgra, mut wh2)
+                        let tp1 = std.perf.now_ns()
+                        p_us = (tp1 - tp0) / 1000
+                    }
+                    out.push_str("  MF H.264 Decode (${wh2[0]}x${wh2[1]}): IDR=${(td1 - td0) / 1000} us (out=$drc B), P-frame=$p_us us (out=$prc B)\n")
+                    WinShim.h264_dec_close(dec_h)
+                }
+            }
             WinShim.gpu_h264_close(gpu_h)
         } else {
             out.push_str("  GPU Zero-Copy DXGI->NV12->H.264: unavailable on current adapter\n")

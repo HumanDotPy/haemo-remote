@@ -98,6 +98,10 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
 
         let dxgi: u64 = 0
         let dxgi_mon: i32 = -1
+        let gpu_h264: u64 = 0
+        let gpu_h264_mon: i32 = -1
+        let h264_nal: Vec<u8> = []
+        let h264_need_idr = true
         let prev_bgra: Vec<u8> = []
         let cur_bgra: Vec<u8> = []
         let dirty: Vec<i32> = Vec.with_capacity<i32>(256)
@@ -205,13 +209,42 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
                 if !sent_clip {
                     if !tls_send_frame(tls, CHAN_TRANSFER, KIND_CLIP_GET, []) { break }
                 }
+            } else if f.channel == CHAN_MEDIA && f.kind == KIND_FRAME_PULL_H264 {
+                if !session_has_scope(eng.session, "view") || eng.active_stream_mon < 0 {
+                    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("denied"))
+                    break
+                }
+                if dxgi != 0 { WinShim.dxgi_close(dxgi); dxgi = 0 }
+                if gpu_h264 == 0 || gpu_h264_mon != eng.active_stream_mon {
+                    if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
+                    gpu_h264 = WinShim.gpu_h264_open(eng.active_stream_mon, 60, 4000000)
+                    gpu_h264_mon = eng.active_stream_mon
+                    h264_need_idr = true
+                }
+                if gpu_h264 != 0 {
+                    if h264_nal.len() == 0 { h264_nal = alloc_zero_bytes(2 * 1024 * 1024) }
+                    let blen = WinShim.gpu_h264_capture_encode(gpu_h264, 16, if h264_need_idr { 1 } else { 0 }, mut h264_nal)
+                    if blen > 0 {
+                        h264_need_idr = false
+                        if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, h264_nal[0..blen.to_u64()]) { break }
+                    } else if blen == 0 {
+                        // Static skip: 0-byte H.264 heartbeat
+                        if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, []) { break }
+                    } else {
+                        WinShim.gpu_h264_close(gpu_h264); gpu_h264 = 0
+                        if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, []) { break }
+                    }
+                } else {
+                    if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, []) { break }
+                }
             } else if f.channel == CHAN_MEDIA && f.kind == KIND_FRAME_PULL {
                 if !session_has_scope(eng.session, "view") || eng.active_stream_mon < 0 {
                     let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("denied"))
                     break
                 }
                 if dxgi == 0 || dxgi_mon != eng.active_stream_mon {
-                    if dxgi != 0 { WinShim.dxgi_close(dxgi) }
+                    if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
+        if dxgi != 0 { WinShim.dxgi_close(dxgi) }
                     dxgi = WinShim.dxgi_open(eng.active_stream_mon)
                     dxgi_mon = eng.active_stream_mon
                     prev_bgra.clear()
@@ -263,6 +296,7 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
             }
         }
 
+        if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
         if dxgi != 0 { WinShim.dxgi_close(dxgi) }
         let _ = flush_all_inputs(mut eng.input)
         if banner != 0 { WinShim.banner_stop(banner) }
@@ -317,7 +351,7 @@ pub fn extract_result_mon_rev(resp: str) -> (i64, str) {
     (rev, list[0].clone())
 }
 
-priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input: bool, cmd_method: str, cmd_args: str, save_capture: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input: bool, use_h264: bool, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
     let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
@@ -401,14 +435,48 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
         }
     }
 
+    // Optional consented clipboard transfer over CHAN_TRANSFER
+    if !clip_send.is_empty() {
+        let raw = std.bytes.of_str(clip_send)
+        let sha = sha256_hex_win(raw)
+        let pkg = std.bytes.Bytes.with_capacity(64 + raw.len())
+        pkg.push_str(sha)
+        pkg.push_bytes(raw)
+        let _ = tls_send_frame(tls, CHAN_TRANSFER, KIND_CLIP_SEND, std.bytes.Bytes.into_vec(move pkg))
+        let cr = tls_recv_frame(tls)
+        let cr_s = std.text.from_utf8(cr.payload) catch { std.Malformed { .. } => "closed" }
+        print_out("clipboard.send -> $cr_s\n")
+    }
+    if clip_get {
+        let _ = tls_send_frame(tls, CHAN_TRANSFER, KIND_CLIP_GET, [])
+        let cr = tls_recv_frame(tls)
+        if cr.ok && cr.payload.len() > 64 {
+            let esha = std.text.from_utf8_slice(cr.payload[0..64]) catch { std.Malformed { .. } => "" }
+            let body = cr.payload[64..cr.payload.len()]
+            if sha256_hex_win(body) == esha {
+                let txt = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => "" }
+                print_out("clipboard.get (verified ${body.len()} B) -> $txt\n")
+            } else {
+                std.sys.Stdio.eprintln("error: clipboard SHA-256 verification failed")
+            }
+        } else {
+            print_out("clipboard.get -> denied_or_empty\n")
+        }
+    }
+
     // Live interactive Viewer streaming loop (with F9 monitor switching + F11 Fit/1:1 + HUD + bounded auto-reconnect!)
     if open_viewer {
-        let vw = WinShim.viewer_open(std.bytes.of_str("Haemo Remote Viewer — $device_name ($host_ip) [F9: Switch Monitor | F11: Fit/1:1]"))
+        let codec_label = if use_h264 { "H.264-GPU" } else { "HRM1" }
+        let vw = WinShim.viewer_open(std.bytes.of_str("Haemo Remote Viewer [$codec_label] — $device_name ($host_ip) [F9:Mon | F11:Fit]"))
         if vw != 0 {
             let vbuf: Vec<u8> = []
+            let h264_dec: u64 = if use_h264 { WinShim.h264_dec_open(1920, 1080) } else { 0 }
+            let h264_bgra: Vec<u8> = if use_h264 { alloc_zero_bytes(3840 * 2160 * 4) } else { [] }
+            let wh2: Vec<i32> = [0, 0]
             let ev3: Vec<i32> = [0, 0, 0]
             let req_seq: u64 = 10
             let pull_msg = std.bytes.of_str("pull")
+            let pull_kind = if use_h264 { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
             let cur_tls = tls
             let cur_sid = sid.clone()
             let attempts: u32 = 0
@@ -456,7 +524,7 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                         }
                     }
                     let tf0 = std.perf.now_ns()
-                    if !tls_send_frame(cur_tls, CHAN_MEDIA, KIND_FRAME_PULL, pull_msg) { dropped = true; break }
+                    if !tls_send_frame(cur_tls, CHAN_MEDIA, pull_kind, pull_msg) { dropped = true; break }
                     let mf = tls_recv_frame(cur_tls)
                     let tf1 = std.perf.now_ns()
                     if !mf.ok { dropped = true; break }
@@ -465,19 +533,26 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                         revoked_by_host = true
                         break
                     }
-                    if mf.channel == CHAN_MEDIA && mf.kind == KIND_FRAME {
+                    if mf.channel == CHAN_MEDIA && (mf.kind == KIND_FRAME || mf.kind == KIND_FRAME_H264) {
                         attempts = 0
                         last_rtt_ms = (tf1 - tf0) / 1000000
                         hud_frames += 1
                         hud_bytes += mf.payload.len()
-                        let (dok, dw, dh, _, _) = decode_frame_hrm1(mf.payload, mut vbuf)
-                        if dok { let _ = WinShim.viewer_present(vw, vbuf, dw, dh) }
+                        if mf.kind == KIND_FRAME_H264 {
+                            if h264_dec != 0 && mf.payload.len() > 0 {
+                                let drc = WinShim.h264_dec_decode(h264_dec, mf.payload, mut h264_bgra, mut wh2)
+                                if drc > 0 { let _ = WinShim.viewer_present(vw, h264_bgra, wh2[0], wh2[1]) }
+                            }
+                        } else {
+                            let (dok, dw, dh, _, _) = decode_frame_hrm1(mf.payload, mut vbuf)
+                            if dok { let _ = WinShim.viewer_present(vw, vbuf, dw, dh) }
+                        }
                         if tf1 - hud_t0 >= 1000000000 {
                             let dt_ms = (tf1 - hud_t0) / 1000000
                             let fps = (hud_frames * 1000) / dt_ms
                             let kibs = (hud_bytes * 1000) / (dt_ms * 1024)
                             let mode_s = if allow_input { "Control" } else { "View-Only" }
-                            let title = "Haemo Remote — $device_name [$mon_id | $mode_s | $fps fps | $kibs KiB/s | ${last_rtt_ms}ms | F9:Mon F11:Fit]"
+                            let title = "Haemo Remote — $device_name [$codec_label | $mon_id | $mode_s | $fps fps | $kibs KiB/s | ${last_rtt_ms}ms | F9:Mon F11:Fit]"
                             WinShim.viewer_set_title(vw, std.bytes.of_str(title))
                             hud_t0 = tf1; hud_frames = 0; hud_bytes = 0
                         }
@@ -514,6 +589,7 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                 }
                 if !reconnected { break }
             }
+            if h264_dec != 0 { WinShim.h264_dec_close(h264_dec) }
             WinShim.viewer_close(vw)
             tls = cur_tls
         }
@@ -840,7 +916,7 @@ pub fn main() -> u8 {
                         if act == 1 {
                             return run_host_server(ip, port, dev, true, false, "trust.json", "audit.jsonl", 0, false)
                         } else {
-                            return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, "", "", "")
+                            return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, false, "", "", "", "", false)
                         }
                     }
                     let cmd = args[0]
@@ -998,9 +1074,12 @@ pub fn main() -> u8 {
                         let pin = ""
                         let view = false
                         let allow_in = false
+                        let use_h264 = false
                         let c_method = ""
                         let c_args = "{}"
                         let save_cap = ""
+                        let clip_send = ""
+                        let clip_get = false
                         let i: u64 = 3
                         while i < args.len() {
                             if args[i] == "--name" && i + 1 < args.len() { client_name = args[i + 1].clone(); i += 2 }
@@ -1008,11 +1087,14 @@ pub fn main() -> u8 {
                             else if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--view" { view = true; i += 1 }
                             else if args[i] == "--input" { allow_in = true; i += 1 }
+                            else if args[i] == "--codec" && i + 1 < args.len() { use_h264 = args[i + 1] == "h264"; i += 2 }
                             else if args[i] == "--cmd" && i + 2 < args.len() { c_method = args[i + 1].clone(); c_args = args[i + 2].clone(); i += 3 }
                             else if args[i] == "--save-capture" && i + 1 < args.len() { save_cap = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--clip-send" && i + 1 < args.len() { clip_send = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--clip-get" { clip_get = true; i += 1 }
                             else { i += 1 }
                         }
-                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, c_method, c_args, save_cap)
+                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, use_h264, c_method, c_args, save_cap, clip_send, clip_get)
                     }
                     if cmd == "bench-remote" {
                         if args.len() < 3 {
