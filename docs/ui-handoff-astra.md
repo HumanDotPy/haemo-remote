@@ -92,11 +92,15 @@ Haemo Remote sits at the intersection of two demanding worlds: **human remote su
 
 ## 4. Ambitious Next-Phase UI Roadmap (Ideas for Astra)
 
-These are high-leverage, adventurous upgrades Astra can build directly on top of `v0.2.0-alpha.1` using Blood `pkg/ui`:
+The Windows fleet dashboard is the first phase. The remaining items are proposals.
 
-1. **Non-Blocking Async Telemetry Poller + Live Sparklines (`v.canvas`)**
-   - Move `ProbeAllPeers` onto background `fork` workers communicating back via `std.sync.Channel<UiMsg>` (waking the `ui.app.Runner` loop cleanly) so probing offline or slow peers never stalls a single UI frame.
-   - Render 60-second CPU / RAM / VRAM (`zrq-gov` WinBlood!) / RTT sparklines directly inside each Fleet Peer Card using `v.canvas`.
+1. **Fleet telemetry and live history (implemented on Windows)**
+   - **Probe Live** requests one sample. **Probe Fleet Telemetry** queues all saved peers. **Live refresh** starts an immediate sweep and repeats every five seconds while Fleet is open. Pause or switch workspaces to discard queued work and ignore outstanding replies. Refresh starts off each time the app opens.
+   - At most four Blood workers consume jobs through a bounded channel. The runner checks for completed tasks every 100 ms during work. A ticket per peer prevents duplicate probes and rejects late results after edits, deletion or pause.
+   - Cards plot free CPU slots, available RAM and full probe elapsed time over the 60 seconds ending at the latest sample. CPU and RAM use total capacity as the scale. Probe duration includes connection setup and uses the visible peak as its scale. No line bridges a gap over ten seconds. History stays in memory. VRAM requires an additional telemetry source.
+   - Probes use the lowercase computer name as actor, the saved peer name as the machine alias and the default owner grant. The host must authorize resource sampling. Each result must match the pinned connection, response channel, operation, contract and request ID. A successful sample grants no viewer or input rights.
+
+
 2. **Interactive All-to-All Mesh Topology Graph (`v.canvas`)**
    - A live visual node-and-vein map showing ZeroRequiem, Raider, and future peers as glowing nodes connected by animated cyan mTLS veins—displaying live active sessions, delegated subagent hops (`depth 0 → 1 → 2`), active resource leases, and click-an-edge to inspect or revoke!
 3. **Multi-Window / Embedded GPU Viewer + Live Agent CUA HUD**

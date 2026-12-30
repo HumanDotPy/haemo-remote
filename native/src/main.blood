@@ -625,30 +625,30 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
 }
 
 // Live pinned mTLS 1.3 peer telemetry probe for the pure-Blood Fleet Dashboard (`resource:sample`)
-pub fn probe_peer_mesh_telemetry(ip: str, port: u16, pin: str, local_name: str, machine_name: str) -> (bool, str, i64) needs { std.sys.Clock, WinDll, WinShim } {
+pub fn probe_peer_mesh_telemetry(ip: str, port: u16, pin: str, local_name: str, machine_name: str) -> PeerTelemetryEntry needs { WinDll, WinShim } {
     if !is_safe_bind_ipv4(ip) || pin.len() != 64 {
-        return (false, "invalid ip or 64-hex pin", -1)
+        return probe_error("invalid ip or 64-hex pin")
     }
     let t0 = std.perf.now_ns()
     let id = WinShim.identity_create(std.bytes.of_str(local_name), 1)
-    if id == 0 { return (false, "identity error", -1) }
+    if id == 0 { return probe_error("identity error") }
     let sock = tcp_connect_ipv4(ip, port)
-    if sock == 0 { WinShim.identity_destroy(id); return (false, "offline / unreachable", -1) }
+    if sock == 0 { WinShim.identity_destroy(id); return probe_error("offline / unreachable") }
     let tls = WinShim.tls_connect(sock, id, 6000)
-    if tls == 0 { tcp_close(sock); WinShim.identity_destroy(id); return (false, "mTLS failed", -1) }
+    if tls == 0 { tcp_close(sock); WinShim.identity_destroy(id); return probe_error("mTLS failed") }
     let got_fp = tls_peer_fp_str(tls)
     if got_fp != pin {
         WinShim.tls_close(tls); WinShim.identity_destroy(id)
-        return (false, "SPKI pin mismatch", -1)
+        return probe_error("SPKI pin mismatch")
     }
     if tls_handshake_hello_client(tls, 1, 1) != 1 {
         WinShim.tls_close(tls); WinShim.identity_destroy(id)
-        return (false, "handshake failed", -1)
+        return probe_error("handshake failed")
     }
-    let req_id = "ui-probe-${win_now_unix_s()}"
+    let req_id = "ui-probe-${t0}"
     let env = MeshWireRequest {
         contract_version: MESH_CONTRACT_VERSION,
-        request_id: req_id,
+        request_id: req_id.clone(),
         machine: machine_name.clone(),
         service: "resource",
         resource: "telemetry:capacity",
@@ -664,28 +664,36 @@ pub fn probe_peer_mesh_telemetry(ip: str, port: u16, pin: str, local_name: str, 
     WinShim.tls_close(tls)
     WinShim.identity_destroy(id)
     let rtt_ms = ((std.perf.now_ns() - t0) / 1000000).to_i64()
-    if !resp_f.ok { return (false, "no response", rtt_ms) }
-    let body = std.text.from_utf8(resp_f.payload) catch { std.Malformed { .. } => "" }
-    if !body.contains("\"ok\":true") {
-        let err = extract_json_str_field(body, "error")
-        return (false, if err.is_empty() { "mesh denied" } else { "mesh: $err" }, rtt_ms)
+    if !resp_f.ok || resp_f.channel != CHAN_MESH || resp_f.kind != KIND_MESH_RESP {
+        return probe_error("No mesh response")
     }
-    let cur = std.json.Cursor.new(std.bytes.of_str(body))
-    let d_opt = cur.get_field("data") catch { std.json.Bad { .. } => .None }
-    let gen_opt = cur.get_field("policyGeneration") catch { std.json.Bad { .. } => .None }
-    let gen_n: u64 = if gen_opt is .Some(gv) { gv.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
-    if d_opt is .Some(dc) {
-        let cores: u64 = if (dc.get_field("cpuCores") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
-        let free_c: u64 = if (dc.get_field("cpuFreeSlots") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
-        let ram_a: u64 = if (dc.get_field("ramAvailMiB") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
-        let ram_t: u64 = if (dc.get_field("ramTotalMiB") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
-        let disk_f: u64 = if (dc.get_field("diskFreeMiB") catch { std.json.Bad { .. } => .None }) is .Some(v) { v.as_u64() catch { std.json.Bad { .. } => 0 } } else { 0 }
-        let ram_a_g = ram_a / 1024
-        let ram_t_g = ram_t / 1024
-        let disk_g = disk_f / 1024
-        return (true, "${cores}c (${free_c} free) | ${ram_a_g}/${ram_t_g} GiB RAM | ${disk_g} GiB disk | gen #$gen_n | ${rtt_ms}ms", rtt_ms)
+    parse_capacity(resp_f.payload, req_id, rtt_ms)
+}
+
+pub fn parse_capacity(body: [u8], req_id: str, rtt: i64) -> PeerTelemetryEntry {
+    let cur = std.json.Cursor.new(body)
+    if p_str(cur, "requestId", "") != req_id || p_str(cur, "contractVersion", "") != MESH_CONTRACT_VERSION {
+        return probe_error("Unexpected mesh reply")
     }
-    (true, "online (gen #$gen_n, ${rtt_ms}ms)", rtt_ms)
+    if !p_bool(cur, "ok", false) { return probe_error(p_str(cur, "error", "Mesh denied")) }
+    if p_str(cur, "service", "") != "resource" || p_str(cur, "action", "") != "sample" {
+        return probe_error("Unexpected operation")
+    }
+    let data = cur.get_field("data") catch { std.json.Bad { .. } => .None }
+    let .Some(dc) = data else { return probe_error("Missing capacity") }
+    let cores = p_u64(dc, "cpuCores", 0)
+    let slots = p_u64(dc, "cpuFreeSlots", std.u64.MAX)
+    let ram = p_u64(dc, "ramAvailMiB", std.u64.MAX)
+    let total = p_u64(dc, "ramTotalMiB", 0)
+    let disk = p_u64(dc, "diskFreeMiB", std.u64.MAX)
+    let gen = p_u64(cur, "policyGeneration", std.u64.MAX)
+    if cores == 0 || slots > cores || total == 0 || ram > total || disk == std.u64.MAX || gen == std.u64.MAX {
+        return probe_error("Invalid capacity sample")
+    }
+    PeerTelemetryEntry {
+        ok: true, summary: "${disk / 1024} GiB disk free   /   Policy #$gen",
+        sample: FleetPoint { slots, cores, ram, total, rtt }, history: []
+    }
 }
 
 priv fn extract_json_str_field(json_s: str, key: str) -> str {
