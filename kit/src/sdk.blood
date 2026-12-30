@@ -1,0 +1,92 @@
+namespace haemokit;
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? .Null }
+priv fn text(v: std.json.Value, name: str) -> str { field(v, name).as_str() ?? "" }
+
+priv fn identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for c in s.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+// The v1 catalogue uses closed objects with every property required.
+priv fn conforms(schema: std.json.Value, value: std.json.Value) -> bool {
+    let kind = text(schema, "type")
+    if kind == "integer" {
+        let .Some(n) = value.as_u64() else { return false }
+        return n >= (field(schema,"minimum").as_u64() ?? std.u64.MAX) &&
+            n <= (field(schema,"maximum").as_u64() ?? 0)
+    }
+    if kind == "string" {
+        let .Some(s) = value.as_str() else { return false }
+        let allowed = field(schema, "enum")
+        if allowed.is_array() {
+            for i in 0..allowed.len() { if allowed.at_view(i) is .Some(item) { if item == value { return true } } }
+            return false
+        }
+        return text(schema, "pattern") == "^[A-Za-z0-9_-]{1,64}$$" && identifier(s)
+    }
+    if kind != "object" || !value.is_object() { return false }
+    let required = field(schema, "required")
+    let props = field(schema, "properties")
+    if !required.is_array() || value.len() != required.len() || props.len() != value.len() { return false }
+    for i in 0..required.len() {
+        let .Some(key) = required.at_view(i) else { return false }
+        let name = key.as_str() ?? ""
+        if !conforms(field(props, name), field(value, name)) { return false }
+    }
+    true
+}
+
+pub fn validate(catalog: std.json.Value, method: str, params: std.json.Value) -> bool {
+    conforms(field(field(catalog, method), "schema"), params)
+}
+
+pub struct Simulator {
+    priv grants: Vec<str>, priv seen: Vec<str> = [], priv session: str = "",
+    priv revoked: bool = false, priv serial: u64 = 0
+}
+
+pub fn Simulator.new(move grants: Vec<str>) -> Simulator { Simulator { grants } }
+
+pub fn Simulator.revoke(mut s: Simulator) {
+    s.revoked = true
+    s.session = ""
+}
+
+priv fn error_reply(id: str, reason: str) -> str {
+    "{\"id\":${std.json.encode(id)},\"error\":${std.json.encode(reason)}}"
+}
+
+pub fn Simulator.call(mut s: Simulator, catalog: std.json.Value, method: str, p: std.json.Value) -> str {
+    if !validate(catalog, method, p) { return error_reply("", "invalid_request") }
+    let id = text(p, "id")
+    let args = field(p, "args")
+    if s.revoked || !s.grants.contains(text(field(catalog, method), "scope")) { return error_reply(id, "denied") }
+    if s.seen.contains(id) { return error_reply(id, "duplicate") }
+    if s.seen.len() >= 4096 { return error_reply(id, "unavailable") }
+    s.seen.push(id.clone())
+    let result = "{}"
+    if method == "session.open" {
+        if !s.session.is_empty() || text(args, "device") != "demo" { return error_reply(id, "unavailable") }
+        s.serial += 1
+        s.session = "demo-${s.serial}"
+        result = "{\"session\":\"${s.session}\"}"
+    } else {
+        if s.session.is_empty() || text(p, "session") != s.session { return error_reply(id, "closed") }
+        if method == "session.close" { s.session = "" }
+        else if method == "monitor.list" { result = r#"{"revision":1,"monitors":["main"]}"# }
+        else if method == "tree.read" && text(args, "window") == "sample" {
+            result = r#"{"revision":1,"elements":[{"element":"submit","role":"button","name":"Submit"}]}"#
+        } else if (field(args, "revision").as_u64() ?? 1) != 1 { return error_reply(id, "stale") }
+        else if method == "control.act" && text(args, "window") == "sample" &&
+            text(args, "element") == "submit" && text(args, "action") == "invoke" {
+            result = r#"{"simulated":true}"#
+        } else { return error_reply(id, "unsupported") }
+    }
+    "{\"id\":\"$id\",\"result\":$result}"
+}

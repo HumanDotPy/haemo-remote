@@ -1,0 +1,96 @@
+namespace haemokit;
+
+@derive(std.Json)
+priv struct Bundle { binary: str, catalogue: str, version: str, license: str }
+
+@derive(std.Json)
+priv struct Active { current: str, previous: str }
+
+priv fn digest(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_hex_in(mut out, std.crypto.sha256(bytes), 32, .Lower)
+    out
+}
+
+priv fn bundle(dir: str, exe: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = Bundle {
+        binary: std.enc.base64_str(std.sys.Fs.read(exe)?, .Standard),
+        catalogue: read("$dir/protocol/v1.json")?,
+        version: read("$dir/VERSION")?, license: read("$dir/LICENSE")?
+    }
+    std.bytes.of_str(std.json.encode(b))
+}
+
+priv fn pack(dir: str, exe: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = bundle(dir, exe)?
+    let hash = digest(bytes)
+    std.sys.Fs.make_dir_all("$dir/dist")?
+    std.sys.Fs.write("$dir/dist/kit.json", bytes)?
+    std.sys.Fs.write("$dir/dist/SHA256SUMS", std.bytes.of_str("$hash  kit.json\n"))?
+    emit(hash)?
+}
+
+priv fn executable() -> str { if std.os.target() is .Windows { "haemo-kit.exe" } else { "haemo-kit" } }
+
+priv fn verified(root: str, hash: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if hash.len() != 64 || (std.text.from_hex(hash) ?? []).len() != 32 {
+        fail std.sys.io(.Invalid, "invalid version pointer")
+    }
+    let dir = "$root/$hash"
+    let path = "$dir/${executable()}"
+    if digest(bundle(dir, path)?) != hash { fail std.sys.io(.Invalid, "modified installation") }
+    path
+}
+
+priv fn stage(root: str, file: str, expected: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(file)?
+    if digest(bytes) != expected { fail std.sys.io(.Invalid, "checksum mismatch") }
+    let b = std.json.decode_bytes<Bundle>(bytes) catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "invalid bundle")
+    }
+    let dir = "$root/$expected"
+    let exe = "$dir/${executable()}"
+    let binary = std.enc.base64_decode_vec(b.binary, .Standard) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "invalid executable")
+    }
+    std.sys.Fs.make_dir_all("$dir/protocol")?
+    std.sys.Fs.write("$dir/VERSION", std.bytes.of_str(b.version))?
+    std.sys.Fs.write("$dir/LICENSE", std.bytes.of_str(b.license))?
+    std.sys.Fs.write("$dir/protocol/v1.json", std.bytes.of_str(b.catalogue))?
+    std.sys.Fs.write(exe, binary)?
+    if !(std.os.target() is .Windows) {
+        let fd = std.sys.Fs.open(exe, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 448)?
+    }
+}
+
+priv fn manage(a: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(a[1])?
+    let pointer = "$root/active.json"
+    let old = if std.sys.Fs.exists(pointer)? {
+        let data = std.sys.Fs.read(pointer)?
+        std.json.decode_bytes<Active>(data) catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "damaged active pointer")
+        }
+    } else { Active { current: "", previous: "" } }
+    if a[0] == "current" { emit(verified(root, old.current)?)?; return }
+    let next = if a[0] == "rollback" { old.previous.clone() } else {
+        if (a[0] == "install") != old.current.is_empty() || a[3] == old.current {
+            fail std.sys.io(.Invalid, "incorrect install state")
+        }
+        stage(root, a[2], a[3])?
+        a[3].clone()
+    }
+    let path = verified(root, next)?
+    let cmd = std.sys.command(path)
+    cmd.args = ["catalog"]
+    cmd.timeout_ns = 5000000000
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status != .Code(0) || !output.stdout.contains("session.open") {
+        fail std.sys.io(.Invalid, "catalogue smoke test failed")
+    }
+    let value = Active { current: next, previous: old.current }
+    std.sys.Fs.write(pointer, std.bytes.of_str(std.json.encode(value)))?
+    emit(path)?
+}

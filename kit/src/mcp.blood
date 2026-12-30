@@ -1,0 +1,79 @@
+namespace haemokit;
+
+priv fn tools(catalog: std.json.Value) -> str {
+    let items: Vec<str> = []
+    if catalog is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = std.json.encode(keys.get(i))
+            let desc = std.json.encode("Synthetic only. Scope ${text(values.get(i), "scope")}")
+            let schema = field(values.get(i), "schema").encode()
+            items.push("{\"name\":$name,\"description\":$desc,\"inputSchema\":$schema}")
+        }
+    }
+    "{\"tools\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn rpc(id: str, body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"
+}
+
+priv fn problem(id: str, code: i64, reason: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$reason\"}}"
+}
+
+priv struct Server { stage: u64 = 0, demo: Simulator }
+
+priv fn server() -> Server {
+    Server { demo: Simulator.new(["connect","view","inspect","semantic"]) }
+}
+
+priv fn handle(mut s: Server, catalog: std.json.Value, line: str, version: str) -> str {
+    let request = std.json.Value.parse(line) catch {
+        std.json.Bad { .. } => return problem("null", -32700, "Parse error")
+    }
+    let method = text(request, "method")
+    if text(request, "jsonrpc") != "2.0" || method.is_empty() {
+        return problem("null", -32600, "Invalid Request")
+    }
+    let .Some(token) = request.get_view("id") else {
+        if s.stage == 1 && method == "notifications/initialized" { s.stage = 2 }
+        return ""
+    }
+    if !token.is_str() && !token.is_number() { return problem("null", -32600, "Invalid id") }
+    let id = token.encode()
+    if method == "initialize" && s.stage == 0 {
+        s.stage = 1
+        return rpc(id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-simulator\",\"version\":${std.json.encode(version)}}}")
+    }
+    if method == "ping" { return rpc(id, "{}") }
+    if s.stage != 2 { return problem(id, -32600, "Initialize first") }
+    if method == "tools/list" { return rpc(id, tools(catalog)) }
+    if method != "tools/call" { return problem(id, -32601, "Method not found") }
+    let params = field(request, "params")
+    let name = text(params, "name")
+    let args = field(params, "arguments")
+    if !validate(catalog, name, args) { return problem(id, -32602, "Invalid params") }
+    let result = s.demo.call(catalog, name, args)
+    let failed = result.contains("\"error\":")
+    rpc(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result)}}],\"isError\":$failed}")
+}
+
+priv fn serve(catalog: std.json.Value, version: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = server()
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for b in chunk.view_of() {
+            if b == 10 {
+                let frame = line.to_str() ?? ""
+                let reply = handle(mut s, catalog, frame, version)
+                if !reply.is_empty() { emit(reply)? }
+                line.clear()
+            } else {
+                if line.len() >= 65536 { fail std.sys.io(.Invalid, "frame exceeds 64 KiB") }
+                line.push_byte(b)
+            }
+        }
+        chunk.clear()
+    }
+}

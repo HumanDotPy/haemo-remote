@@ -1,0 +1,5 @@
+Package {
+    name: "haemokit"
+    entry: "haemokit.main"
+    caps: [.Env, .Fs, .Stdio, .Process]
+}
