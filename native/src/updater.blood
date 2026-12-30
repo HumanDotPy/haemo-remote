@@ -1,0 +1,501 @@
+// Haemo Remote — Pure-Blood In-App Signed Self-Updater & Verified Rollback
+// Security guarantees:
+// - Accepts ONLY manifests signed with OS-protected CNG ECDSA-P256 matching an explicitly pinned publisher SPKI.
+// - Rejects wrong channel, path-traversal artifact names, expired manifests, sequence downgrades, size/SHA-256 mismatches.
+// - Runs bounded pre-swap smoke test (`catalog` + `validate`) before touching the installed binary.
+// - Preserves SHA-256-verified `last-good.exe`, performs zero-downtime `.old.<tick>` replace, and supports verified rollback.
+// - Strictly standard-user (%LOCALAPPDATA%\HaemoRemote); zero admin, zero arbitrary command execution, preserves trust & mesh policy.
+
+namespace haemo;
+
+pub const UPDATE_MIN_BYTES: u64 = 4096
+pub const UPDATE_MAX_BYTES: u64 = 32 * 1024 * 1024
+
+@derive(std.Json)
+pub struct UpdateManifest {
+    pub publisher: str
+    pub channel: str
+    pub sequence: u64
+    pub version: str
+    pub expires_unix_s: u64
+    pub size: u64
+    pub sha256: str
+    pub artifact_name: str
+    pub pub_key_hex: str
+    pub sig_hex: str
+}
+
+@derive(std.Json)
+pub struct UpdateState {
+    pub active_seq: u64
+    pub active_version: str
+    pub active_sha256: str
+    pub last_good_seq: u64
+    pub last_good_version: str
+    pub last_good_sha256: str
+    pub last_good_path: str
+    pub pinned_publisher_fp: str
+    pub manifest_path: str
+    pub last_event: str
+}
+
+pub struct UpdateCheckResult {
+    pub ok: bool
+    pub error: str
+    pub version: str
+    pub sequence: u64
+    pub sha256: str
+    pub artifact_path: str
+    pub publisher: str
+    pub channel: str
+}
+
+pub fn default_update_state_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\update-state.json"
+}
+
+pub fn default_update_audit_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\update-audit.jsonl"
+}
+
+pub fn default_update_staging_manifest_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${default_config_dir()}\\staging"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    "$dir\\haemo-update.json"
+}
+
+pub fn default_update_releases_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${default_config_dir()}\\releases"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+pub fn update_state_empty(default_pub_fp: str, default_manifest: str) -> UpdateState {
+    UpdateState {
+        active_seq: 0,
+        active_version: HAEMO_UI_VERSION.clone(),
+        active_sha256: "",
+        last_good_seq: 0,
+        last_good_version: "",
+        last_good_sha256: "",
+        last_good_path: "",
+        pinned_publisher_fp: default_pub_fp.clone(),
+        manifest_path: default_manifest.clone(),
+        last_event: "ready"
+    }
+}
+
+pub fn update_state_load(path: str, default_pub_fp: str, default_manifest: str) -> UpdateState needs { std.sys.Fs } {
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return update_state_empty(default_pub_fp, default_manifest) }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return update_state_empty(default_pub_fp, default_manifest),
+        std.Malformed { .. } => return update_state_empty(default_pub_fp, default_manifest)
+    }
+    std.json.decode<UpdateState>(txt) catch {
+        std.json.Bad { .. } => update_state_empty(default_pub_fp, default_manifest)
+    }
+}
+
+pub fn update_state_save(path: str, st: UpdateState) -> bool needs { std.sys.Fs } {
+    let _ = try std.sys.write_text(path, std.json.encode(st))
+    true
+}
+
+priv fn update_audit(audit_path: str, op: str, seq: u64, ver: str, sha: str, outcome: str) needs { std.sys.Fs, std.sys.Clock } {
+    if audit_path.is_empty() { return }
+    let ts = win_now_unix_s()
+    let sshort = if sha.len() > 16 { sha[0..16].clone() } else { sha.clone() }
+    let line = "{\"ts\":$ts,\"op\":\"$op\",\"seq\":$seq,\"ver\":\"$ver\",\"sha\":\"$sshort\",\"outcome\":\"$outcome\"}\n"
+    let ex = std.sys.Fs.exists(audit_path) catch { std.sys.IoError { .. } => false }
+    let prev = if ex {
+        std.sys.Fs.read_text(audit_path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    } else { "" }
+    let next = if prev.len() > 131072 { line } else { "$prev$line" }
+    let _ = try std.sys.write_text(audit_path, next)
+}
+
+priv fn upd_is_valid_version(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 3 || b.len() > 36 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                 c == 46 || c == 45 || c == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn upd_is_valid_sha256(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64 { return false }
+    for i in 0..64 {
+        let c = b[i]
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+priv fn upd_is_safe_artifact_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 5 || b.len() > 96 { return false }
+    if s.contains("..") || s.contains("/") || s.contains("\\") || s.contains(":") { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                 c == 46 || c == 45 || c == 95
+        if !ok { return false }
+    }
+    s.ends_with(".exe")
+}
+
+priv fn upd_hex_nibble(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
+    -1
+}
+
+priv fn upd_hex_decode(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    if (b.len() % 2) != 0 { return .None }
+    let out = Vec.with_capacity<u8>(b.len() / 2)
+    let i: u64 = 0
+    while i < b.len() {
+        let hi = upd_hex_nibble(b[i])
+        let lo = upd_hex_nibble(b[i + 1])
+        if hi < 0 || lo < 0 { return .None }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    .Some(out)
+}
+
+pub fn update_manifest_canonical(m: UpdateManifest) -> str {
+    "haemo-update-v1|${m.publisher}|${m.channel}|${m.sequence}|${m.version}|${m.expires_unix_s}|${m.size}|${m.sha256}|${m.artifact_name}"
+}
+
+pub fn update_sign_manifest(id_h: u64, publisher: str, channel: str, sequence: u64, version: str, ttl_s: u64, artifact_name: str, bin_bytes: [u8], now_s: u64) -> Option<UpdateManifest> needs { WinDll, WinShim } {
+    if !upd_is_valid_version(version) || !upd_is_safe_artifact_name(artifact_name) { return .None }
+    if channel != "haemo-test" && channel != "haemo-stable" { return .None }
+    let pub_buf = alloc_zero_bytes(128)
+    let pub_n = WinShim.identity_export_pub(id_h, mut pub_buf)
+    if pub_n != 65 { return .None }
+    let pub_hex = hex_encode(pub_buf[0..65])
+    let sha = sha256_hex_win(bin_bytes)
+    if sha.len() != 64 { return .None }
+    let m = UpdateManifest {
+        publisher: publisher.clone(),
+        channel: channel.clone(),
+        sequence,
+        version: version.clone(),
+        expires_unix_s: now_s + ttl_s,
+        size: bin_bytes.len(),
+        sha256: sha,
+        artifact_name: artifact_name.clone(),
+        pub_key_hex: pub_hex,
+        sig_hex: ""
+    }
+    let canon = update_manifest_canonical(m)
+    let sig_buf = alloc_zero_bytes(64)
+    let sig_n = WinShim.identity_sign(id_h, std.bytes.of_str(canon), mut sig_buf)
+    if sig_n != 64 { return .None }
+    m.sig_hex = hex_encode(sig_buf)
+    .Some(m)
+}
+
+pub fn update_verify_manifest(m: UpdateManifest, pinned_pub_fp: str, active_seq: u64, now_s: u64) -> str needs { WinDll, WinShim } {
+    if m.channel != "haemo-test" && m.channel != "haemo-stable" { return "wrong_channel" }
+    if m.publisher.is_empty() || m.publisher.len() > 64 { return "bad_publisher" }
+    if !upd_is_valid_version(m.version) { return "bad_version" }
+    if !upd_is_safe_artifact_name(m.artifact_name) { return "unsafe_artifact_name" }
+    if m.sequence <= active_seq { return "downgrade_or_replay" }
+    if m.expires_unix_s <= now_s { return "manifest_expired" }
+    if m.size < UPDATE_MIN_BYTES || m.size > UPDATE_MAX_BYTES { return "bad_size" }
+    if !upd_is_valid_sha256(m.sha256) { return "bad_sha256" }
+    if !upd_is_valid_sha256(pinned_pub_fp) { return "invalid_pinned_publisher" }
+
+    let .Some(pub_bytes) = upd_hex_decode(m.pub_key_hex) else { return "bad_pubkey" }
+    if pub_bytes.len() != 65 { return "bad_pubkey" }
+    let pub_spki = sha256_hex_win(pub_bytes)
+    if pub_spki != pinned_pub_fp { return "untrusted_publisher" }
+
+    let .Some(sig_bytes) = upd_hex_decode(m.sig_hex) else { return "bad_sig" }
+    if sig_bytes.len() != 64 { return "bad_sig" }
+
+    let canon = update_manifest_canonical(m)
+    let ok = WinShim.verify_ecdsa_pub(pub_bytes, std.bytes.of_str(canon), sig_bytes)
+    if ok != 1 { return "invalid_signature" }
+    ""
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let b: [u8] = norm
+    let last: i64 = -1
+    for i in 0..b.len() {
+        if b[i] == 47 { last = i.to_i64() }
+    }
+    if last <= 0 { "." } else { norm[0..last.to_u64()].clone() }
+}
+
+pub fn update_check_staged(manifest_path: str, pinned_pub_fp: str, active_seq: u64, now_s: u64) -> UpdateCheckResult needs { std.sys.Fs, WinDll, WinShim } {
+    let ex = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
+    if !ex {
+        return UpdateCheckResult { ok: false, error: "manifest_not_found", version: "", sequence: 0, sha256: "", artifact_path: "", publisher: "", channel: "" }
+    }
+    let txt = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => return UpdateCheckResult { ok: false, error: "manifest_read_failed", version: "", sequence: 0, sha256: "", artifact_path: "", publisher: "", channel: "" },
+        std.Malformed { .. } => return UpdateCheckResult { ok: false, error: "manifest_malformed_utf8", version: "", sequence: 0, sha256: "", artifact_path: "", publisher: "", channel: "" }
+    }
+    let m = std.json.decode<UpdateManifest>(txt) catch {
+        std.json.Bad { .. } => return UpdateCheckResult { ok: false, error: "manifest_invalid_json", version: "", sequence: 0, sha256: "", artifact_path: "", publisher: "", channel: "" }
+    }
+    let verr = update_verify_manifest(m, pinned_pub_fp, active_seq, now_s)
+    if !verr.is_empty() {
+        return UpdateCheckResult { ok: false, error: verr, version: m.version, sequence: m.sequence, sha256: m.sha256, artifact_path: "", publisher: m.publisher, channel: m.channel }
+    }
+    let dir = parent_dir_of(manifest_path)
+    let art_p = "$dir/${m.artifact_name}"
+    let bin_bytes = std.sys.Fs.read(art_p) catch {
+        std.sys.IoError { .. } => return UpdateCheckResult { ok: false, error: "artifact_not_found", version: m.version, sequence: m.sequence, sha256: m.sha256, artifact_path: art_p, publisher: m.publisher, channel: m.channel }
+    }
+    if bin_bytes.len() != m.size {
+        return UpdateCheckResult { ok: false, error: "artifact_size_mismatch", version: m.version, sequence: m.sequence, sha256: m.sha256, artifact_path: art_p, publisher: m.publisher, channel: m.channel }
+    }
+    let actual_sha = sha256_hex_win(bin_bytes)
+    if actual_sha != m.sha256 {
+        return UpdateCheckResult { ok: false, error: "artifact_sha256_mismatch", version: m.version, sequence: m.sequence, sha256: actual_sha, artifact_path: art_p, publisher: m.publisher, channel: m.channel }
+    }
+    UpdateCheckResult {
+        ok: true, error: "", version: m.version, sequence: m.sequence, sha256: m.sha256,
+        artifact_path: art_p, publisher: m.publisher, channel: m.channel
+    }
+}
+
+priv fn update_run_smoke_check(bin_path: str) -> bool needs { std.sys.Process } {
+    let p = bin_path.replace("/", "\\")
+    let c1 = std.sys.command(p.clone())
+    c1.args = ["catalog"]
+    c1.timeout_ns = 5000000000
+    let r1 = try std.sys.Process.run_status(c1)
+    if !(r1 is .Ok(o1) && o1.status == .Code(0)) { return false }
+
+    let c2 = std.sys.command(p)
+    c2.args = ["validate", "session.open", "{\"version\":\"1\",\"id\":\"upd1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"]
+    c2.timeout_ns = 5000000000
+    let r2 = try std.sys.Process.run_status(c2)
+    r2 is .Ok(o2) && o2.status == .Code(0)
+}
+
+priv fn update_atomic_replace_exe(src_bytes: Vec<u8>, dst_exe: str) -> bool needs { std.sys.Fs, WinDll } {
+    let stage = "$dst_exe.upd_stage"
+    let wr_ok = true
+    try { std.sys.Fs.write(stage, src_bytes)? } catch { std.sys.IoError { .. } => { wr_ok = false } }
+    if !wr_ok { return false }
+    if win_move_replace(stage, dst_exe) { return true }
+    let tick = WinDll.get_tick_count()
+    let old = "$dst_exe.old.$tick"
+    if !win_move_replace(dst_exe, old) || !win_move_replace(stage, dst_exe) {
+        win_delete_file_quiet(stage)
+        return false
+    }
+    true
+}
+
+// Apply a cryptographically verified update into `target_exe`, saving verified `last-good.exe` first.
+pub fn update_apply_staged(
+    manifest_path: str, pinned_pub_fp: str, state_path: str, audit_path: str,
+    target_exe: str, releases_dir: str, smoke_check: bool
+) -> (bool, str, UpdateState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim } {
+    let st = update_state_load(state_path, pinned_pub_fp, manifest_path)
+    let now_s = win_now_unix_s()
+    let chk = update_check_staged(manifest_path, pinned_pub_fp, st.active_seq, now_s)
+    if !chk.ok {
+        st.last_event = "rejected:${chk.error}"
+        let _ = update_state_save(state_path, st)
+        update_audit(audit_path, "apply", chk.sequence, chk.version, chk.sha256, chk.error)
+        return (false, "Update rejected: ${chk.error}", st)
+    }
+    if smoke_check && !update_run_smoke_check(chk.artifact_path) {
+        st.last_event = "rejected:smoke_failed(seq#${chk.sequence})"
+        let _ = update_state_save(state_path, st)
+        update_audit(audit_path, "apply", chk.sequence, chk.version, chk.sha256, "smoke_failed")
+        return (false, "Update rejected: pre-swap smoke test failed on ${chk.version}", st)
+    }
+
+    let _ = try std.sys.Fs.make_dir_all(releases_dir)
+    // Preserve currently installed binary as verified last-known-good BEFORE replacing!
+    let has_cur = std.sys.Fs.exists(target_exe) catch { std.sys.IoError { .. } => false }
+    if has_cur {
+        let cur_bytes = std.sys.Fs.read(target_exe) catch { std.sys.IoError { .. } => [] }
+        if cur_bytes.len() >= UPDATE_MIN_BYTES {
+            let cur_sha = sha256_hex_win(cur_bytes)
+            let lg_path = "$releases_dir/last-good.exe"
+            let lg_ok = true
+            try { std.sys.Fs.write(lg_path, cur_bytes)? } catch { std.sys.IoError { .. } => { lg_ok = false } }
+            if lg_ok {
+                st.last_good_seq = st.active_seq
+                st.last_good_version = st.active_version.clone()
+                st.last_good_sha256 = cur_sha
+                st.last_good_path = lg_path
+            }
+        }
+    }
+
+    let new_bytes = std.sys.Fs.read(chk.artifact_path) catch {
+        std.sys.IoError { .. } => return (false, "Failed to read verified artifact", st)
+    }
+    if !update_atomic_replace_exe(new_bytes, target_exe) {
+        update_audit(audit_path, "apply", chk.sequence, chk.version, chk.sha256, "replace_failed")
+        return (false, "Failed to replace installed binary", st)
+    }
+
+    st.active_seq = chk.sequence
+    st.active_version = chk.version.clone()
+    st.active_sha256 = chk.sha256.clone()
+    st.pinned_publisher_fp = pinned_pub_fp.clone()
+    st.manifest_path = manifest_path.clone()
+    st.last_event = "updated->${chk.version}(seq#${chk.sequence})"
+    let _ = update_state_save(state_path, st)
+    update_audit(audit_path, "apply", chk.sequence, chk.version, chk.sha256, "ok")
+    (true, "Applied signed update ${chk.version} (seq #${chk.sequence}). Reopen Haemo Remote to run the new version.", st)
+}
+
+pub fn update_rollback_installed(
+    state_path: str, audit_path: str, target_exe: str, smoke_check: bool
+) -> (bool, str, UpdateState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll } {
+    let st = update_state_load(state_path, "", "")
+    if st.last_good_path.is_empty() || st.last_good_sha256.is_empty() {
+        return (false, "No last-known-good release available for rollback.", st)
+    }
+    let lg_bytes = std.sys.Fs.read(st.last_good_path) catch {
+        std.sys.IoError { .. } => return (false, "Last-known-good binary missing.", st)
+    }
+    if sha256_hex_win(lg_bytes) != st.last_good_sha256 {
+        update_audit(audit_path, "rollback", st.last_good_seq, st.last_good_version, st.last_good_sha256, "sha256_mismatch")
+        return (false, "Rollback aborted: last-known-good SHA-256 verification failed!", st)
+    }
+    if smoke_check && !update_run_smoke_check(st.last_good_path) {
+        update_audit(audit_path, "rollback", st.last_good_seq, st.last_good_version, st.last_good_sha256, "smoke_failed")
+        return (false, "Rollback aborted: last-known-good smoke test failed.", st)
+    }
+    if !update_atomic_replace_exe(lg_bytes, target_exe) {
+        return (false, "Rollback failed to replace installed binary.", st)
+    }
+    st.active_seq = st.last_good_seq
+    st.active_version = st.last_good_version.clone()
+    st.active_sha256 = st.last_good_sha256.clone()
+    st.last_event = "rolled_back->${st.active_version}(seq#${st.active_seq})"
+    let _ = update_state_save(state_path, st)
+    update_audit(audit_path, "rollback", st.active_seq, st.active_version, st.active_sha256, "ok")
+    (true, "Rolled back to verified ${st.active_version} (seq #${st.active_seq}).", st)
+}
+
+pub fn update_stage_signed_package(pub_name: str, channel: str, seq: u64, ver: str, ttl_s: u64, bin_path: str, out_dir: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, WinDll, WinShim } {
+    let bin_bytes = std.sys.Fs.read(bin_path) catch {
+        std.sys.IoError { .. } => return (false, "failed to read binary '$bin_path'")
+    }
+    let id = WinShim.identity_create(std.bytes.of_str(pub_name), 1)
+    if id == 0 { return (false, "failed to load CNG publisher identity '$pub_name'") }
+    let pub_fp = identity_fp_str(id)
+    let art_name = "haemo-$ver.exe"
+    let now_s = win_now_unix_s()
+    let m_opt = update_sign_manifest(id, pub_name, channel, seq, ver, ttl_s, art_name.clone(), bin_bytes, now_s)
+    WinShim.identity_destroy(id)
+    let .Some(m) = m_opt else { return (false, "failed to sign update manifest") }
+
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let dst_bin = "$out_dir/$art_name"
+    let dst_man = "$out_dir/haemo-update.json"
+    let wr_ok = true
+    try { std.sys.Fs.write(dst_bin, bin_bytes)? } catch { std.sys.IoError { .. } => { wr_ok = false } }
+    if !wr_ok { return (false, "failed to write staged binary") }
+    let _ = try std.sys.write_text(dst_man, std.json.encode(m))
+    (true, "Staged signed update $ver (seq #$seq, publisher=$pub_fp) -> $dst_man")
+}
+
+// ---------- Automated Pure-Blood Signed Self-Updater Security Tests ----------
+
+test "self_updater_crypto_antidowngrade_apply_and_rollback" {
+    provide { std.sys.Host } {
+        provide { WinDll } {
+            provide { WinShim } {
+                let tmp = std.r#test.TempDir.with_prefix("haemo_upd_test_") catch { std.sys.IoError { .. } => { assert(false); return } }
+                let dir = tmp.path()
+                let stage_dir = "$dir/staging"
+                let rel_dir = "$dir/releases"
+                let _ = try std.sys.Fs.make_dir_all(stage_dir)
+                let _ = try std.sys.Fs.make_dir_all(rel_dir)
+
+                let id_pub = WinShim.identity_create(std.bytes.of_str("upd-test-pub"), 0)
+                let id_rogue = WinShim.identity_create(std.bytes.of_str("upd-test-rogue"), 0)
+                assert(id_pub != 0 && id_rogue != 0)
+                let pub_fp = identity_fp_str(id_pub)
+
+                let payload_v1 = alloc_zero_bytes(8192)
+                payload_v1[0] = 77; payload_v1[1] = 90; payload_v1[4096] = 1
+                let payload_v2 = alloc_zero_bytes(8192)
+                payload_v2[0] = 77; payload_v2[1] = 90; payload_v2[4096] = 2
+
+                let target_exe = "$dir/haemo.exe"
+                let _ = try std.sys.Fs.write(target_exe, payload_v1)
+
+                let now_s = win_now_unix_s()
+                let .Some(m2) = update_sign_manifest(id_pub, "zerorequiem", "haemo-test", 2, "0.1.0-alpha.11", 3600, "haemo-v2.exe", payload_v2, now_s) else {
+                    assert(false); return
+                }
+
+                // 1. Valid verification passes
+                assert(update_verify_manifest(m2, pub_fp, 1, now_s) == "")
+                // 2. Downgrade / replay rejected
+                assert(update_verify_manifest(m2, pub_fp, 2, now_s) == "downgrade_or_replay")
+                // 3. Expired rejected
+                assert(update_verify_manifest(m2, pub_fp, 1, now_s + 4000) == "manifest_expired")
+                // 4. Tampered version fails ECDSA signature
+                let bad_sig = m2.clone()
+                bad_sig.version = "0.1.0-tampered"
+                assert(update_verify_manifest(bad_sig, pub_fp, 1, now_s) == "invalid_signature")
+                // 5. Path traversal artifact name rejected
+                let bad_path = m2.clone()
+                bad_path.artifact_name = "../evil.exe"
+                assert(update_verify_manifest(bad_path, pub_fp, 1, now_s) == "unsafe_artifact_name")
+                // 6. Rogue publisher rejected even with valid rogue signature
+                let .Some(m_rogue) = update_sign_manifest(id_rogue, "rogue", "haemo-test", 3, "0.1.0-rogue", 3600, "haemo-r.exe", payload_v2, now_s) else {
+                    assert(false); return
+                }
+                assert(update_verify_manifest(m_rogue, pub_fp, 1, now_s) == "untrusted_publisher")
+
+                // 7. Full staged apply + verified rollback (smoke_check=false for synthetic 8 KiB blobs)
+                let man_p = "$stage_dir/haemo-update.json"
+                let _ = try std.sys.Fs.write( "$stage_dir/haemo-v2.exe", payload_v2)
+                let _ = try std.sys.write_text(man_p, std.json.encode(m2))
+                let st_p = "$dir/update-state.json"
+                let aud_p = "$dir/update-audit.jsonl"
+
+                let (ok_app, _, st_after) = update_apply_staged(man_p, pub_fp, st_p, aud_p, target_exe, rel_dir, false)
+                assert(ok_app)
+                assert(st_after.active_seq == 2)
+                assert(st_after.active_version == "0.1.0-alpha.11")
+                let cur_after = std.sys.Fs.read(target_exe) catch { std.sys.IoError { .. } => [] }
+                assert(cur_after.len() == 8192 && cur_after[4096] == 2)
+
+                // Re-applying same manifest rejected as replay
+                let (ok_rep, _, _) = update_apply_staged(man_p, pub_fp, st_p, aud_p, target_exe, rel_dir, false)
+                assert(!ok_rep)
+
+                // Verified rollback restores exact v1 bytes!
+                let (ok_rb, _, st_rb) = update_rollback_installed(st_p, aud_p, target_exe, false)
+                assert(ok_rb)
+                assert(st_rb.active_seq == 0)
+                let cur_rb = std.sys.Fs.read(target_exe) catch { std.sys.IoError { .. } => [] }
+                assert(cur_rb.len() == 8192 && cur_rb[4096] == 1)
+
+                WinShim.identity_destroy(id_pub)
+                WinShim.identity_destroy(id_rogue)
+                let _ = try tmp.close()
+            }
+        }
+    }
+}

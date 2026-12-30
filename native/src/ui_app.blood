@@ -6,7 +6,7 @@
 
 namespace haemo;
 
-pub const HAEMO_UI_VERSION: str = "v0.1.0-alpha.10"
+pub const HAEMO_UI_VERSION: str = "v0.1.0-alpha.11"
 
 pub struct UiAppState {
     // Persistent storage paths (injectable for headless unit tests!)
@@ -15,6 +15,10 @@ pub struct UiAppState {
     pub audit_path: str
     pub mesh_policy_path: str
     pub mesh_audit_path: str
+    pub update_state_path: str
+    pub update_audit_path: str
+    pub update_releases_dir: str
+    pub install_bin_path: str
     pub config_dir: str
     pub headless_mode: bool
 
@@ -72,6 +76,12 @@ pub struct UiAppState {
     pub trust_actor: ui.TextField
     pub trust_fp: ui.TextField
     pub trust_scopes: ui.TextField
+
+    // In-App Signed Self-Update & Rollback
+    pub upd_state: UpdateState
+    pub upd_manifest_field: ui.TextField
+    pub upd_pub_fp_field: ui.TextField
+    pub upd_preview_msg: str
 }
 
 pub enum UiMsg {
@@ -129,6 +139,12 @@ pub enum UiMsg {
     EnrollAttendedPeer
     RevokeAttendedPeer { fp: str }
     RefreshLogs
+    // Signed Self-Update
+    UpdManifestChanged { ch: ui.FieldChange }
+    UpdPubFpChanged { ch: ui.FieldChange }
+    CheckSignedUpdate
+    ApplySignedUpdate
+    RollbackSignedUpdate
 }
 
 priv fn mk_field(val: str) -> ui.TextField {
@@ -194,12 +210,16 @@ priv fn grant_scopes_summary(g: RootGrant) -> str {
 
 pub fn ui_state_init(
     peers_path: str, trust_path: str, audit_path: str, mesh_policy_path: str, mesh_audit_path: str,
+    update_state_path: str, update_audit_path: str, update_releases_dir: str, install_bin_path: str,
+    default_upd_manifest: str,
     config_dir: str, local_device: str, local_fp: str, preferred_ip: str, is_installed: bool, headless_mode: bool
 ) -> UiAppState needs { std.sys.Fs } {
     let book = address_book_load(peers_path)
     let trust = trust_store_load(trust_path)
     let mesh_pol = mesh_policy_load(mesh_policy_path, local_device)
     let recent_audit = load_recent_audit_lines(audit_path, mesh_audit_path)
+    let def_pub = if local_fp.len() == 64 { local_fp.clone() } else { "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc" }
+    let upd_state = update_state_load(update_state_path, def_pub, default_upd_manifest)
 
     let def_peer_name = "raider"
     let def_peer_ip = "127.0.0.1"
@@ -231,6 +251,10 @@ pub fn ui_state_init(
         audit_path: audit_path.clone(),
         mesh_policy_path: mesh_policy_path.clone(),
         mesh_audit_path: mesh_audit_path.clone(),
+        update_state_path: update_state_path.clone(),
+        update_audit_path: update_audit_path.clone(),
+        update_releases_dir: update_releases_dir.clone(),
+        install_bin_path: install_bin_path.clone(),
         config_dir: config_dir.clone(),
         headless_mode,
         local_device: local_device.clone(),
@@ -273,7 +297,11 @@ pub fn ui_state_init(
         mesh_en_jea: false,
         trust_actor: mk_field(""),
         trust_fp: mk_field(""),
-        trust_scopes: mk_field("connect,view,input,window,inspect,semantic,clipboard,file,audio")
+        trust_scopes: mk_field("connect,view,input,window,inspect,semantic,clipboard,file,audio"),
+        upd_manifest_field: mk_field(if upd_state.manifest_path.is_empty() { default_upd_manifest.clone() } else { upd_state.manifest_path.clone() }),
+        upd_pub_fp_field: mk_field(upd_state.pinned_publisher_fp.clone()),
+        upd_preview_msg: "",
+        upd_state
     }
 }
 
@@ -642,6 +670,27 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
                                     ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.UninstallShortcut)
                             }
                         }
+
+                        // In-App Signed Self-Update & Verified Rollback
+                        ui.kit.card(mut v, "card_upd", 14.0, 8.0, 10.0, t) { mut v =>
+                            v.text("upd_h", "Signed Self-Update & Rollback", h2_st)
+                            v.text("upd_meta",
+                                "Active: ${s.upd_state.active_version} (seq #${s.upd_state.active_seq})   |   Last-Good: ${if s.upd_state.last_good_version.is_empty() { "none" } else { s.upd_state.last_good_version.clone() }} (#${s.upd_state.last_good_seq})",
+                                mono_st)
+                            ui.kit.field(mut v, "f_uman", "Signed Update Manifest Path (.json)", s.upd_manifest_field, t) { move ch => UiMsg.UpdManifestChanged { ch } }
+                            ui.kit.field(mut v, "f_upub", "Pinned Publisher SPKI SHA-256 (64-hex)", s.upd_pub_fp_field, t) { move ch => UiMsg.UpdPubFpChanged { ch } }
+                            if !s.upd_preview_msg.is_empty() {
+                                v.text("upd_prev", s.upd_preview_msg, mono_st)
+                            }
+                            v.row("upd_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                ui.kit.button(mut v, "btn_uchk", "Check Signed Update",
+                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CheckSignedUpdate)
+                                ui.kit.button(mut v, "btn_uapp", "Verify & Apply Update",
+                                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.ApplySignedUpdate)
+                                ui.kit.button(mut v, "btn_urb", "Rollback",
+                                    ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RollbackSignedUpdate)
+                            }
+                        }
                     }
 
                     // Attended Enrolled Trust
@@ -717,7 +766,7 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
 
 // ---------- State Transitions & Real Side Effects ----------
 
-pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, std.Unsafe } {
+pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
     // Reap exited host child cleanly if it terminated externally
     if !s.headless_mode && s.host_child_h != 0 && !win_child_is_alive(s.host_child_h) {
         win_child_detach(s.host_child_h)
@@ -1050,6 +1099,41 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
             s.recent_audit = load_recent_audit_lines(s.audit_path, s.mesh_audit_path)
             ui_set_status(mut s, "Refreshed security and mesh audit logs.", .Accent)
         }
+        // --- Signed Self-Update ---
+        .UpdManifestChanged { ch } => { let _ = s.upd_manifest_field.apply_change(ch) }
+        .UpdPubFpChanged { ch } => { let _ = s.upd_pub_fp_field.apply_change(ch) }
+        .CheckSignedUpdate => {
+            let mp = s.upd_manifest_field.value.trim()
+            let pf = s.upd_pub_fp_field.value.trim()
+            let res = update_check_staged(mp, pf, s.upd_state.active_seq, win_now_unix_s())
+            if res.ok {
+                s.upd_preview_msg = "VERIFIED: ${res.version} (seq #${res.sequence}, channel=${res.channel}, sha=${short_fp_str(res.sha256)})"
+                ui_set_status(mut s, "Signed update verified: ${res.version} (seq #${res.sequence}). Ready to apply.", .Ok)
+            } else {
+                s.upd_preview_msg = "Rejected: ${res.error}"
+                ui_set_status(mut s, "Signed update check failed: ${res.error}", .Warn)
+            }
+        }
+        .ApplySignedUpdate => {
+            let mp = s.upd_manifest_field.value.trim()
+            let pf = s.upd_pub_fp_field.value.trim()
+            let (ok, msg_s, next_st) = update_apply_staged(
+                mp, pf, s.update_state_path, s.update_audit_path,
+                s.install_bin_path, s.update_releases_dir, !s.headless_mode
+            )
+            s.upd_state = next_st
+            s.upd_preview_msg = msg_s.clone()
+            ui_set_status(mut s, msg_s, if ok { .Ok } else { .Danger })
+        }
+        .RollbackSignedUpdate => {
+            let (ok, msg_s, next_st) = update_rollback_installed(
+                s.update_state_path, s.update_audit_path,
+                s.install_bin_path, !s.headless_mode
+            )
+            s.upd_state = next_st
+            s.upd_preview_msg = msg_s.clone()
+            ui_set_status(mut s, msg_s, if ok { .Warn } else { .Danger })
+        }
     }
     let _ = cmds
 }
@@ -1064,6 +1148,9 @@ pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
     let st = ui_state_init(
         default_peers_path(), default_trust_path(), default_audit_path(),
         default_mesh_policy_path(), default_mesh_audit_path(),
+        default_update_state_path(), default_update_audit_path(),
+        default_update_releases_dir(), default_install_bin_path(),
+        default_update_staging_manifest_path(),
         cfg_dir, dev, lfp, pref_ip, is_haemo_installed(), false
     )
     let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
@@ -1105,16 +1192,19 @@ test "headless_blood_desktop_ui_workflows" {
     provide { std.sys.Host } {
         provide { std.Unsafe } {
             provide { WinDll } {
-            provide { ui.WindowHost } {
-                let tmp = std.r#test.TempDir.with_prefix("haemo_ui_test_") catch { std.sys.IoError { .. } => { assert(false); return } }
-                let dir = tmp.path()
-                let fp_local = "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc"
-                let fp_peer  = "a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45"
-                let st = ui_state_init(
-                    "$dir/peers.json", "$dir/trust.json", "$dir/audit.jsonl",
-                    "$dir/mesh_policy.json", "$dir/mesh-audit.jsonl",
-                    dir, "zerorequiem", fp_local, "100.127.29.108", false, true
-                )
+                provide { WinShim } {
+                provide { ui.WindowHost } {
+                    let tmp = std.r#test.TempDir.with_prefix("haemo_ui_test_") catch { std.sys.IoError { .. } => { assert(false); return } }
+                    let dir = tmp.path()
+                    let fp_local = "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc"
+                    let fp_peer  = "a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45"
+                    let st = ui_state_init(
+                        "$dir/peers.json", "$dir/trust.json", "$dir/audit.jsonl",
+                        "$dir/mesh_policy.json", "$dir/mesh-audit.jsonl",
+                        "$dir/update-state.json", "$dir/update-audit.jsonl",
+                        "$dir/releases", "$dir/haemo.exe", "$dir/staging/haemo-update.json",
+                        dir, "zerorequiem", fp_local, "100.127.29.108", false, true
+                    )
                 let r = ui.app.Runner.open_headless<ui.app.Main, UiMsg>()
                 let step1 = r.next(mut st, { _, mut sh =>
                     sh.window(ui.app.MAIN, "Haemo Remote Test", 980.0, 720.0)
@@ -1149,8 +1239,10 @@ test "headless_blood_desktop_ui_workflows" {
                 assert(r.send(mut st, ui.app.MAIN, UiMsg.RevokeMeshGrant { grant_id: "rg-owner-1" }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
                 assert(st.mesh_pol.revoked_grant_ids.contains("rg-owner-1"))
 
-                // 3. Switch to Peers & Activity tab, render cleanly
+                // 3. Switch to Peers & Activity tab, check missing manifest fails closed, render cleanly
                 assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 2 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                assert(r.send(mut st, ui.app.MAIN, UiMsg.CheckSignedUpdate, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                assert(st.upd_preview_msg.contains("manifest_not_found"))
                 assert(r.next(mut st, { _, mut sh =>
                     sh.window(ui.app.MAIN, "Haemo Remote Test", 980.0, 720.0)
                 }, { _, cur, mut v =>
@@ -1159,8 +1251,9 @@ test "headless_blood_desktop_ui_workflows" {
                     ui_handle_msg(mut cur, move m, mut cmds)
                 }))
                 let _ = try tmp.close()
+                }
+                }
             }
         }
     }
-}
 }

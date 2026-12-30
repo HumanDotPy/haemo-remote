@@ -2039,8 +2039,71 @@ pub fn main() -> u8 {
                     }
                     let cmd = args[0]
                     if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.10)\nUsage: haemo <ui|install|uninstall|invite|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|mesh-contract|mesh-enroll|mesh-policy|mesh-delegate|mesh-call|bench|bench-remote|selftest>\n")
+                        print_out("Haemo Remote (Blood-native v0.1.0-alpha.11)\nUsage: haemo <ui|install|uninstall|update|invite|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|mesh-contract|mesh-enroll|mesh-policy|mesh-delegate|mesh-call|bench|bench-remote|selftest>\n")
                         return 0
+                    }
+                    if cmd == "update" {
+                        let sub = if args.len() >= 2 { args[1].clone() } else { "status" }
+                        let st_p = default_update_state_path()
+                        let aud_p = default_update_audit_path()
+                        let man_p = default_update_staging_manifest_path()
+                        let pub_fp = "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc"
+                        let bin_p = ""
+                        let out_dir = "${default_config_dir()}\\staging"
+                        let pub_name = "zerorequiem"
+                        let channel = "haemo-test"
+                        let seq: u64 = 1
+                        let ver = "0.1.0-alpha.11"
+                        let ttl_s: u64 = 86400
+                        let i: u64 = 2
+                        while i < args.len() {
+                            if args[i] == "--manifest" && i + 1 < args.len() { man_p = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--publisher-fp" && i + 1 < args.len() { pub_fp = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--bin" && i + 1 < args.len() { bin_p = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--out-dir" && i + 1 < args.len() { out_dir = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--name" && i + 1 < args.len() { pub_name = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--channel" && i + 1 < args.len() { channel = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--seq" && i + 1 < args.len() { seq = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }; i += 2 }
+                            else if args[i] == "--version" && i + 1 < args.len() { ver = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--ttl-s" && i + 1 < args.len() { ttl_s = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 86400, std.Overflow { .. } => 86400 }; i += 2 }
+                            else { i += 1 }
+                        }
+                        if sub == "status" {
+                            let st = update_state_load(st_p, pub_fp, man_p)
+                            print_out("${std.json.encode(st)}\n")
+                            return 0
+                        }
+                        if sub == "sign" {
+                            if bin_p.is_empty() {
+                                std.sys.Stdio.eprintln("Usage: haemo update sign --bin <HAEMO_EXE> --seq <N> --version <VER> [--out-dir DIR] [--name zerorequiem]")
+                                return 2
+                            }
+                            let (ok, msg) = update_stage_signed_package(pub_name, channel, seq, ver, ttl_s, bin_p, out_dir)
+                            print_out("$msg\n")
+                            return if ok { 0 } else { 1 }
+                        }
+                        if sub == "check" {
+                            let st = update_state_load(st_p, pub_fp, man_p)
+                            let r = update_check_staged(man_p, pub_fp, st.active_seq, win_now_unix_s())
+                            if r.ok {
+                                print_out("{\"ok\":true,\"version\":\"${r.version}\",\"sequence\":${r.sequence},\"sha256\":\"${r.sha256}\",\"channel\":\"${r.channel}\"}\n")
+                                return 0
+                            }
+                            print_out("{\"ok\":false,\"error\":\"${r.error}\"}\n")
+                            return 1
+                        }
+                        if sub == "apply" {
+                            let (ok, msg, _) = update_apply_staged(man_p, pub_fp, st_p, aud_p, default_install_bin_path(), default_update_releases_dir(), true)
+                            print_out("$msg\n")
+                            return if ok { 0 } else { 1 }
+                        }
+                        if sub == "rollback" {
+                            let (ok, msg, _) = update_rollback_installed(st_p, aud_p, default_install_bin_path(), true)
+                            print_out("$msg\n")
+                            return if ok { 0 } else { 1 }
+                        }
+                        std.sys.Stdio.eprintln("Usage: haemo update <status|sign|check|apply|rollback>")
+                        return 2
                     }
                     if cmd == "install" {
                         let (ok, msg) = install_haemo_self()

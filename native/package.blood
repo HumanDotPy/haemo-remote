@@ -1,6 +1,6 @@
 Package {
     name: "haemo"
-    version: "0.1.0-alpha.10"
+    version: "0.1.0-alpha.11"
     entry: "haemo.main"
     windows: Windows {
         product: "Haemo Remote"
@@ -187,6 +187,26 @@ Package {
                 "advapi32"
             ]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+        macos: Link {
+            c_sources: [
+                "platform/macos/mac_tls_crypto.c",
+                "platform/macos/mac_capture_ax.c",
+                "platform/posix/posix_media_fallback.c"
+            ]
+            include_dirs: ["platform"]
+            frameworks: ["CoreFoundation", "Security", "CoreGraphics", "ApplicationServices"]
+        }
+        linux: Link {
+            c_sources: [
+                "platform/linux/linux_tls_crypto.c",
+                "platform/linux/linux_capture_atspi.c",
+                "platform/posix/posix_media_fallback.c"
+            ]
+            include_dirs: ["platform"]
+            c_flags: ["-DHAEMO_LINUX_X11"]
+            libs: ["ssl", "crypto", "X11", "Xrandr"]
+            ld_flags: ["-pthread"]
         }
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }]
