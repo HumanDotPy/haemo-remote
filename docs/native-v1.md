@@ -1,6 +1,6 @@
 # Haemo Remote — Blood-Native Windows Vertical Slice (v1-compatible)
 
-Branch: `haemo/blood-native-v1` (preserving `protocol/v1.json`, `sdk.mjs`, `cli.mjs`, `gates.mjs`, and `build.mjs` unchanged).
+Branch `haemo/blood-native-v1` shares `protocol/v1.json` with the [Blood contract kit](../kit/src/sdk.blood). Build the independent simulator with the [kit instructions](../README.md).
 
 ## Architecture & Language Boundary
 

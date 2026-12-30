@@ -1,5 +1,5 @@
 // Haemo Remote — Pure Blood v1 Control Protocol Validator & Contract
-// Enforces protocol/v1.json identically to sdk.mjs:
+// Shares protocol/v1.json with the Blood contract kit.
 // - 64 KiB max message size before parsing
 // - Closed JSON schemas (no extra keys, exact required fields)
 // - Duplicate JSON key rejection at every object level
