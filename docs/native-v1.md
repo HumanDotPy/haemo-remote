@@ -48,15 +48,15 @@ Built with `blood 0.0.22` into C: scratch (`--db C:/Users/WillR/AppData/Local/Ha
 
 Direct Tailscale LAN path (`tailscale ping` = **2 ms**). Both peers mutually authenticate via Schannel TLS 1.3 with deterministic SPKI SHA-256 pinning (wrong-pin rejected immediately with exit code 1 in 131 ms).
 
-| Metric | Before Client `TCP_NODELAY` + Coalescing | After Client Fix (Host Pending Update) |
-| --- | --- | --- |
-| Cold mTLS 1.3 handshake (over Tailscale) | **37.7 ms** | **76.8 ms** (cold Wi-Fi variance) |
-| Control `monitor.list` RTT (N=30) | **101.7 ms med / 140.1 ms p95** | **51.4 ms med / 56.6 ms p95** (2× drop; remaining ~48 ms is host-side old build Delayed ACK) |
-| Remote `screen.capture` (1920×1080 PNG+SHA-256) | **194.0 ms** | **119.1 ms** |
-| Live 1080p DXGI→HRM1→mTLS→dec keyframe | **356.4 ms** (1.09 MiB wire) | **325.5 ms** (1.09 MiB wire) |
-| Live 1080p steady frame / rate / stalls>100ms | **131.7 ms med / ~8 fps / 20 stalls** | **78.1 ms med / ~13 fps / 2 stalls** (23/29 static skips, 473 KiB/s avg) |
-| Full reconnect (mTLS + open + topology + keyframe) | **736.1 ms** | **579.2 ms** |
-| Live Remote MCP stdio (`haemo mcp --remote`) | — | **449 ms** full initialize + `session.open` + `monitor.list` |
+| Metric | Before `TCP_NODELAY` + Coalescing | Client-Only Fix | Both Ends Fixed (`zerorequiem` ↔ `raider`) |
+| --- | --- | --- | --- |
+| Cold mTLS 1.3 handshake (over Tailscale) | **37.7 ms** | **76.8 ms** | **136.2 ms** (cold Wi-Fi variance) |
+| Control `monitor.list` RTT (N=30) | **101.7 ms med / 140.1 ms p95** | **51.4 ms med / 56.6 ms p95** | **2.28 ms med / 44.9 ms p95** (**44.5× faster**, 0.28 ms over 2 ms `tailscale ping`!) |
+| Remote `screen.capture` (1920×1080 PNG+SHA-256) | **194.0 ms** | **119.1 ms** | **253.2 ms** (capture+encode); **`965 ms`** full E2E capture + 6.22 MiB `CHAN_TRANSFER` + BCrypt SHA-256 verify |
+| Live 1080p DXGI→HRM1→mTLS→dec keyframe | **356.4 ms** (1.09 MiB wire) | **325.5 ms** (1.09 MiB wire) | **212.0 ms** (**261 KiB** wire, 31× lossless compression) |
+| Live 1080p steady frame / rate / stalls>100ms | **131.7 ms med / ~8 fps / 20 stalls** | **78.1 ms med / ~13 fps / 2 stalls** | **26.2 ms med / ~24 fps / 1 stall** (includes 16 ms DXGI static wait; 24/29 `< 1 µs` static skips) |
+| Full reconnect (mTLS + open + topology + keyframe) | **736.1 ms** | **579.2 ms** | **362.9 ms** (`ok=true`) |
+| Live Remote MCP stdio (`haemo mcp --remote`) | — | **449 ms** | **449 ms** full `initialize` + `session.open` + `monitor.list` |
 
 ## Coordination Notes for Remote Veins (Astra)
 

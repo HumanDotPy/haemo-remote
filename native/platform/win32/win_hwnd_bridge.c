@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #define ID_BTN_STOP_REVOKE 4001
 #define HOTKEY_REVOKE_ID   4002
@@ -265,6 +266,15 @@ int32_t haemo_viewer_is_open(uint64_t h) {
     return (v && !InterlockedCompareExchange(&v->closed, 0, 0) && v->hwnd && IsWindow(v->hwnd)) ? 1 : 0;
 }
 
+void haemo_viewer_set_title(uint64_t h, const uint8_t *title, size_t len) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    if (!v || !v->hwnd || !IsWindow(v->hwnd) || !title || len == 0) return;
+    wchar_t wbuf[256];
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)title, (int)len, wbuf, 255);
+    wbuf[n > 0 ? n : 0] = 0;
+    SetWindowTextW(v->hwnd, wbuf);
+}
+
 // Pop next viewer input event into out3 = [kind, a, b]. Returns 1 if event popped, 0 if empty.
 int32_t haemo_viewer_poll_event(uint64_t h, int32_t *out3, size_t len) {
     HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
@@ -385,6 +395,124 @@ void haemo_synth_target_close(uint64_t h) {
     if (t->thread) { WaitForSingleObject(t->thread, 2000); CloseHandle(t->thread); }
     if (t->ready_evt) CloseHandle(t->ready_evt);
     free(t);
+}
+
+// Accessible Win32 Host/Connect Launcher Dialog (when haemo.exe is double-clicked with no CLI args)
+// Returns: 1 = Host, 2 = Connect (view-only), 3 = Connect (with input), 0 = Cancelled.
+// Writes "ip|port|device|pin" UTF-8 into out_cfg.
+#define ID_L_IP      6001
+#define ID_L_PORT    6002
+#define ID_L_DEV     6003
+#define ID_L_PIN     6004
+#define ID_L_INPUT   6005
+#define ID_L_HOST    6006
+#define ID_L_CONN    6007
+
+typedef struct LauncherState {
+    int32_t action;
+    char    result[512];
+    char    local_fp[80];
+    HWND    h_ip, h_port, h_dev, h_pin, h_inp;
+} LauncherState;
+
+static void get_ctrl_utf8(HWND h, char *out, size_t cap) {
+    wchar_t w[256];
+    int n = GetWindowTextW(h, w, 255);
+    w[n > 0 ? n : 0] = 0;
+    int u = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap - 1, NULL, NULL);
+    if (u <= 0) out[0] = 0;
+    else out[cap - 1] = 0;
+}
+
+static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    LauncherState *st = (LauncherState *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            st = (LauncherState *)((CREATESTRUCTW *)lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)st);
+            wchar_t wfp[128];
+            MultiByteToWideChar(CP_UTF8, 0, st->local_fp, -1, wfp, 127);
+            CreateWindowExW(0, L"STATIC", L"Local SPKI SHA-256 Fingerprint:", WS_CHILD | WS_VISIBLE,
+                            16, 14, 240, 20, hwnd, NULL, NULL, NULL);
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", wfp, WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP,
+                            16, 36, 440, 24, hwnd, NULL, NULL, NULL);
+
+            CreateWindowExW(0, L"STATIC", L"Bind / Remote IPv4:", WS_CHILD | WS_VISIBLE,
+                            16, 72, 140, 20, hwnd, NULL, NULL, NULL);
+            st->h_ip = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"127.0.0.1", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                            160, 70, 170, 24, hwnd, (HMENU)(uintptr_t)ID_L_IP, NULL, NULL);
+
+            CreateWindowExW(0, L"STATIC", L"Port:", WS_CHILD | WS_VISIBLE,
+                            340, 72, 40, 20, hwnd, NULL, NULL, NULL);
+            st->h_port = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"7443", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP,
+                            386, 70, 70, 24, hwnd, (HMENU)(uintptr_t)ID_L_PORT, NULL, NULL);
+
+            CreateWindowExW(0, L"STATIC", L"Device Name:", WS_CHILD | WS_VISIBLE,
+                            16, 106, 140, 20, hwnd, NULL, NULL, NULL);
+            st->h_dev = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"local-host", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                            160, 104, 296, 24, hwnd, (HMENU)(uintptr_t)ID_L_DEV, NULL, NULL);
+
+            CreateWindowExW(0, L"STATIC", L"Host Pin (optional):", WS_CHILD | WS_VISIBLE,
+                            16, 140, 140, 20, hwnd, NULL, NULL, NULL);
+            st->h_pin = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                            160, 138, 296, 24, hwnd, (HMENU)(uintptr_t)ID_L_PIN, NULL, NULL);
+
+            st->h_inp = CreateWindowExW(0, L"BUTTON", L"Request Remote Input (default: View-Only)",
+                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                            16, 174, 340, 24, hwnd, (HMENU)(uintptr_t)ID_L_INPUT, NULL, NULL);
+
+            CreateWindowExW(0, L"BUTTON", L"Start Hosting (Attended)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                            16, 212, 210, 34, hwnd, (HMENU)(uintptr_t)ID_L_HOST, NULL, NULL);
+            CreateWindowExW(0, L"BUTTON", L"Connect Viewer", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                            246, 212, 210, 34, hwnd, (HMENU)(uintptr_t)ID_L_CONN, NULL, NULL);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (st && (LOWORD(wp) == ID_L_HOST || LOWORD(wp) == ID_L_CONN)) {
+                char ip[64], port[16], dev[64], pin[80];
+                get_ctrl_utf8(st->h_ip, ip, sizeof(ip));
+                get_ctrl_utf8(st->h_port, port, sizeof(port));
+                get_ctrl_utf8(st->h_dev, dev, sizeof(dev));
+                get_ctrl_utf8(st->h_pin, pin, sizeof(pin));
+                int want_in = (SendMessageW(st->h_inp, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                st->action = (LOWORD(wp) == ID_L_HOST) ? 1 : (want_in ? 3 : 2);
+                snprintf(st->result, sizeof(st->result), "%s|%s|%s|%s", ip, port, dev, pin);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE: DestroyWindow(hwnd); return 0;
+        case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int32_t haemo_ui_launcher(const uint8_t *local_fp, size_t fp_len, uint8_t *out_cfg, size_t out_cap) {
+    LauncherState st; memset(&st, 0, sizeof(st));
+    size_t n = fp_len < 64 ? fp_len : 64;
+    if (local_fp && n > 0) memcpy(st.local_fp, local_fp, n);
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = launcher_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"HaemoLauncherClass";
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Haemo Remote — Host or Connect",
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 490, 300, NULL, NULL, wc.hInstance, &st);
+    if (!hwnd) return 0;
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    if (st.action > 0 && out_cfg && out_cap > 0) {
+        size_t rlen = strlen(st.result);
+        if (rlen > out_cap) rlen = out_cap;
+        memcpy(out_cfg, st.result, rlen);
+    }
+    return st.action;
 }
 
 // Tiny callback adapter for EnumDisplayMonitors so Blood receives flat monitor rects without a C callback thunk

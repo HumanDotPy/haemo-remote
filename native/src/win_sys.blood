@@ -179,8 +179,10 @@ pub shareable extern service WinShim {
     fn viewer_open(title: [u8]) -> u64 = "haemo_viewer_open";
     fn viewer_present(h: u64, bgra: [u8], w: i32, h_px: i32) -> i32 = "haemo_viewer_present";
     fn viewer_is_open(h: u64) -> i32 = "haemo_viewer_is_open";
+    fn viewer_set_title(h: u64, title: [u8]) = "haemo_viewer_set_title";
     fn viewer_poll_event(h: u64, mut out3: [i32]) -> i32 = "haemo_viewer_poll_event";
     fn viewer_close(h: u64) = "haemo_viewer_close";
+    fn ui_launcher(local_fp: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_launcher";
 
     fn synth_open() -> u64 = "haemo_synth_target_open";
     fn synth_hwnd(h: u64) -> u64 = "haemo_synth_target_hwnd";
@@ -667,6 +669,17 @@ pub fn prompt_attended_consent(peer_fp: str, scopes_csv: str) -> bool needs { Wi
     // MB_YESNO (4) | MB_ICONQUESTION (0x20) | MB_DEFBUTTON2 (0x100) | MB_TOPMOST (0x40000) | MB_SETFOREGROUND (0x10000)
     let res = WinDll.message_box_w(0, wmsg, wcap, 0x00050124)
     res == 6 // IDYES
+}
+
+// Separate direction-specific consent prompt for clipboard/file transfers (never auto-executes, previews kind/size/name)
+pub fn prompt_transfer_consent(peer_fp: str, kind: str, direction: str, name: str, byte_len: u64) -> bool needs { WinDll } {
+    let short_fp = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
+    let msg = "Haemo Remote - Transfer Approval Required\n\nPeer SHA-256: $short_fp...\nKind: $kind\nDirection: $direction\nItem: $name\nSize: $byte_len bytes\n\nApprove this single transfer? (Files are staged in quarantine, SHA-256 verified, and never executed.)"
+    let cap = "Haemo Remote - Transfer Consent"
+    let wmsg = std.sys.utf8_to_utf16_nul(msg)
+    let wcap = std.sys.utf8_to_utf16_nul(cap)
+    let res = WinDll.message_box_w(0, wmsg, wcap, 0x00050124)
+    res == 6
 }
 
 pub fn get_cursor_xy() -> (i32, i32) needs { WinDll } {
