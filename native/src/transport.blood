@@ -13,6 +13,7 @@ pub const CHAN_CONTROL: u8 = 0
 pub const CHAN_MEDIA: u8 = 1
 pub const CHAN_TRANSFER: u8 = 2
 pub const CHAN_AUDIO: u8 = 3
+pub const CHAN_MESH: u8 = 4
 
 pub const KIND_HELLO: u8 = 1
 pub const KIND_REQUEST: u8 = 2
@@ -38,8 +39,11 @@ pub const KIND_FILE_END: u8 = 27
 pub const KIND_FILE_ACK: u8 = 28
 pub const KIND_AUDIO_FRAME: u8 = 30
 pub const KIND_AUDIO_PULL: u8 = 31
+pub const KIND_MESH_REQ: u8 = 40
+pub const KIND_MESH_RESP: u8 = 41
 
 pub const MAX_MEDIA_FRAME_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_MESH_FRAME_BYTES: u64 = 8 * 1024 * 1024
 
 pub struct WireFrame {
     pub ok: bool
@@ -86,7 +90,9 @@ priv fn parse_frame_len(hdr: [u8]) -> u64 {
 }
 
 pub fn tls_send_frame(tls: u64, channel: u8, kind: u8, payload: [u8]) -> bool needs { WinShim } {
-    let max_len = if channel == CHAN_CONTROL { MAX_CONTROL_LINE_BYTES } else { MAX_MEDIA_FRAME_BYTES }
+    let max_len = if channel == CHAN_CONTROL { MAX_CONTROL_LINE_BYTES }
+                  else if channel == CHAN_MESH { MAX_MESH_FRAME_BYTES }
+                  else { MAX_MEDIA_FRAME_BYTES }
     if payload.len() > max_len { return false }
     // Coalesce header + payload into ONE TLS record & ONE send() syscall (zero Nagle/Delayed-ACK penalty!)
     let b = std.bytes.Bytes.with_capacity(8 + payload.len())
@@ -107,7 +113,9 @@ pub fn tls_recv_frame(tls: u64) -> WireFrame needs { WinShim } {
     let ch = hdr[0]
     let kd = hdr[1]
     let plen = parse_frame_len(hdr)
-    let max_len = if ch == CHAN_CONTROL { MAX_CONTROL_LINE_BYTES } else { MAX_MEDIA_FRAME_BYTES }
+    let max_len = if ch == CHAN_CONTROL { MAX_CONTROL_LINE_BYTES }
+                  else if ch == CHAN_MESH { MAX_MESH_FRAME_BYTES }
+                  else { MAX_MEDIA_FRAME_BYTES }
     if plen > max_len {
         return WireFrame { ok: false, channel: ch, kind: kd, payload: [] }
     }
@@ -151,7 +159,7 @@ pub fn raw_recv_frame(sock: u64) -> WireFrame needs { WinDll } {
 // Version & capability negotiation over authenticated TLS 1.3 before any v1 request dispatch.
 // Format: "v1|min=1|max=1|caps=dxgi,hrm1,uia"
 pub fn tls_handshake_hello_client(tls: u64, min_ver: u32, max_ver: u32) -> u32 needs { WinShim } {
-    let msg = "v1|min=$min_ver|max=$max_ver|caps=dxgi,hrm1,uia"
+    let msg = "v1|min=$min_ver|max=$max_ver|caps=dxgi,hrm1,uia,cua_v1,mesh_v1"
     if !tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, std.bytes.of_str(msg)) { return 0 }
     let reply = tls_recv_frame(tls)
     if !reply.ok || reply.channel != CHAN_CONTROL || reply.kind != KIND_HELLO { return 0 }
@@ -164,7 +172,7 @@ pub fn tls_handshake_hello_server(tls: u64) -> u32 needs { WinShim } {
     if !req.ok || req.channel != CHAN_CONTROL || req.kind != KIND_HELLO { return 0 }
     let txt = std.text.from_utf8(req.payload) catch { std.Malformed { .. } => "" }
     let ver: u32 = if txt.contains("min=1") && txt.contains("max=1") { 1 } else { 0 }
-    let resp = if ver == 1 { "ok|v=1|caps=dxgi,hrm1,uia" } else { "err|incompatible" }
+    let resp = if ver == 1 { "ok|v=1|caps=dxgi,hrm1,uia,cua_v1,mesh_v1" } else { "err|incompatible" }
     let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, std.bytes.of_str(resp))
     ver
 }

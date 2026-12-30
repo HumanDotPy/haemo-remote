@@ -1276,3 +1276,162 @@ int32_t haemo_enum_monitors_raw(int64_t *out_rows, size_t out_cap_i64) {
     }
     return n;
 }
+
+// ---------- Visible Local Owner Mesh Enrollment Dialog (Segoe UI, Clear Device/Scope/Expiry Consent) ----------
+
+#define ID_ME_ACTOR   6101
+#define ID_ME_FP      6102
+#define ID_ME_FSROOT  6103
+#define ID_ME_CUAWIN  6104
+#define ID_ME_HOURS   6105
+#define ID_ME_DEPTH   6106
+#define ID_ME_CHK_FS  6107
+#define ID_ME_CHK_RES 6108
+#define ID_ME_CHK_CMP 6109
+#define ID_ME_CHK_AGT 6110
+#define ID_ME_CHK_CUA 6111
+#define ID_ME_CHK_JEA 6112
+#define ID_ME_OK      6120
+#define ID_ME_CANCEL  6121
+
+typedef struct MeshEnrollState {
+    wchar_t dev[64];
+    wchar_t lfp[80];
+    wchar_t actor[64];
+    wchar_t pfp[80];
+    wchar_t fsroot[260];
+    wchar_t cuawin[128];
+    HFONT   font;
+    HWND    h_actor, h_fp, h_fs, h_cua, h_hrs, h_dep;
+    HWND    c_fs, c_res, c_cmp, c_agt, c_cua, c_jea;
+    int     approved;
+    char    result[1024];
+} MeshEnrollState;
+
+static void me_utf8_to_w(const uint8_t *s, size_t n, wchar_t *dst, int cap) {
+    if (!s || n == 0 || cap <= 1) { if (cap > 0) dst[0] = 0; return; }
+    int r = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, dst, cap - 1);
+    dst[r > 0 ? r : 0] = 0;
+}
+
+static void me_get_u8(HWND h, char *out, int cap) {
+    wchar_t w[260] = {0};
+    GetWindowTextW(h, w, 259);
+    int r = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap - 1, NULL, NULL);
+    out[r > 0 ? r - 1 : 0] = 0;
+}
+
+static LRESULT CALLBACK mesh_enroll_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    MeshEnrollState *st = (MeshEnrollState *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            st = (MeshEnrollState *)((CREATESTRUCTW *)lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)st);
+            st->font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            wchar_t hdr[256];
+            _snwprintf(hdr, 255, L"Local Device: %s   |   Mode: owner_agent_mesh (separate from attended support)\nLocal SPKI: %.24s...", st->dev, st->lfp);
+            HWND h0 = CreateWindowExW(0, L"STATIC", hdr, WS_CHILD | WS_VISIBLE, 16, 12, 580, 38, hwnd, NULL, NULL, NULL);
+            SendMessageW(h0, WM_SETFONT, (WPARAM)st->font, TRUE);
+
+            HWND l1 = CreateWindowExW(0, L"STATIC", L"Authorized Lead Actor:", WS_CHILD | WS_VISIBLE, 16, 58, 160, 22, hwnd, NULL, NULL, NULL);
+            st->h_actor = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", st->actor, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 180, 56, 416, 24, hwnd, (HMENU)ID_ME_ACTOR, NULL, NULL);
+            HWND l2 = CreateWindowExW(0, L"STATIC", L"Lead SPKI SHA-256 Pin:", WS_CHILD | WS_VISIBLE, 16, 88, 160, 22, hwnd, NULL, NULL, NULL);
+            st->h_fp = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", st->pfp, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 180, 86, 416, 24, hwnd, (HMENU)ID_ME_FP, NULL, NULL);
+            HWND l3 = CreateWindowExW(0, L"STATIC", L"Confined FS/Compute Root:", WS_CHILD | WS_VISIBLE, 16, 118, 160, 22, hwnd, NULL, NULL, NULL);
+            st->h_fs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", st->fsroot, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 180, 116, 416, 24, hwnd, (HMENU)ID_ME_FSROOT, NULL, NULL);
+            HWND l4 = CreateWindowExW(0, L"STATIC", L"Permitted CUA Window:", WS_CHILD | WS_VISIBLE, 16, 148, 160, 22, hwnd, NULL, NULL, NULL);
+            st->h_cua = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", st->cuawin, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 180, 146, 416, 24, hwnd, (HMENU)ID_ME_CUAWIN, NULL, NULL);
+            HWND l5 = CreateWindowExW(0, L"STATIC", L"Expiry (hours) / Max Depth:", WS_CHILD | WS_VISIBLE, 16, 178, 160, 22, hwnd, NULL, NULL, NULL);
+            st->h_hrs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"24", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 180, 176, 80, 24, hwnd, (HMENU)ID_ME_HOURS, NULL, NULL);
+            st->h_dep = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"2", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 276, 176, 60, 24, hwnd, (HMENU)ID_ME_DEPTH, NULL, NULL);
+
+            st->c_fs  = CreateWindowExW(0, L"BUTTON", L"fs (list, stat, read, write, patch, digest under root)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 16, 214, 570, 22, hwnd, (HMENU)ID_ME_CHK_FS, NULL, NULL);
+            st->c_res = CreateWindowExW(0, L"BUTTON", L"resource (live CPU/RAM/disk/WinBlood sample & bounded reserve)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 16, 238, 570, 22, hwnd, (HMENU)ID_ME_CHK_RES, NULL, NULL);
+            st->c_cmp = CreateWindowExW(0, L"BUTTON", L"compute (non-destructive workspace-hash / veins-stats / blood check)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 16, 262, 570, 22, hwnd, (HMENU)ID_ME_CHK_CMP, NULL, NULL);
+            st->c_agt = CreateWindowExW(0, L"BUTTON", L"agent (native harness & read-only codex/opencode version probes)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 16, 286, 570, 22, hwnd, (HMENU)ID_ME_CHK_AGT, NULL, NULL);
+            st->c_cua = CreateWindowExW(0, L"BUTTON", L"cua (background-first UIA & screenshot for permitted window only)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 16, 310, 570, 22, hwnd, (HMENU)ID_ME_CHK_CUA, NULL, NULL);
+            st->c_jea = CreateWindowExW(0, L"BUTTON", L"admin_jea (read-only status/winget.list; privileged verbs still require separate UAC service)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 16, 334, 580, 22, hwnd, (HMENU)ID_ME_CHK_JEA, NULL, NULL);
+            SendMessageW(st->c_fs, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(st->c_res, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(st->c_cmp, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(st->c_agt, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(st->c_cua, BM_SETCHECK, BST_CHECKED, 0);
+            // admin_jea intentionally UNCHECKED by default!
+
+            HWND b_ok = CreateWindowExW(0, L"BUTTON", L"Approve & Save Local Policy", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 290, 372, 200, 32, hwnd, (HMENU)ID_ME_OK, NULL, NULL);
+            HWND b_ca = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 502, 372, 94, 32, hwnd, (HMENU)ID_ME_CANCEL, NULL, NULL);
+            HWND ws[] = { l1, st->h_actor, l2, st->h_fp, l3, st->h_fs, l4, st->h_cua, l5, st->h_hrs, st->h_dep, st->c_fs, st->c_res, st->c_cmp, st->c_agt, st->c_cua, st->c_jea, b_ok, b_ca };
+            for (size_t i = 0; i < sizeof(ws) / sizeof(ws[0]); i++) SendMessageW(ws[i], WM_SETFONT, (WPARAM)st->font, TRUE);
+            return 0;
+        }
+        case WM_COMMAND: {
+            int cid = LOWORD(wp);
+            if (cid == ID_ME_OK && st) {
+                char act[64], fp[80], fsr[260], cuaw[128], hrs[16], dep[16];
+                me_get_u8(st->h_actor, act, sizeof(act));
+                me_get_u8(st->h_fp, fp, sizeof(fp));
+                me_get_u8(st->h_fs, fsr, sizeof(fsr));
+                me_get_u8(st->h_cua, cuaw, sizeof(cuaw));
+                me_get_u8(st->h_hrs, hrs, sizeof(hrs));
+                me_get_u8(st->h_dep, dep, sizeof(dep));
+                int f_fs  = (SendMessageW(st->c_fs, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                int f_res = (SendMessageW(st->c_res, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                int f_cmp = (SendMessageW(st->c_cmp, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                int f_agt = (SendMessageW(st->c_agt, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                int f_cua = (SendMessageW(st->c_cua, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                int f_jea = (SendMessageW(st->c_jea, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                snprintf(st->result, sizeof(st->result), "%s|%s|%s|%s|%s|%s|%d%d%d%d%d%d",
+                         act, fp, fsr, cuaw, hrs, dep, f_fs, f_res, f_cmp, f_agt, f_cua, f_jea);
+                st->approved = 1;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (cid == ID_ME_CANCEL) { DestroyWindow(hwnd); return 0; }
+            break;
+        }
+        case WM_DESTROY:
+            if (st && st->font) { DeleteObject(st->font); st->font = NULL; }
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int32_t haemo_ui_mesh_enroll_dialog(const uint8_t *dev, size_t dev_len,
+                                    const uint8_t *lfp, size_t lfp_len,
+                                    const uint8_t *actor, size_t actor_len,
+                                    const uint8_t *pfp, size_t pfp_len,
+                                    const uint8_t *fsroot, size_t fs_len,
+                                    const uint8_t *cuawin, size_t cua_len,
+                                    uint8_t *out_cfg, size_t out_cap) {
+    MeshEnrollState st; memset(&st, 0, sizeof(st));
+    me_utf8_to_w(dev, dev_len, st.dev, 64);
+    me_utf8_to_w(lfp, lfp_len, st.lfp, 80);
+    me_utf8_to_w(actor, actor_len, st.actor, 64);
+    me_utf8_to_w(pfp, pfp_len, st.pfp, 80);
+    me_utf8_to_w(fsroot, fs_len, st.fsroot, 260);
+    me_utf8_to_w(cuawin, cua_len, st.cuawin, 128);
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = mesh_enroll_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"HaemoMeshEnrollClass";
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"Haemo Mesh — Local Owner Authorization",
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 624, 452, NULL, NULL, wc.hInstance, &st);
+    if (!hwnd) return 0;
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    if (st.approved && out_cfg && out_cap > 0) {
+        size_t n = strlen(st.result);
+        if (n > out_cap) n = out_cap;
+        memcpy(out_cfg, st.result, n);
+    }
+    return st.approved;
+}

@@ -166,6 +166,12 @@ pub shareable extern service WinDll {
     fn move_file_ex_w(@ptr src: [u16], @ptr dst: [u16], flags: u32) -> i32 = "MoveFileExW";
     fn delete_file_w(@ptr path: [u16]) -> i32 = "DeleteFileW";
     fn get_file_size_ex(h: u64, mut out_size: i64) -> i32 = "GetFileSizeEx";
+    fn get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn get_final_path_name_by_handle_w(h: u64, @ptr mut out: [u16], cch: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn global_memory_status_ex(@ptr mut data: [u64]) -> i32 = "GlobalMemoryStatusEx";
+    fn get_disk_free_space_ex_w(@ptr path: [u16], mut free: u64, mut total: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn get_system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes";
+    fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount";
 }
 
 // Minimal C shims ONLY for Schannel TLS 1.3 structs, DXGI/UIA COM vtables, and Win32 WNDPROC pumps
@@ -214,6 +220,7 @@ pub shareable extern service WinShim {
     fn viewer_close(h: u64) = "haemo_viewer_close";
     fn ui_launcher(local_fp: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_launcher";
     fn ui_launcher_v2(local_fp: [u8], pair_code: [u8], peers_lines: [u8], trust_lines: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_launcher_v2";
+    fn ui_mesh_enroll_dialog(device_name: [u8], local_fp: [u8], default_lead_actor: [u8], default_lead_fp: [u8], default_fs_root: [u8], default_window: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_mesh_enroll_dialog";
     fn ui_pick_file_open(mut out_path: [u8]) -> i32 = "haemo_ui_pick_file_open";
     fn enum_windows_raw(mut out: [u8]) -> i32 = "haemo_enum_windows_raw";
 
@@ -969,4 +976,49 @@ pub fn list_shareable_windows() -> Vec<(u64, str)> needs { WinShim } {
         }
     }
     res
+}
+
+pub fn win_now_unix_s() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1000000000
+}
+
+priv fn utf16_slice_to_utf8(wbuf: [u16], len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len * 2)
+    for i in 0..len {
+        let ch = wbuf[i].to_u32()
+        if ch == 0 { break }
+        if ch < 0x80 {
+            out.push_byte(ch.to_u8())
+        } else if ch < 0x800 {
+            out.push_byte((0xC0 | (ch >> 6)).to_u8())
+            out.push_byte((0x80 | (ch & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xE0 | (ch >> 12)).to_u8())
+            out.push_byte((0x80 | ((ch >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (ch & 0x3F)).to_u8())
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// Verify an existing Windows path has NO reparse points (symlinks/junctions) along its path
+// AND its resolved final handle path lies strictly inside `canon_root`.
+pub fn win_path_reparse_safe(canon_root: str, target_path: str) -> bool needs { WinDll } {
+    let norm_t = target_path.replace("/", "\\")
+    let attrs = WinDll.get_file_attributes_w(std.sys.utf8_to_utf16_nul(norm_t))
+    if attrs == 0xFFFFFFFF { return true }
+    if (attrs & 0x0400) != 0 { return false }
+    let fh = WinDll.create_file_w(std.sys.utf8_to_utf16_nul(norm_t), 0x80, 7, 0, 3, 0x02000000, 0)
+    if fh == 0 || fh == std.u64.MAX { return false }
+    let wbuf = Vec.with_capacity<u16>(520)
+    for _ in 0..520 { wbuf.push(0) }
+    let n = WinDll.get_final_path_name_by_handle_w(fh, mut wbuf, 519, 0)
+    let _ = WinDll.close_handle(fh)
+    if n == 0 || n >= 519 { return false }
+    let final_raw = utf16_slice_to_utf8(wbuf, n.to_u64()).replace("\\", "/")
+    let stripped = if final_raw.starts_with("//?/") { final_raw[4..final_raw.len()].clone() } else { final_raw }
+    let .Some(final_c) = canonicalize_mesh_resource("fs", stripped) else { return false }
+    if final_c == canon_root { return true }
+    if canon_root.ends_with("/") { return final_c.starts_with(canon_root) }
+    final_c.starts_with("$canon_root/")
 }

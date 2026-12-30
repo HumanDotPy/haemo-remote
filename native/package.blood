@@ -1,7 +1,7 @@
 Package {
     name: "haemo"
     entry: "haemo.main"
-    caps: [.Env, .Fs, .Stdio, .Clock, .Net, .Random, .Scheduler]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Net, .Random, .Scheduler, .Process]
     ffi: Ffi {
         symbols: [
             // Direct Win32 DLL bindings called straight from pure Blood (zero C wrapper!)
@@ -68,6 +68,12 @@ Package {
             "MoveFileExW",
             "DeleteFileW",
             "GetFileSizeEx",
+            "GetFileAttributesW",
+            "GetFinalPathNameByHandleW",
+            "GlobalMemoryStatusEx",
+            "GetDiskFreeSpaceExW",
+            "GetSystemTimes",
+            "GetActiveProcessorCount",
             // Minimal unavoidable C shims: Schannel TLS 1.3 structs, DXGI/UIA COM vtables, Win32 WNDPROC pumps
             "haemo_identity_create",
             "haemo_identity_fingerprint",
@@ -109,6 +115,7 @@ Package {
             "haemo_viewer_close",
             "haemo_ui_launcher",
             "haemo_ui_launcher_v2",
+            "haemo_ui_mesh_enroll_dialog",
             "haemo_ui_pick_file_open",
             "haemo_enum_windows_raw",
             "haemo_gpu_h264_open",

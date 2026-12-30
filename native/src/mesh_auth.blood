@@ -142,7 +142,7 @@ priv fn is_valid_action_for_service(svc: str, act: str) -> bool {
         return act == "discover" || act == "observe" || act == "act" || act == "verify" || act == "lease"
     }
     if svc == "resource" {
-        return act == "sample" || act == "quota" || act == "health"
+        return act == "sample" || act == "quota" || act == "health" || act == "reserve" || act == "release"
     }
     if svc == "admin_jea" {
         return act == "invoke" || act == "status"
@@ -579,4 +579,62 @@ pub fn veins_advisory_matches_policy(policy: OwnerPolicy, vg: VeinsAdvisoryGrant
 pub fn mesh_audit_entry_json(policy: OwnerPolicy, req: MeshRequest, dec: AuthDecision, now_s: u64) -> str {
     let res_tag = if is_forbidden_secret_resource(req.resource) { "[REDACTED_PATH]" } else { json_escape_str(req.resource) }
     "{\"ts\":$now_s,\"machine\":\"${json_escape_str(policy.machine_id)}\",\"gen\":${policy.policy_generation},\"req\":\"${json_escape_str(req.request_id)}\",\"actor\":\"${json_escape_str(req.presenter_actor)}\",\"root\":\"${json_escape_str(req.root_grant_id)}\",\"depth\":${req.chain.len()},\"svc\":\"${json_escape_str(req.service)}\",\"act\":\"${json_escape_str(req.action)}\",\"res\":\"$res_tag\",\"allow\":${dec.allowed},\"code\":\"${json_escape_str(dec.code)}\"}"
+}
+
+pub fn default_mesh_policy_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\mesh_policy.json"
+}
+
+pub fn default_mesh_audit_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\mesh-audit.jsonl"
+}
+
+pub fn mesh_policy_default_attended(machine_id: str) -> OwnerPolicy {
+    OwnerPolicy {
+        version: 1,
+        machine_id: machine_id.clone(),
+        mode: PRODUCT_MODE_ATTENDED,
+        policy_generation: 1,
+        kill_switch: false,
+        owner_fp: "",
+        root_grants: [],
+        revoked_grant_ids: [],
+        revoked_actors: []
+    }
+}
+
+pub fn mesh_policy_load(path: str, machine_id: str) -> OwnerPolicy needs { std.sys.Fs } {
+    if path.is_empty() { return mesh_policy_default_attended(machine_id) }
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return mesh_policy_default_attended(machine_id) }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return mesh_policy_default_attended(machine_id),
+        std.Malformed { .. } => return mesh_policy_default_attended(machine_id)
+    }
+    std.json.decode<OwnerPolicy>(txt) catch {
+        std.json.Bad { .. } => mesh_policy_default_attended(machine_id)
+    }
+}
+
+pub fn mesh_policy_save(path: str, policy: OwnerPolicy) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let txt = std.json.encode(policy)
+    let ok = true
+    try { std.sys.write_text(path, txt)? } catch { std.sys.IoError { .. } => { ok = false } }
+    ok
+}
+
+pub fn mesh_audit_append(path: str, line: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let prev = if ex {
+        std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    } else { "" }
+    let next = if prev.len() > 262144 { "$line\n" } else { "$prev$line\n" }
+    let _ = try std.sys.write_text(path, next)
+}
+
+// Self-describing versioned mesh contract JSON verified by Remote Veins (`veins-tools mesh-contract`)
+pub fn mesh_contract_json() -> str {
+    "{\"contractVersion\":\"mesh-v1\",\"channel\":4,\"requestKind\":40,\"responseKind\":41,\"modes\":[\"attended_support\",\"owner_agent_mesh\"],\"maxDelegationDepth\":4,\"services\":[\"fs\",\"resource\",\"compute\",\"agent\",\"cua\",\"admin_jea\"],\"nonAmplifying\":true,\"defaultMode\":\"attended_support\",\"grants\":[]}"
 }
