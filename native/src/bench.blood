@@ -567,10 +567,11 @@ priv fn bench_warm_e2e_pipeline(n: u64, f0: [u8], f1: [u8], w: i32, h: i32, dr: 
 }
 
 // Real two-machine Tailscale/LAN remote benchmark against a live Haemo host!
-pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, iters: u64) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
+pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, iters: u64, use_h264: bool) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
     let n = if iters < 5 { 5 } else { iters }
+    let codec_s = if use_h264 { "GPU-H264" } else { "HRM1" }
     let out = std.bytes.Bytes.new()
-    out.push_str("=== Haemo Remote Two-Machine Live Benchmark ($client_name -> $device_name @ $host_ip:$port, N=$n) ===\n")
+    out.push_str("=== Haemo Remote Two-Machine Live Benchmark [$codec_s] ($client_name -> $device_name @ $host_ip:$port, N=$n) ===\n")
 
     let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
     if id == 0 {
@@ -657,6 +658,10 @@ pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_n
     let _ = tls_recv_frame(tls)
 
     let vbuf: Vec<u8> = []
+    let h264_dec: u64 = if use_h264 { WinShim.h264_dec_open(1920, 1080) } else { 0 }
+    let h264_bgra: Vec<u8> = if use_h264 { alloc_zero_bytes(3840 * 2160 * 4) } else { [] }
+    let wh2: Vec<i32> = [0, 0]
+    let pull_kind = if use_h264 { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
     let pull_msg = std.bytes.of_str("pull")
     let frame_lats = Vec.with_capacity<u64>(n)
     let total_wire: u64 = 0
@@ -670,13 +675,22 @@ pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_n
     let t_stream0 = std.perf.now_ns()
     for i in 0..n {
         let t0 = std.perf.now_ns()
-        if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_PULL, pull_msg) { break }
+        if !tls_send_frame(tls, CHAN_MEDIA, pull_kind, pull_msg) { break }
         let mf = tls_recv_frame(tls)
-        if !mf.ok || mf.channel != CHAN_MEDIA || mf.kind != KIND_FRAME { break }
-        let (dok, dw, dh, _, dtiles) = decode_frame_hrm1(mf.payload, mut vbuf)
+        if !mf.ok || mf.channel != CHAN_MEDIA { break }
+        let dtiles: u32 = 0
+        if use_h264 {
+            if mf.payload.len() > 0 && h264_dec != 0 {
+                let drc = WinShim.h264_dec_decode(h264_dec, mf.payload, mut h264_bgra, mut wh2)
+                if drc > 0 { fw_px = wh2[0]; fh_px = wh2[1] }
+                dtiles = 1
+            }
+        } else {
+            let (dok, dw, dh, _, dt_c) = decode_frame_hrm1(mf.payload, mut vbuf)
+            if !dok { break }
+            fw_px = dw; fh_px = dh; dtiles = dt_c
+        }
         let t1 = std.perf.now_ns()
-        if !dok { break }
-        fw_px = dw; fh_px = dh
         let dt = t1 - t0
         total_wire += mf.payload.len()
         if i == 0 {
@@ -688,12 +702,13 @@ pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_n
             if dtiles == 0 { static_skips += 1 }
         }
     }
+    if h264_dec != 0 { WinShim.h264_dec_close(h264_dec) }
     let t_stream1 = std.perf.now_ns()
     sort_u64(mut frame_lats)
     let stream_ms = if t_stream1 > t_stream0 { (t_stream1 - t_stream0) / 1000000 } else { 1 }
     let avg_kibs = (total_wire * 1000) / (stream_ms * 1024)
     let eff_fps = (n * 1000) / stream_ms
-    out.push_str("  Live Stream (${fw_px}x${fh_px} DXGI->HRM1->mTLS1.3->dec):\n")
+    out.push_str("  Live Stream [$codec_s] (${fw_px}x${fh_px} DXGI->$codec_s->mTLS1.3->dec):\n")
     out.push_str("    First Keyframe:  $kf_us us, wire=$kf_wire B\n")
     out.push_str("    Steady Frame:    median=${pct_us(frame_lats, 50)} us, p95=${pct_us(frame_lats, 95)} us, stalls>100ms=$stalls\n")
     out.push_str("    Delivered Rate:  ~$eff_fps fps, avg wire=$avg_kibs KiB/s, static_skips=$static_skips/${n - 1}\n")

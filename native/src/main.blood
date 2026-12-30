@@ -1107,17 +1107,19 @@ pub fn main() -> u8 {
                         let dname = "raider"
                         let pin = ""
                         let iters: u64 = 30
+                        let use_h264 = false
                         let i: u64 = 3
                         while i < args.len() {
                             if args[i] == "--name" && i + 1 < args.len() { cname = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--device" && i + 1 < args.len() { dname = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--codec" && i + 1 < args.len() { use_h264 = args[i + 1] == "h264"; i += 2 }
                             else if args[i] == "--iters" && i + 1 < args.len() {
                                 iters = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 30, std.Overflow { .. } => 30 }
                                 i += 2
                             } else { i += 1 }
                         }
-                        return run_remote_benchmarks(host_ip, port, cname, dname, pin, iters)
+                        return run_remote_benchmarks(host_ip, port, cname, dname, pin, iters, use_h264)
                     }
                     if cmd == "bench" {
                         let iters: u64 = if args.len() >= 2 {

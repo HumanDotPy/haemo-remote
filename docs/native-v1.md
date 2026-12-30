@@ -67,10 +67,11 @@ Direct Tailscale LAN path (`tailscale ping` = **2 ms**). Both peers mutually aut
 | --- | --- | --- | --- |
 | Cold mTLS 1.3 handshake (over Tailscale) | **37.7 ms** | **76.8 ms** | **136.2 ms** (cold Wi-Fi variance) |
 | Control `monitor.list` RTT (N=30) | **101.7 ms med / 140.1 ms p95** | **51.4 ms med / 56.6 ms p95** | **2.28 ms med / 44.9 ms p95** (**44.5× faster**, 0.28 ms over 2 ms `tailscale ping`!) |
-| Remote `screen.capture` (1920×1080 PNG+SHA-256) | **194.0 ms** | **119.1 ms** | **253.2 ms** (capture+encode); **`965 ms`** full E2E capture + 6.22 MiB `CHAN_TRANSFER` + BCrypt SHA-256 verify |
-| Live 1080p DXGI→HRM1→mTLS→dec keyframe | **356.4 ms** (1.09 MiB wire) | **325.5 ms** (1.09 MiB wire) | **212.0 ms** (**261 KiB** wire, 31× lossless compression) |
-| Live 1080p steady frame / rate / stalls>100ms | **131.7 ms med / ~8 fps / 20 stalls** | **78.1 ms med / ~13 fps / 2 stalls** | **26.2 ms med / ~24 fps / 1 stall** (includes 16 ms DXGI static wait; 24/29 `< 1 µs` static skips) |
-| Full reconnect (mTLS + open + topology + keyframe) | **736.1 ms** | **579.2 ms** | **362.9 ms** (`ok=true`) |
+| Live 1080p DXGI→HRM1→mTLS→dec keyframe | **356.4 ms** (1.09 MiB wire) | **325.5 ms** (1.09 MiB wire) | **304–687 ms** (708 KiB lossless wire) |
+| **Live 1080p Zero-Copy `DXGI→GPU-H264→mTLS→MF-dec`** | — | — | **417.9 ms cold keyframe (`27.8 KiB`, `291×` compression!), `31.9 ms` steady med, `0` stalls >100ms, `20 KiB/s` avg wire (`21.5×` lower than HRM1!)** |
+| Live 1080p `screen.capture` + `CHAN_TRANSFER` deflate PNG | **194.0 ms** (6.22 MiB stored) | **119.1 ms** | **`37–40 ms`** remote capture; **`254 ms`** full E2E capture + **`153.9 KiB`** (`157,553` B, `39.5×` smaller!) + BCrypt SHA-256 verify |
+| Live 1080p steady frame / stalls>100ms (`HRM1`) | **131.7 ms med / 20 stalls** | **78.1 ms med / 2 stalls** | **31.7 ms med / `0` stalls** (`29/29` `< 1 µs` static skips, `1.72 ms` control RTT) |
+| Full reconnect (mTLS + open + topology + keyframe) | **736.1 ms** | **579.2 ms** | **`309.7 ms` (`HRM1`) / `333.3 ms` (`GPU-H264`)**, `ok=true` |
 | Live Remote MCP stdio (`haemo mcp --remote`) | — | **449 ms** | **449 ms** full `initialize` + `session.open` + `monitor.list` |
 
 ## Coordination Notes for Remote Veins (Astra)
