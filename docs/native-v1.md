@@ -10,7 +10,8 @@ The native implementation under `native/` is built in **Blood 0.0.22** (`3,363` 
 
 1. **`win_schannel.c`**: Windows Schannel TLS 1.3 mTLS + CNG (`NCrypt`/`CryptoAPI`) X.509 self-signed identity creation. Strictly required because `docs/desktop.md` mandates a maintained, reviewed platform TLS 1.3 stack with mutual authentication and OS-protected private keys (Blood's `std.crypto`/`pkg/tls` are unaudited pre-alpha), and `SCH_CREDENTIALS`/`TLS_PARAMETERS`/`CERT_EXTENSIONS`/`SecBufferDesc` require Windows SDK C headers. All TCP networking, framing, SHA-256 (`BCrypt`), CSPRNG, peer pinning, and revocation live in Blood.
 2. **`win_com_bridge.c`**: Windows COM vtable bridge for DXGI 1.2 Desktop Duplication (`ID3D11Device`, `IDXGIOutputDuplication`, `GetFrameDirtyRects`) and Windows UI Automation (`IUIAutomation`, `Invoke`/`Toggle`/`SelectionItem` patterns, `IsPassword` redaction). Strictly required for Windows SDK GUIDs, multi-slot COM vtables (`COBJMACROS`), and `BSTR` marshaling.
-3. **`win_hwnd_bridge.c`**: Win32 `WNDPROC` and `EnumDisplayMonitors` callback bridge for the topmost Host Status Banner (`STOP / REVOKE` button + `Ctrl+Alt+Shift+End` hotkey), Viewer `StretchDIBits` window (Fit / `F11` 1:1 toggle), and standard-user Synthetic Test Target window. Strictly required because `DispatchMessageW` invokes C callbacks synchronously on OS-dispatched GUI threads with `GWLP_USERDATA` + `CRITICAL_SECTION`.
+3. **`win_hwnd_bridge.c`**: Win32 `WNDPROC`, `EnumWindows`, and `EnumDisplayMonitors` callback bridge for the topmost Host Status Banner (`Share Win...` modal window picker, `Unshare`, `STOP / REVOKE` button + `Ctrl+Alt+Shift+End` hotkey), Viewer window (Fit / `F11` 1:1 / `F9` monitor switch / GPU direct-present mode), accessible Host/Connect launcher, and standard-user Synthetic Test Target window. Strictly required because `DispatchMessageW` and `EnumWindows` invoke C callbacks synchronously on OS-dispatched GUI threads with `GWLP_USERDATA` + `CRITICAL_SECTION`.
+4. **`win_gpu_h264.c`**: Windows COM vtable bridge for Zero-Copy GPU `DXGI → ID3D11VideoProcessor (BGRA→NV12) → HW H.264 MFT` encoding (with VRAM BGRA mirror and DWM dirty-pixel count for zero-reinit Hybrid Auto switching), plus DXVA Hardware H.264 Decoding + GPU `ID3D11VideoProcessor` (`1088→1080` `MF_MT_MINIMUM_DISPLAY_APERTURE` crop + NV12→BGRA) and Zero-Readback `IDXGISwapChain` direct presentation for both H.264 and lossless HRM1 settle frames. Strictly required for D3D11 Video, DXGI SwapChain, and Media Foundation COM interfaces.
 
 ## Working Features
 
@@ -26,25 +27,28 @@ Built with `blood 0.0.22` into C: scratch (`--db C:/Users/WillR/AppData/Local/Ha
 
 | Metric | Measured Baseline | Notes / Cost Breakdown |
 | --- | --- | --- |
-| Binary size (`haemo.exe` / `haemo-runner.exe`) | **1,147 KiB / 749 KiB** | vs RustDesk 1.5.5 x86_64 download 26,389,016 B (~22.5× smaller); OS DLLs only |
+| Binary size (`haemo.exe` / `haemo-runner.exe`) | **1,231 KiB (1,261,056 B) / 750 KiB** | vs RustDesk 1.5.5 x86_64 download 26,389,016 B (~20.9× smaller); OS DLLs only |
 | Cold idle CPU / RAM (1s quiescent) | **0.0% CPU / 3.05 MiB private / 8.5 MiB WS** | Pre-allocation idle footprint |
-| Post-stream idle CPU / RAM (2s) | **0.0% CPU / 62.2 MiB private / 60.0 MiB WS** | After multi-frame 1440p/1080p + GPU MFT benchmarks |
-| Irreducible capture: GDI `BitBlt` (2560×1440) | **35.61 ms med / 39.80 ms p95** | CPU-bound fallback baseline |
-| Irreducible capture: DXGI 1.2 (2560×1440) | **5.72 ms first / 1.94 ms poll med (4.53 ms p95)** | 6.2× faster than GDI; 26/30 zero-copy static skips |
-| **GPU Zero-Copy `DXGI→NV12→H.264` (2560×1440 NVENC)** | **init 384 ms / IDR 6.29 ms (99.4 KiB) / P-frame 11.6 ms med (155 B avg)** | `NVIDIA H.264 Encoder MFT` (148× vs 14.75 MiB raw); adapted from MIT BloodDesk |
-| **MF H.264 Decode (2560×1440 → 14.75 MiB BGRA)** | **IDR 41.6 ms / P-frame 19.4 ms** | Includes scalar CPU NV12→BGRA blit (next optimization: GPU NV12→BGRA) |
-| HRM1 1080p Keyframe Q0 (lossless, zero-div) | **5.11 ms enc / 5.31 ms dec / 301.7 KiB** | SSIM = **1.0000** (27.5× vs 8.29 MiB raw) |
-| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect + SIMD diff) | **0.195 ms enc / 0.153 ms dec / 24.6 KiB** | **0.348 ms** total enc+dec; 56 dirty tiles; SSIM = **1.0000** |
-| HRM1 1080p Static Skip (0% dirty, SIMD `std.slice.eq`) | **< 1 µs DXGI-skip / 0.552 ms sw-diff / 32 B wire** | 7.6× faster pure Blood software diff via LLVM SIMD `memcmp` |
-| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 2.20 ms enc, 1.43 ms dec (SSIM 1.0) / Q2: 2.69 ms (SSIM 0.9998)** | 73.6 KiB wire |
-| Pure Blood PNG Snapshot (`640×360`, `std.compress.deflate`) | **1.22 ms / 4,031 B** | **171× smaller** & **3.7× faster** than stored deflate |
-| Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 105 µs med / mTLS 1.3: 79 µs med (101 µs p95)** | Coalesced single-record TLS + `TCP_NODELAY` |
-| Schannel mTLS 1.3 handshake / throughput | **38.7 ms handshake / 481 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG, stable SPKI SHA-256) |
-| Full loopback reconnect (mTLS + hello + keyframe) | **35.8 ms** | Fresh auth + keyframe; stuck keys flushed |
-| Warm E2E 1080p Text Scroll (enc→mTLS→dec→Viewer) | **14.83 ms med / 15.75 ms p95 / 0 stalls >100 ms** | Fits within 16.67 ms 60 Hz frame budget |
-| UIA `tree.read` (with password redaction) | **21.32 ms med / 23.41 ms p95** | One-time per UI update vs continuous video |
-| UIA `control.act` (background `Invoke`) | **5.73 ms med / 6.47 ms p95** | **0 video bytes**; foreground & cursor invariant |
-| Isolated `window.capture` (`PrintWindow`) | **8.76 ms med / 11.60 ms p95** | Respects `WDA_EXCLUDEFROMCAPTURE`; no fallback |
+| Post-stream idle CPU / RAM (2s) | **0.0% CPU / 155.6 MiB private / 119.0 MiB WS** | After multi-frame 1440p/1080p + DXVA/NVENC/SwapChain benchmarks |
+| Irreducible capture: GDI `BitBlt` (2560×1440) | **41.65 ms med / 50.91 ms p95** | CPU-bound fallback baseline |
+| Irreducible capture: DXGI 1.2 (2560×1440) | **10.35 ms first / 4.40 ms poll med (6.68 ms p95)** | Real desktop updates + zero-copy static skips |
+| **GPU Zero-Copy `DXGI→NV12→H.264` (2560×1440 NVENC)** | **init 395–470 ms / IDR 6.78–10.28 ms (84–88 KiB) / P-frame 5.22–6.02 ms med (150–183 B avg)** | `NVIDIA H.264 Encoder MFT` (168× vs 14.75 MiB raw); VRAM BGRA mirror readback 8.50 ms on settle only |
+| **DXVA + GPU `ID3D11VideoProcessor` Decode + CPU Readback (2560×1440)** | **IDR 44.2 ms / P-frame 8.70 ms (`exact_crop=true`, `H264_SSIM=0.9814–0.9823`)** | Down from `19.4 ms` CPU decode; `~8.5 ms` is PCIe staging readback |
+| **Zero-Readback GPU Direct Present (`DXVA→VP→IDXGISwapChain`, 2560×1440)** | **IDR 12.44 ms (`3.3×` faster) / P-frame 4.23 ms (`4.6×` faster) / Lossless BGRA Present 4.81 ms** | Zero PCIe readback, hardware aperture crop + GPU scaling, flicker-free Hybrid settle |
+| **Hybrid Auto Settle (`HRM1 Q0` lossless on 2560×1440)** | **11.91 ms enc / 30.28 ms dec / 1.44 MiB wire / `Settle_SSIM = 1.0000`** | Snaps H.264 `0.9814` text/UI to exact pixel-lossless `1.0000` on static settle |
+| Pure Blood `std.simd` NV12→BGRA (`1920×1088→1080` crop) | **9.70 ms (warm) / 17.8 ms (sustained)** | Pure Blood `std.simd.u8x16` swizzle/weave fallback (informed by MIT `smear`) |
+| HRM1 1080p Keyframe Q0 (lossless, zero-div) | **4.86–5.49 ms enc / 5.15 ms dec / 301.7 KiB** | SSIM = **1.0000** (27.5× vs 8.29 MiB raw) |
+| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect + SIMD diff) | **0.236 ms enc / 0.153 ms dec / 24.6 KiB** | **0.389 ms** total enc+dec; 56 dirty tiles; SSIM = **1.0000** |
+| HRM1 1080p Static Skip (0% dirty, SIMD `std.slice.eq`) | **< 1 µs DXGI-skip / 0.81 ms sw-diff / 32 B wire** | LLVM SIMD `memcmp` tile diff |
+| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 2.42 ms enc, 1.70 ms dec (SSIM 1.0) / Q2: SSIM 0.9998** | 73.6 KiB wire |
+| Pure Blood PNG Snapshot (`640×360`, `std.compress.deflate`) | **1.35 ms / 4,031 B** | **171× smaller** than stored deflate |
+| Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 80–103 µs med / mTLS 1.3: 67–74 µs med (75–83 µs p95)** | Coalesced single-record TLS + `TCP_NODELAY` |
+| Schannel mTLS 1.3 handshake / throughput | **40.8–43.8 ms handshake / 391–420 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG, stable SPKI SHA-256) |
+| Full loopback reconnect (mTLS + hello + keyframe) | **38.6–41.4 ms** | Fresh auth + keyframe; stuck keys flushed |
+| Warm E2E 1080p Text Scroll (enc→mTLS→dec→Viewer) | **15.05 ms med / 15.78 ms p95 / 0 stalls >100 ms** | Fits within 16.67 ms 60 Hz frame budget |
+| UIA `tree.read` (with password redaction) | **30.43–32.59 ms med** | One-time per UI update vs continuous video |
+| UIA `control.act` (background `Invoke`) | **7.19–9.09 ms med** | **0 video bytes**; foreground & cursor invariant |
+| Isolated `window.capture` (`PrintWindow`) | **10.82–14.25 ms med** | Respects `WDA_EXCLUDEFROMCAPTURE`; no fallback |
 
 ## Independent Blood-Native Dev Runner (`runner/` → `haemo-runner.exe`)
 
@@ -63,16 +67,24 @@ Separate from `haemo.exe` so failed Haemo updates cannot break recovery:
 
 Direct Tailscale LAN path (`tailscale ping` = **2 ms**). Both peers mutually authenticate via Schannel TLS 1.3 with deterministic SPKI SHA-256 pinning (wrong-pin rejected immediately with exit code 1 in 131 ms).
 
-| Metric | Before `TCP_NODELAY` + Coalescing | Client-Only Fix | Both Ends Fixed (`zerorequiem` ↔ `raider`) |
+| Metric (`zerorequiem → raider`, `0.1.0-alpha.6`, `seq=5`, N=30) | `--codec hrm1` (Lossless Tiles) | `--codec h264` (Zero-Copy GPU) | `--codec auto` (Hybrid H.264 + HRM1 Q0) |
 | --- | --- | --- | --- |
-| Cold mTLS 1.3 handshake (over Tailscale) | **37.7 ms** | **76.8 ms** | **136.2 ms** (cold Wi-Fi variance) |
-| Control `monitor.list` RTT (N=30) | **101.7 ms med / 140.1 ms p95** | **51.4 ms med / 56.6 ms p95** | **2.28 ms med / 44.9 ms p95** (**44.5× faster**, 0.28 ms over 2 ms `tailscale ping`!) |
-| Live 1080p DXGI→HRM1→mTLS→dec keyframe | **356.4 ms** (1.09 MiB wire) | **325.5 ms** (1.09 MiB wire) | **304–687 ms** (708 KiB lossless wire) |
-| **Live 1080p Zero-Copy `DXGI→GPU-H264→mTLS→MF-dec`** | — | — | **417.9 ms cold keyframe (`27.8 KiB`, `291×` compression!), `31.9 ms` steady med, `0` stalls >100ms, `20 KiB/s` avg wire (`21.5×` lower than HRM1!)** |
-| Live 1080p `screen.capture` + `CHAN_TRANSFER` deflate PNG | **194.0 ms** (6.22 MiB stored) | **119.1 ms** | **`37–40 ms`** remote capture; **`254 ms`** full E2E capture + **`153.9 KiB`** (`157,553` B, `39.5×` smaller!) + BCrypt SHA-256 verify |
-| Live 1080p steady frame / stalls>100ms (`HRM1`) | **131.7 ms med / 20 stalls** | **78.1 ms med / 2 stalls** | **31.7 ms med / `0` stalls** (`29/29` `< 1 µs` static skips, `1.72 ms` control RTT) |
-| Full reconnect (mTLS + open + topology + keyframe) | **736.1 ms** | **579.2 ms** | **`309.7 ms` (`HRM1`) / `333.3 ms` (`GPU-H264`)**, `ok=true` |
-| Live Remote MCP stdio (`haemo mcp --remote`) | — | **449 ms** | **449 ms** full `initialize` + `session.open` + `monitor.list` |
+| Decoded output dimensions (exact `1088→1080` crop) | **1920×1080** (`Blood-HRM1`) | **1920×1080** (`DXVA+VP(GPU)`) | **1920×1080** (`DXVA+VP(GPU)` + `Blood-HRM1`) |
+| Cold mTLS 1.3 handshake / Control `monitor.list` RTT med | 49.9 ms / 4.17 ms | 30.5 ms / 3.69 ms | 40.3 ms / 4.16 ms |
+| Remote `screen.capture` (1080p PNG + SHA-256) | 78.4 ms | 46.3 ms | 42.7 ms |
+| First Keyframe latency & wire bytes | 211.1 ms (`267.4 KiB`) | 366.8 ms (**`27.8 KiB`, `298×`**) | 422.9 ms (**`27.9 KiB`** H.264 IDR) |
+| Steady frame latency (med / p95 / stalls >100 ms) | 33.2 ms / 69.1 ms / 1 | **31.9 ms / 49.4 ms / 0** | 33.5 ms / 55.7 ms / 1 (settle frame) |
+| Frame mix & avg wire bandwidth | `hrm1=2, skip=28/29`, `591 KiB/s` | `h264=2, skip=28/29`, **`20 KiB/s`** | `h264=1, settle=1, skip=28/29`, **`453 KiB/s`** (then `32 B`/frame idle) |
+| Client CPU / Private RAM / Pixel fidelity (`SSIM`) | **4.48% / 35.5 MiB / `1.0000`** | **4.42% / 92.2 MiB / `~0.9959`** | **4.79% / 91.6 MiB / `0.9959`→`1.0000` settle** |
+| Full Reconnect (mTLS + open + topology + keyframe) | 395.0 ms (`ok=true`) | 375.9 ms (`ok=true`) | **324.5 ms (`ok=true`)** |
+| Unauthorized `window.capture` & `tree.read` on Raider | — | — | Both fail-closed **`{"error":"denied"}`** |
+
+### Reference Assessment (`alecharmon/smear`, MIT) & RustDesk Status
+
+- **`alecharmon/smear` (MIT, Blood `0.0.25`)**: Inspected all media libraries (`libs/frames`, `libs/h264`, `libs/h264enc`, `libs/scale`, `libs/mp4`, `libs/mkv`, `libs/ffv1`, `libs/nvidia`, `libs/capture`).
+  - **Windows-portable pure-Blood primitives**: `libs/frames/yuv.blood` & `libs/scale/lanes.blood` (`std.simd.u8x16`/`i16x16` swizzle/weave — verified & benchmarked in `native/src/codec.blood` at `9.70 ms` for `1920×1088→1080` NV12→BGRA), plus `libs/frames/png.blood` (row-filter trial + `std.hash.crc32`) and `libs/h264`/`mp4`/`mkv`/`ffv1` as zero-OS-dependency candidates for future headless software decode or session recording.
+  - **Not adopted**: `libs/nvidia` (Linux-only `dlopen` for CUDA/NVDEC/NVENC) and `dropin/` CLI/FFmpeg subprocess wrapper (zero CLI process dependency).
+- **RustDesk comparison**: RustDesk is not installed on `zerorequiem` (`Program Files`, `AppData/Local/Programs`, `PATH` absent). Per project rules, nothing new was installed and zero AGPL code was consulted; only the published RustDesk 1.5.5 x86_64 binary size (`26.39 MB` vs Haemo's `1.26 MB` standalone) is cited.
 
 ## Coordination Notes for Remote Veins (Astra)
 
@@ -85,5 +97,10 @@ Direct Tailscale LAN path (`tailscale ping` = **2 ms**). Both peers mutually aut
 
 ## Current Limitations & Next Testable Milestones
 
-- **Not yet implemented**: Hardware H.264/HEVC/AV1 video codec (Media Foundation) for full-motion 4K video alongside HRM1 lossless text mode; interactive mouse/keyboard event forwarding inside the Win32 Viewer `WNDPROC` (currently control API & CLI drive scoped input); interactive consent dialog for clipboard/file offer acceptance & chunked file staging; audio; macOS (`ScreenCaptureKit`/`AXUIElement`/Security.framework) and Linux (`PipeWire`/Portal/`AT-SPI`/OpenSSL) adapters; Windows MSIX signing and App Installer release feed.
-- **Next milestone**: Wire continuous multi-monitor streaming + live Viewer interactive input forwarding + monitor-switch toolbar + consented clipboard/file transfer staging, then run paired LAN/Tailscale benchmarks against RustDesk 1.5.5 following `docs/performance.md`.
+- **Verified working**: Standalone `1.26 MB` Blood-native Windows client/host (`haemo.exe`), independent signed-manifest OTA updater with automatic rollback (`haemo-runner.exe`, live `seq=5` on Raider), zero-copy GPU DXGI→NV12→H.264 encode, DXVA+GPU `ID3D11VideoProcessor` decode with exact `1088→1080` crop & zero-readback `IDXGISwapChain` direct present, adaptive Hybrid Auto codec (`--codec auto`), live Viewer interactive input forwarding + `F9` monitor switching + `F11` Fit/1:1 + bounded auto-reconnect, live Host Banner Window Picker (`Share Win...`/`Unshare` + `--allow-window-title`), remote mTLS 1.3 Window/UIA computer-use (`8/8` `selftest`), consented clipboard/file transfer over `CHAN_TRANSFER`, and local/remote stdio MCP server.
+- **Remaining gaps**:
+  1. Live interactive Viewer & multi-monitor motion stress benchmark (high-motion 60 fps scrolling/video over Tailscale) with dynamic bitrate adaptation + HEVC/AV1 MFT negotiation for 4K.
+  2. Interactive file-transfer UI dialog & chunked resumable transfer for >16 MiB files.
+  3. Audio capture/streaming (WASAPI + pure-Blood Opus/PCM).
+  4. Cross-platform adapters: macOS (`ScreenCaptureKit`/`AXUIElement`/Security.framework) and Linux (`PipeWire`/Portal/`AT-SPI`/OpenSSL).
+  5. External audit of Blood `std.crypto`/`pkg/tls` before retiring `win_schannel.c` / `runner_tls_sign.c` (`TODO(blood-tls-audit)`), plus MSIX signing and release feed.

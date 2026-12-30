@@ -57,6 +57,12 @@ pub fn engine_register_window(mut eng: HostEngine, logical_id: str, hwnd: u64) {
     eng.tree_revision += 1
 }
 
+pub fn engine_revoke_window(mut eng: HostEngine, logical_id: str) {
+    let _ = eng.window_map.remove(logical_id.clone())
+    session_revoke_window(mut eng.session, logical_id)
+    eng.tree_revision += 1
+}
+
 pub fn engine_refresh_monitors(mut eng: HostEngine) needs { WinDll, WinShim } {
     if eng.synthetic_mode { return }
     let mons = list_monitors()

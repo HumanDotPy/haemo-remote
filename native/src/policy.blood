@@ -175,6 +175,10 @@ pub fn session_allow_window(mut st: SessionState, win_id: str) {
     let _ = st.allowed_windows.insert(win_id.clone())
 }
 
+pub fn session_revoke_window(mut st: SessionState, win_id: str) {
+    let _ = st.allowed_windows.remove(win_id)
+}
+
 pub fn session_has_scope(st: SessionState, scope: str) -> bool {
     !st.revoked && st.scopes.contains(scope)
 }

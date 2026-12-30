@@ -17,12 +17,137 @@
 
 #define ID_BTN_STOP_REVOKE 4001
 #define HOTKEY_REVOKE_ID   4002
+#define ID_BTN_PICK_WINDOW 4003
+#define ID_BTN_UNSHARE_WIN 4004
+
+typedef struct WinPickEntry {
+    HWND    hwnd;
+    wchar_t title[128];
+} WinPickEntry;
+
+typedef struct WinPickList {
+    WinPickEntry items[64];
+    int32_t      count;
+} WinPickList;
+
+static BOOL CALLBACK enum_shareable_win_cb(HWND hwnd, LPARAM lp) {
+    WinPickList *wl = (WinPickList *)lp;
+    if (wl->count >= 64) return FALSE;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return TRUE;
+    wchar_t cls[64] = {0};
+    GetClassNameW(hwnd, cls, 63);
+    if (wcscmp(cls, L"HaemoHostBannerClass") == 0 || wcscmp(cls, L"HaemoViewerWindowClass") == 0 ||
+        wcscmp(cls, L"HaemoLauncherClass") == 0 || wcscmp(cls, L"HaemoWinPickerClass") == 0 ||
+        wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0) return TRUE;
+    DWORD aff = 0;
+    if (GetWindowDisplayAffinity(hwnd, &aff) && (aff == 0x11 || aff == 0x01)) return TRUE; // Skip WDA_EXCLUDEFROMCAPTURE!
+    wchar_t title[128] = {0};
+    int n = GetWindowTextW(hwnd, title, 127);
+    if (n <= 0) return TRUE;
+    wl->items[wl->count].hwnd = hwnd;
+    wcsncpy(wl->items[wl->count].title, title, 127);
+    wl->items[wl->count].title[127] = 0;
+    wl->count++;
+    return TRUE;
+}
+
+// Enumerate shareable standard-user top-level windows as UTF-8 lines "<hwnd_u64>|<title>\n"
+int32_t haemo_enum_windows_raw(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    WinPickList wl; memset(&wl, 0, sizeof(wl));
+    EnumWindows(enum_shareable_win_cb, (LPARAM)&wl);
+    size_t pos = 0;
+    for (int32_t i = 0; i < wl.count; i++) {
+        char utf8_t[256];
+        int u = WideCharToMultiByte(CP_UTF8, 0, wl.items[i].title, -1, utf8_t, sizeof(utf8_t) - 1, NULL, NULL);
+        if (u <= 1) continue;
+        char line[320];
+        int ln = snprintf(line, sizeof(line), "%llu|%s\n", (unsigned long long)(uintptr_t)wl.items[i].hwnd, utf8_t);
+        if (ln <= 0 || pos + (size_t)ln >= cap) break;
+        memcpy(out + pos, line, (size_t)ln);
+        pos += (size_t)ln;
+    }
+    return (int32_t)pos;
+}
+
+#define ID_WP_LIST   4101
+#define ID_WP_SHARE  4102
+#define ID_WP_CANCEL 4103
+
+typedef struct WinPickerDlg {
+    WinPickList wl;
+    HWND        h_list;
+    HWND        chosen;
+} WinPickerDlg;
+
+static LRESULT CALLBACK win_picker_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    WinPickerDlg *d = (WinPickerDlg *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            d = (WinPickerDlg *)((CREATESTRUCTW *)lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)d);
+            CreateWindowExW(0, L"STATIC", L"Select ONE standard-user window to share with remote peer (logical 'shared'):",
+                            WS_CHILD | WS_VISIBLE, 12, 10, 440, 22, hwnd, NULL, NULL, NULL);
+            d->h_list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
+                                        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP,
+                                        12, 36, 440, 200, hwnd, (HMENU)(uintptr_t)ID_WP_LIST, NULL, NULL);
+            for (int32_t i = 0; i < d->wl.count; i++) {
+                SendMessageW(d->h_list, LB_ADDSTRING, 0, (LPARAM)d->wl.items[i].title);
+            }
+            if (d->wl.count > 0) SendMessageW(d->h_list, LB_SETCURSEL, 0, 0);
+            CreateWindowExW(0, L"BUTTON", L"Share Selected Window",
+                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                            12, 246, 210, 32, hwnd, (HMENU)(uintptr_t)ID_WP_SHARE, NULL, NULL);
+            CreateWindowExW(0, L"BUTTON", L"Cancel",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                            242, 246, 210, 32, hwnd, (HMENU)(uintptr_t)ID_WP_CANCEL, NULL, NULL);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (d && (LOWORD(wp) == ID_WP_SHARE || (LOWORD(wp) == ID_WP_LIST && HIWORD(wp) == LBN_DBLCLK))) {
+                LRESULT sel = SendMessageW(d->h_list, LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < d->wl.count) d->chosen = d->wl.items[sel].hwnd;
+                DestroyWindow(hwnd);
+            } else if (LOWORD(wp) == ID_WP_CANCEL) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static HWND run_modal_window_picker(HWND owner) {
+    WinPickerDlg dlg; memset(&dlg, 0, sizeof(dlg));
+    EnumWindows(enum_shareable_win_cb, (LPARAM)&dlg.wl);
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = win_picker_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"HaemoWinPickerClass";
+    RegisterClassExW(&wc);
+    HWND pw = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"Haemo Remote — Share Window",
+                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 480, 328, owner, NULL, wc.hInstance, &dlg);
+    if (!pw) return NULL;
+    MSG msg;
+    while (IsWindow(pw) && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(pw, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    return dlg.chosen;
+}
 
 typedef struct HaemoHostBanner {
     HWND          hwnd;
     HANDLE        thread;
     HANDLE        ready_evt;
     volatile LONG revoked;
+    CRITICAL_SECTION cs;
+    int32_t       win_change; // 0 = none, 1 = grant shared_hwnd, -1 = revoke shared window
+    uint64_t      shared_hwnd;
     wchar_t       label[256];
 } HaemoHostBanner;
 
@@ -33,15 +158,35 @@ static LRESULT CALLBACK banner_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             b = (HaemoHostBanner *)((CREATESTRUCTW *)lp)->lpCreateParams;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)b);
             CreateWindowExW(0, L"STATIC", b->label, WS_CHILD | WS_VISIBLE | SS_LEFT,
-                            10, 10, 340, 26, hwnd, NULL, NULL, NULL);
+                            10, 10, 300, 26, hwnd, NULL, NULL, NULL);
+            CreateWindowExW(0, L"BUTTON", L"Share Win...",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                            316, 6, 102, 30, hwnd, (HMENU)(uintptr_t)ID_BTN_PICK_WINDOW, NULL, NULL);
+            CreateWindowExW(0, L"BUTTON", L"Unshare",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                            422, 6, 78, 30, hwnd, (HMENU)(uintptr_t)ID_BTN_UNSHARE_WIN, NULL, NULL);
             CreateWindowExW(0, L"BUTTON", L"STOP / REVOKE (Ctrl+Alt+Shift+End)",
                             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                            356, 6, 250, 30, hwnd, (HMENU)(uintptr_t)ID_BTN_STOP_REVOKE, NULL, NULL);
+                            506, 6, 256, 30, hwnd, (HMENU)(uintptr_t)ID_BTN_STOP_REVOKE, NULL, NULL);
             RegisterHotKey(hwnd, HOTKEY_REVOKE_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_END);
             return 0;
         }
         case WM_COMMAND:
             if (LOWORD(wp) == ID_BTN_STOP_REVOKE && b) { InterlockedExchange(&b->revoked, 1); DestroyWindow(hwnd); }
+            else if (LOWORD(wp) == ID_BTN_PICK_WINDOW && b) {
+                HWND chosen = run_modal_window_picker(hwnd);
+                if (chosen) {
+                    EnterCriticalSection(&b->cs);
+                    b->shared_hwnd = (uint64_t)(uintptr_t)chosen;
+                    b->win_change = 1;
+                    LeaveCriticalSection(&b->cs);
+                }
+            } else if (LOWORD(wp) == ID_BTN_UNSHARE_WIN && b) {
+                EnterCriticalSection(&b->cs);
+                b->shared_hwnd = 0;
+                b->win_change = -1;
+                LeaveCriticalSection(&b->cs);
+            }
             return 0;
         case WM_HOTKEY:
             if (wp == HOTKEY_REVOKE_ID && b) { InterlockedExchange(&b->revoked, 1); DestroyWindow(hwnd); }
@@ -67,7 +212,7 @@ static DWORD WINAPI banner_thread(LPVOID p) {
     wc.hbrBackground = CreateSolidBrush(RGB(185, 28, 28));
     wc.lpszClassName = L"HaemoHostBannerClass";
     RegisterClassExW(&wc);
-    int sx = GetSystemMetrics(SM_CXSCREEN), w = 620, h = 44;
+    int sx = GetSystemMetrics(SM_CXSCREEN), w = 776, h = 44;
     b->hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                               wc.lpszClassName, L"Haemo Remote — Active Session",
                               WS_POPUP | WS_BORDER | WS_VISIBLE,
@@ -81,6 +226,7 @@ static DWORD WINAPI banner_thread(LPVOID p) {
 uint64_t haemo_ui_banner_start(const uint8_t *status_text, size_t len) {
     HaemoHostBanner *b = (HaemoHostBanner *)calloc(1, sizeof(HaemoHostBanner));
     if (!b) return 0;
+    InitializeCriticalSection(&b->cs);
     b->ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (status_text && len > 0) {
         int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)status_text, (int)len, b->label, 255);
@@ -97,12 +243,25 @@ int32_t haemo_ui_banner_is_revoked(uint64_t h) {
     return InterlockedCompareExchange(&b->revoked, 0, 0) ? 1 : 0;
 }
 
+int32_t haemo_ui_banner_poll_window(uint64_t h, uint64_t *out_hwnd1, size_t len) {
+    HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)h;
+    if (!b || !out_hwnd1 || len < 1) return 0;
+    int32_t chg = 0;
+    EnterCriticalSection(&b->cs);
+    chg = b->win_change;
+    out_hwnd1[0] = b->shared_hwnd;
+    b->win_change = 0;
+    LeaveCriticalSection(&b->cs);
+    return chg;
+}
+
 void haemo_ui_banner_stop(uint64_t h) {
     HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)h;
     if (!b) return;
     if (b->hwnd && IsWindow(b->hwnd)) PostMessageW(b->hwnd, WM_CLOSE, 0, 0);
     if (b->thread) { WaitForSingleObject(b->thread, 2000); CloseHandle(b->thread); }
     if (b->ready_evt) CloseHandle(b->ready_evt);
+    DeleteCriticalSection(&b->cs);
     free(b);
 }
 
@@ -117,7 +276,7 @@ typedef struct HaemoViewerEvent {
 typedef struct HaemoViewer {
     HWND hwnd; HANDLE thread; HANDLE ready_evt;
     CRITICAL_SECTION cs;
-    uint8_t *fb; int32_t fb_w, fb_h, fit_mode;
+    uint8_t *fb; int32_t fb_w, fb_h, fit_mode, gpu_mode;
     volatile LONG closed;
     wchar_t title[256];
     HaemoViewerEvent evts[VIEWER_EVT_CAP];
@@ -184,6 +343,7 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (v) { int32_t rx = 0, ry = 0; viewer_map_xy(v, hwnd, lp, &rx, &ry); viewer_push_evt(v, 1, rx, ry); }
             return 0;
         case WM_PAINT: {
+            if (v && v->gpu_mode) { ValidateRect(hwnd, NULL); return 0; }
             PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
             if (v) {
                 EnterCriticalSection(&v->cs);
@@ -264,6 +424,16 @@ int32_t haemo_viewer_present(uint64_t h, const uint8_t *bgra, size_t len, int32_
 int32_t haemo_viewer_is_open(uint64_t h) {
     HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
     return (v && !InterlockedCompareExchange(&v->closed, 0, 0) && v->hwnd && IsWindow(v->hwnd)) ? 1 : 0;
+}
+
+uint64_t haemo_viewer_hwnd(uint64_t h) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    return (v && v->hwnd) ? (uint64_t)(uintptr_t)v->hwnd : 0;
+}
+
+void haemo_viewer_set_gpu_mode(uint64_t h, int32_t enabled) {
+    HaemoViewer *v = (HaemoViewer *)(uintptr_t)h;
+    if (v) v->gpu_mode = enabled ? 1 : 0;
 }
 
 void haemo_viewer_set_title(uint64_t h, const uint8_t *title, size_t len) {

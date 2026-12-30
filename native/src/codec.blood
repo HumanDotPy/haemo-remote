@@ -61,6 +61,50 @@ pub fn adaptive_update(mut ctrl: AdaptiveController, wire_bytes: u64, dirty_tile
     }
 }
 
+// Adaptive Hybrid State Machine: GPU H.264 during motion, automatic lossless HRM1 Q0 settle for static text!
+@derive(Copy)
+pub struct HybridCodecState {
+    pub mode: u32               // 0 = H.264 motion, 1 = Settled lossless HRM1
+    pub static_streak: u32
+    pub settle_threshold: u32
+    pub needs_lossless: bool
+    pub h264_frames: u64
+    pub hrm1_refine_frames: u64
+    pub static_skips: u64
+}
+
+pub fn hybrid_state_new(settle_threshold: u32) -> HybridCodecState {
+    HybridCodecState {
+        mode: 0,
+        static_streak: 0,
+        settle_threshold: if settle_threshold == 0 { 2 } else { settle_threshold },
+        needs_lossless: false,
+        h264_frames: 0,
+        hrm1_refine_frames: 0,
+        static_skips: 0
+    }
+}
+
+pub fn hybrid_on_motion_h264(mut st: HybridCodecState) {
+    st.mode = 0
+    st.static_streak = 0
+    st.needs_lossless = true
+    st.h264_frames += 1
+}
+
+// Returns true when screen has settled long enough to emit a lossless HRM1 Q0 sharp-text refresh frame
+pub fn hybrid_on_static_poll(mut st: HybridCodecState) -> bool {
+    st.static_streak += 1
+    if st.needs_lossless && st.static_streak >= st.settle_threshold {
+        st.needs_lossless = false
+        st.mode = 1
+        st.hrm1_refine_frames += 1
+        return true
+    }
+    st.static_skips += 1
+    false
+}
+
 priv fn quant_mask(quality: u32) -> u8 {
     if quality == 0 { 0xFF }
     else if quality == 1 { 0xFC } // 6-bit/ch
@@ -444,4 +488,81 @@ pub fn compute_ssim_bgra(a: [u8], b: [u8], width: i32, height: i32) -> f64 {
         by += 8
     }
     if blocks == 0 { 0.0 } else { sum_ssim / blocks.to_f64() }
+}
+
+// ---------- Pure-Blood std.simd NV12 -> BGRA Kernel (inspired by MIT alecharmon/smear libs/frames/yuv.blood) ----------
+// Used for benchmarking pure-Blood SIMD color conversion against GPU ID3D11VideoProcessor
+// and as a Windows-portable pure-Blood fallback primitive.
+
+@inline(always)
+@overflow(wrap)
+priv fn clamp_i32_u8(v: i32) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+priv fn bgra_weave_mask(ch: u64, quarter: u64) -> simd<u8, 16> {
+    let a: [u8; 16] = [128u8; 16]
+    for i in 0..16u64 {
+        let px_off = quarter * 4 + (i / 4)
+        if i % 4 == ch { a[i] = px_off.to_u8() }
+    }
+    std.simd.u8x16.from_array(a)
+}
+
+@overflow(wrap)
+pub fn nv12_to_bgra_blood_simd(nv12: [u8], stride: u64, coded_h: u64, disp_w: u64, disp_h: u64, mut bgra: [u8]) {
+    if disp_w == 0 || disp_h == 0 || stride < disp_w { return }
+    let uv_base = stride * coded_h
+    if nv12.len() < uv_base + stride * ((coded_h + 1) / 2) { return }
+    if bgra.len() < disp_w * disp_h * 4 { return }
+
+    let r_row = alloc_zero_bytes(disp_w + 16)
+    let g_row = alloc_zero_bytes(disp_w + 16)
+    let b_row = alloc_zero_bytes(disp_w + 16)
+    let a_vec = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let (b0, b1, b2, b3) = (bgra_weave_mask(0, 0), bgra_weave_mask(0, 1), bgra_weave_mask(0, 2), bgra_weave_mask(0, 3))
+    let (g0, g1, g2, g3) = (bgra_weave_mask(1, 0), bgra_weave_mask(1, 1), bgra_weave_mask(1, 2), bgra_weave_mask(1, 3))
+    let (r0, r1, r2, r3) = (bgra_weave_mask(2, 0), bgra_weave_mask(2, 1), bgra_weave_mask(2, 2), bgra_weave_mask(2, 3))
+
+    for y in 0..disp_h {
+        let y_off = y * stride
+        let uv_off = uv_base + (y >> 1) * stride
+        let x: u64 = 0
+        while x + 1 < disp_w {
+            let d = nv12[uv_off + x].to_i32() - 128
+            let e = nv12[uv_off + x + 1].to_i32() - 128
+            let cb = 541 * d + 128
+            let cg = -55 * d - 136 * e + 128
+            let cr = 459 * e + 128
+            let c0 = 298 * (nv12[y_off + x].to_i32() - 16)
+            let c1 = 298 * (nv12[y_off + x + 1].to_i32() - 16)
+            b_row[x] = clamp_i32_u8((c0 + cb) >> 8)
+            g_row[x] = clamp_i32_u8((c0 + cg) >> 8)
+            r_row[x] = clamp_i32_u8((c0 + cr) >> 8)
+            b_row[x + 1] = clamp_i32_u8((c1 + cb) >> 8)
+            g_row[x + 1] = clamp_i32_u8((c1 + cg) >> 8)
+            r_row[x + 1] = clamp_i32_u8((c1 + cr) >> 8)
+            x += 2
+        }
+        let dst_row = y * disp_w * 4
+        let i: u64 = 0
+        while i + 16 <= disp_w {
+            let vb = std.simd.u8x16.load_slice(b_row, i)
+            let vg = std.simd.u8x16.load_slice(g_row, i)
+            let vr = std.simd.u8x16.load_slice(r_row, i)
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(vb, b0) | std.simd.u8x16.swizzle(vg, g0) | std.simd.u8x16.swizzle(vr, r0) | a_vec, mut bgra, dst_row + i * 4)
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(vb, b1) | std.simd.u8x16.swizzle(vg, g1) | std.simd.u8x16.swizzle(vr, r1) | a_vec, mut bgra, dst_row + i * 4 + 16)
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(vb, b2) | std.simd.u8x16.swizzle(vg, g2) | std.simd.u8x16.swizzle(vr, r2) | a_vec, mut bgra, dst_row + i * 4 + 32)
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(vb, b3) | std.simd.u8x16.swizzle(vg, g3) | std.simd.u8x16.swizzle(vr, r3) | a_vec, mut bgra, dst_row + i * 4 + 48)
+            i += 16
+        }
+        while i < disp_w {
+            let p = dst_row + i * 4
+            bgra[p] = b_row[i]
+            bgra[p + 1] = g_row[i]
+            bgra[p + 2] = r_row[i]
+            bgra[p + 3] = 255
+            i += 1
+        }
+    }
 }

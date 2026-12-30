@@ -16,7 +16,24 @@ priv fn print_out(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
 }
 
-priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
+priv fn find_window_by_title_substr(substr: str) -> (u64, str) needs { WinShim } {
+    if substr.is_empty() { return (0, "") }
+    let buf = alloc_zero_bytes(16384)
+    let n = WinShim.enum_windows_raw(mut buf)
+    if n <= 0 { return (0, "") }
+    let txt = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => "" }
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let parts = lines[i].split("|")
+        if parts.len() >= 2 && parts[1].contains(substr) {
+            let hwnd = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if hwnd != 0 { return (hwnd, parts[1].clone()) }
+        }
+    }
+    (0, "")
+}
+
+priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool, allow_win_title: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
     if !is_safe_bind_ipv4(bind_ip) {
         std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
         return 1
@@ -90,18 +107,31 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
         if synth_hwnd != 0 {
             engine_register_window(mut eng, "sample", synth_hwnd)
         }
+        if !allow_win_title.is_empty() {
+            let (wh, wt) = find_window_by_title_substr(allow_win_title)
+            if wh != 0 {
+                engine_register_window(mut eng, "shared", wh)
+                audit_record(audit_path, peer_fp, "host-cli", "allow_window", "window.grant", "shared")
+                print_out("consented window shared as 'shared': $wt\n")
+            }
+        }
         let short_fp = if peer_fp.len() > 12 { peer_fp[0..12].clone() } else { peer_fp.clone() }
         let banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
         eng.banner_handle = banner
         eng.require_banner = banner != 0
         eng.yield_local_ms = 250
+        let win_poll_out: Vec<u64> = [0]
 
         let dxgi: u64 = 0
         let dxgi_mon: i32 = -1
         let gpu_h264: u64 = 0
         let gpu_h264_mon: i32 = -1
+        let gpu_h264_w: i32 = 0
+        let gpu_h264_h: i32 = 0
         let h264_nal: Vec<u8> = []
+        let h264_meta2: Vec<i32> = [0, 0]
         let h264_need_idr = true
+        let hybrid = hybrid_state_new(2)
         let prev_bgra: Vec<u8> = []
         let cur_bgra: Vec<u8> = []
         let dirty: Vec<i32> = Vec.with_capacity<i32>(256)
@@ -116,6 +146,16 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
                 session_revoke(mut eng.session, "host_stop_button")
                 let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
                 break
+            }
+            if banner != 0 {
+                let wchg = WinShim.banner_poll_window(banner, mut win_poll_out)
+                if wchg == 1 && win_poll_out[0] != 0 {
+                    engine_register_window(mut eng, "shared", win_poll_out[0])
+                    audit_record(audit_path, peer_fp, "host-user", "allow_window", "window.grant", "shared")
+                } else if wchg == -1 {
+                    engine_revoke_window(mut eng, "shared")
+                    audit_record(audit_path, peer_fp, "host-user", "revoke_window", "window.revoke", "shared")
+                }
             }
             let f = tls_recv_frame(tls)
             if !f.ok { break }
@@ -209,27 +249,73 @@ priv fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bo
                 if !sent_clip {
                     if !tls_send_frame(tls, CHAN_TRANSFER, KIND_CLIP_GET, []) { break }
                 }
-            } else if f.channel == CHAN_MEDIA && f.kind == KIND_FRAME_PULL_H264 {
+            } else if f.channel == CHAN_MEDIA && (f.kind == KIND_FRAME_PULL_H264 || f.kind == KIND_FRAME_PULL_AUTO) {
                 if !session_has_scope(eng.session, "view") || eng.active_stream_mon < 0 {
                     let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("denied"))
                     break
                 }
+                let is_auto = f.kind == KIND_FRAME_PULL_AUTO
                 if dxgi != 0 { WinShim.dxgi_close(dxgi); dxgi = 0 }
                 if gpu_h264 == 0 || gpu_h264_mon != eng.active_stream_mon {
                     if gpu_h264 != 0 { WinShim.gpu_h264_close(gpu_h264) }
                     gpu_h264 = WinShim.gpu_h264_open(eng.active_stream_mon, 60, 4000000)
                     gpu_h264_mon = eng.active_stream_mon
+                    let gwh: Vec<i32> = [0, 0]
+                    if gpu_h264 != 0 && WinShim.gpu_h264_dims(gpu_h264, mut gwh) != 0 {
+                        gpu_h264_w = gwh[0]; gpu_h264_h = gwh[1]
+                    }
                     h264_need_idr = true
+                    hybrid = hybrid_state_new(2)
                 }
                 if gpu_h264 != 0 {
                     if h264_nal.len() == 0 { h264_nal = alloc_zero_bytes(2 * 1024 * 1024) }
-                    let blen = WinShim.gpu_h264_capture_encode(gpu_h264, 16, if h264_need_idr { 1 } else { 0 }, mut h264_nal)
+                    let blen = WinShim.gpu_h264_capture_encode_ex(gpu_h264, 16, if h264_need_idr { 1 } else { 0 }, mut h264_nal, mut h264_meta2)
                     if blen > 0 {
+                        let was_idr = h264_need_idr
                         h264_need_idr = false
-                        if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, h264_nal[0..blen.to_u64()]) { break }
+                        let tot_px = gpu_h264_w.to_i64() * gpu_h264_h.to_i64()
+                        let dirty_px = h264_meta2[0].to_i64()
+                        let need = gpu_h264_w.to_u64() * gpu_h264_h.to_u64() * 4
+                        // Already settled & small UI/text/cursor update (<12.5% dirty) -> direct lossless HRM1 Q0 delta (no re-settle spike!)
+                        if is_auto && !was_idr && hybrid.mode == 1 && prev_bgra.len() == need && tot_px > 0 && dirty_px > 0 && dirty_px * 8 < tot_px {
+                            frame_seq += 1
+                            if cur_bgra.len() != need { cur_bgra = alloc_zero_bytes(need) }
+                            if WinShim.gpu_h264_readback_bgra(gpu_h264, mut cur_bgra) == need.to_i32() {
+                                let (wire, _) = encode_frame_hrm1(cur_bgra, prev_bgra, gpu_h264_w, gpu_h264_h, frame_seq, 0, false, [])
+                                prev_bgra = cur_bgra.clone()
+                                if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire) { break }
+                            } else {
+                                hybrid_on_motion_h264(mut hybrid)
+                                if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, h264_nal[0..blen.to_u64()]) { break }
+                            }
+                        } else {
+                            if is_auto { hybrid_on_motion_h264(mut hybrid) }
+                            if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, h264_nal[0..blen.to_u64()]) { break }
+                        }
                     } else if blen == 0 {
-                        // Static skip: 0-byte H.264 heartbeat
-                        if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, []) { break }
+                        if is_auto {
+                            frame_seq += 1
+                            if hybrid_on_static_poll(mut hybrid) && gpu_h264_w > 0 && gpu_h264_h > 0 {
+                                // Screen settled -> emit ONE lossless HRM1 Q0 sharp-text refresh frame (SSIM = 1.0000)
+                                let need = gpu_h264_w.to_u64() * gpu_h264_h.to_u64() * 4
+                                if cur_bgra.len() != need { cur_bgra = alloc_zero_bytes(need) }
+                                if WinShim.gpu_h264_readback_bgra(gpu_h264, mut cur_bgra) == need.to_i32() {
+                                    let (wire, _) = encode_frame_hrm1(cur_bgra, [], gpu_h264_w, gpu_h264_h, frame_seq, 0, true, [])
+                                    prev_bgra = cur_bgra.clone()
+                                    if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire) { break }
+                                } else {
+                                    let wire = encode_static_skip_hrm1(gpu_h264_w, gpu_h264_h, frame_seq, 0)
+                                    if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire) { break }
+                                }
+                            } else {
+                                // Settled static screen -> 32-byte zero-readback heartbeat (<1 us!)
+                                let wire = encode_static_skip_hrm1(gpu_h264_w, gpu_h264_h, frame_seq, 0)
+                                if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, wire) { break }
+                            }
+                        } else {
+                            // Pure H.264 static skip: 0-byte heartbeat
+                            if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, []) { break }
+                        }
                     } else {
                         WinShim.gpu_h264_close(gpu_h264); gpu_h264 = 0
                         if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_H264, []) { break }
@@ -351,7 +437,7 @@ pub fn extract_result_mon_rev(resp: str) -> (i64, str) {
     (rev, list[0].clone())
 }
 
-priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input: bool, use_h264: bool, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input: bool, codec_mode: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
     let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
@@ -466,17 +552,26 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
 
     // Live interactive Viewer streaming loop (with F9 monitor switching + F11 Fit/1:1 + HUD + bounded auto-reconnect!)
     if open_viewer {
-        let codec_label = if use_h264 { "H.264-GPU" } else { "HRM1" }
+        let is_auto = codec_mode == "auto"
+        let is_h264 = codec_mode == "h264"
+        let codec_label = if is_auto { "Auto(H264+HRM1)" } else if is_h264 { "H.264-GPU" } else { "HRM1" }
         let vw = WinShim.viewer_open(std.bytes.of_str("Haemo Remote Viewer [$codec_label] — $device_name ($host_ip) [F9:Mon | F11:Fit]"))
         if vw != 0 {
-            let vbuf: Vec<u8> = []
-            let h264_dec: u64 = if use_h264 { WinShim.h264_dec_open(1920, 1080) } else { 0 }
-            let h264_bgra: Vec<u8> = if use_h264 { alloc_zero_bytes(3840 * 2160 * 4) } else { [] }
+            let vbuf: Vec<u8> = alloc_zero_bytes(3840 * 2160 * 4)
+            let h264_dec: u64 = if is_h264 || is_auto { WinShim.h264_dec_open(1920, 1080) } else { 0 }
+            let gpu_present = false
+            if h264_dec != 0 {
+                let vh = WinShim.viewer_hwnd(vw)
+                if vh != 0 && WinShim.h264_dec_attach_hwnd(h264_dec, vh) == 1 {
+                    WinShim.viewer_set_gpu_mode(vw, 1)
+                    gpu_present = true
+                }
+            }
             let wh2: Vec<i32> = [0, 0]
             let ev3: Vec<i32> = [0, 0, 0]
             let req_seq: u64 = 10
             let pull_msg = std.bytes.of_str("pull")
-            let pull_kind = if use_h264 { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
+            let pull_kind = if is_auto { KIND_FRAME_PULL_AUTO } else if is_h264 { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
             let cur_tls = tls
             let cur_sid = sid.clone()
             let attempts: u32 = 0
@@ -540,12 +635,22 @@ priv fn run_connect_client(host_ip: str, port: u16, client_name: str, device_nam
                         hud_bytes += mf.payload.len()
                         if mf.kind == KIND_FRAME_H264 {
                             if h264_dec != 0 && mf.payload.len() > 0 {
-                                let drc = WinShim.h264_dec_decode(h264_dec, mf.payload, mut h264_bgra, mut wh2)
-                                if drc > 0 { let _ = WinShim.viewer_present(vw, h264_bgra, wh2[0], wh2[1]) }
+                                if gpu_present {
+                                    let _ = WinShim.h264_dec_decode_present(h264_dec, mf.payload, mut wh2)
+                                } else {
+                                    let drc = WinShim.h264_dec_decode(h264_dec, mf.payload, mut vbuf, mut wh2)
+                                    if drc > 0 { let _ = WinShim.viewer_present(vw, vbuf, wh2[0], wh2[1]) }
+                                }
                             }
                         } else {
                             let (dok, dw, dh, _, _) = decode_frame_hrm1(mf.payload, mut vbuf)
-                            if dok { let _ = WinShim.viewer_present(vw, vbuf, dw, dh) }
+                            if dok {
+                                if gpu_present && h264_dec != 0 {
+                                    let _ = WinShim.h264_dec_present_bgra(h264_dec, vbuf, dw, dh)
+                                } else {
+                                    let _ = WinShim.viewer_present(vw, vbuf, dw, dh)
+                                }
+                            }
                         }
                         if tf1 - hud_t0 >= 1000000000 {
                             let dt_ms = (tf1 - hud_t0) / 1000000
@@ -886,6 +991,197 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, 
     if e2e_ok { passed += 1; print_out("[PASS] 6. Live E2E vertical slice (${e2e_w}x${e2e_h} DXGI->HRM1->mTLS1.3->Viewer, wire=${e2e_wire_b}B, total=${e2e_lat_us}us)\n") }
     else { failed += 1; print_out("[FAIL] 6. Live E2E vertical slice\n") }
 
+    // Test 7: Remote mTLS 1.3 Window/UIA Computer-Use, Scope Isolation, Password Redaction & Live Window Revocation!
+    let t7_ok = false
+    let synth7 = WinShim.synth_open()
+    let id_h7 = WinShim.identity_create(std.bytes.of_str("uia-host"), 0)
+    let id_c7 = WinShim.identity_create(std.bytes.of_str("uia-cli"), 0)
+    let (ls7, port7) = tcp_listen_loopback(0)
+    if synth7 != 0 && id_h7 != 0 && id_c7 != 0 && ls7 != 0 {
+        let hwnd7 = WinShim.synth_hwnd(synth7)
+        WinDll.sleep_ms(60)
+        let fg7_0 = get_foreground_hwnd()
+        let (cx7_0, cy7_0) = get_cursor_xy()
+        let vo_denied = false
+        let art_verified = false
+        let tree_redacted = false
+        let stale_rejected = false
+        let act_ok = false
+        let post_revoke_denied = false
+
+        scope {
+            let srv7 = fork {
+                // Conn A: View-only peer (must be DENIED window.capture, tree.read, control.act!)
+                let cs_a = tcp_accept_one(ls7)
+                if cs_a != 0 {
+                    let ta = WinShim.tls_accept(cs_a, id_h7, 5000)
+                    if ta != 0 {
+                        if tls_handshake_hello_server(ta) == 1 {
+                            let eng_a = host_engine_new("demo", tls_peer_fp_str(ta), "view-peer", "", false)
+                            session_grant_scopes(mut eng_a.session, ["connect", "view"])
+                            engine_register_window(mut eng_a, "sample", hwnd7)
+                            for _ in 0..4 {
+                                let fr = tls_recv_frame(ta)
+                                if !fr.ok { break }
+                                let resp = engine_dispatch_envelope(mut eng_a, fr.payload)
+                                let _ = tls_send_frame(ta, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp))
+                            }
+                        }
+                        WinShim.tls_close(ta)
+                    } else { tcp_close(cs_a) }
+                }
+                // Conn B: Consented Window/UIA peer -> capture+SHA256, tree+redaction, stale, bg invoke+toggle, live window revoke!
+                let cs_b = tcp_accept_one(ls7)
+                if cs_b != 0 {
+                    let tb = WinShim.tls_accept(cs_b, id_h7, 5000)
+                    if tb != 0 {
+                        if tls_handshake_hello_server(tb) == 1 {
+                            let eng_b = host_engine_new("demo", tls_peer_fp_str(tb), "uia-peer", "", false)
+                            session_grant_scopes(mut eng_b.session, ["connect", "view", "window", "inspect", "semantic"])
+                            engine_register_window(mut eng_b, "sample", hwnd7)
+                            let step: u64 = 0
+                            while step < 10 {
+                                let fr = tls_recv_frame(tb)
+                                if !fr.ok { break }
+                                if fr.channel == CHAN_TRANSFER && fr.kind == KIND_ARTIFACT_GET {
+                                    let aid = std.text.from_utf8(fr.payload) catch { std.Malformed { .. } => "" }
+                                    let fetched = session_fetch_artifact(eng_b.session, aid, std.perf.now_ns())
+                                    if fetched is .Some((sha, bytes)) {
+                                        let pkg = std.bytes.Bytes.with_capacity(64 + bytes.len())
+                                        pkg.push_str(sha); pkg.push_bytes(bytes)
+                                        let _ = tls_send_frame(tb, CHAN_TRANSFER, KIND_ARTIFACT_DATA, std.bytes.Bytes.into_vec(move pkg))
+                                    } else {
+                                        let _ = tls_send_frame(tb, CHAN_TRANSFER, KIND_ARTIFACT_DATA, [])
+                                    }
+                                } else if fr.channel == CHAN_CONTROL && fr.kind == KIND_REQUEST {
+                                    if step == 7 {
+                                        // Simulate host clicking "Unshare" button on Banner mid-session!
+                                        engine_revoke_window(mut eng_b, "sample")
+                                    }
+                                    let resp = engine_dispatch_envelope(mut eng_b, fr.payload)
+                                    let _ = tls_send_frame(tb, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp))
+                                }
+                                step += 1
+                            }
+                        }
+                        WinShim.tls_close(tb)
+                    } else { tcp_close(cs_b) }
+                }
+            }
+
+            // Client Conn A (View-Only)
+            let ca = tcp_connect_loopback(port7)
+            let ta_c = if ca != 0 { WinShim.tls_connect(ca, id_c7, 5000) } else { 0 }
+            if ta_c != 0 && tls_handshake_hello_client(ta_c, 1, 1) == 1 {
+                let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"vo0\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}}"))
+                let _ = tls_recv_frame(ta_c)
+                let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"window.capture\",\"params\":{\"version\":\"1\",\"id\":\"vo1\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
+                let d1 = std.text.from_utf8(tls_recv_frame(ta_c).payload) catch { std.Malformed { .. } => "" }
+                let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"tree.read\",\"params\":{\"version\":\"1\",\"id\":\"vo2\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
+                let d2 = std.text.from_utf8(tls_recv_frame(ta_c).payload) catch { std.Malformed { .. } => "" }
+                let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"vo3\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
+                let d3 = std.text.from_utf8(tls_recv_frame(ta_c).payload) catch { std.Malformed { .. } => "" }
+                vo_denied = d1.contains("\"error\":\"denied\"") && d2.contains("\"error\":\"denied\"") && d3.contains("\"error\":\"denied\"")
+            }
+            if ta_c != 0 { WinShim.tls_close(ta_c) }
+
+            // Client Conn B (Consented Window/UIA)
+            let cb = tcp_connect_loopback(port7)
+            let tb_c = if cb != 0 { WinShim.tls_connect(cb, id_c7, 5000) } else { 0 }
+            if tb_c != 0 && tls_handshake_hello_client(tb_c, 1, 1) == 1 {
+                // step 0: session.open
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"u0\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}}"))
+                let _ = tls_recv_frame(tb_c)
+                // step 1: window.capture
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"window.capture\",\"params\":{\"version\":\"1\",\"id\":\"u1\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
+                let wc_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                // step 2: download PNG artifact over CHAN_TRANSFER & verify SHA-256 + PNG magic
+                let _ = tls_send_frame(tb_c, CHAN_TRANSFER, KIND_ARTIFACT_GET, std.bytes.of_str("wcap_1_1"))
+                let af = tls_recv_frame(tb_c)
+                if wc_s.contains("\"mime\":\"image/png\"") && af.ok && af.payload.len() > 72 {
+                    let esha = std.text.from_utf8_slice(af.payload[0..64]) catch { std.Malformed { .. } => "" }
+                    let png_raw = af.payload[64..af.payload.len()]
+                    art_verified = sha256_hex_win(png_raw) == esha && png_raw[0] == 137 && png_raw[1] == 80 && png_raw[2] == 78 && png_raw[3] == 71
+                }
+                // step 3: tree.read (redacted password)
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"tree.read\",\"params\":{\"version\":\"1\",\"id\":\"u2\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
+                let tr_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                tree_redacted = tr_s.contains("Submit") && tr_s.contains("[REDACTED]") && !tr_s.contains("TopSecretPassword123!")
+                // step 4: stale revision rejected
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u3\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":1,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
+                let st_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                stale_rejected = st_s.contains("\"error\":\"stale\"")
+                // step 5 & 6: background invoke (5001) + toggle (5002) at current rev=2
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u4\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
+                let i_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u5\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5002\",\"action\":\"toggle\",\"mode\":\"background\"}}}"))
+                let t_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                act_ok = i_s.contains("\"result\":{}") && t_s.contains("\"result\":{}")
+                // step 7, 8, 9: host revoked window 'sample' -> window.capture, tree.read, control.act MUST fail closed!
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"window.capture\",\"params\":{\"version\":\"1\",\"id\":\"u6\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
+                let rv1 = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"tree.read\",\"params\":{\"version\":\"1\",\"id\":\"u7\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
+                let rv2 = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u8\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":3,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
+                let rv3 = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                post_revoke_denied = rv1.contains("\"error\":\"denied\"") && rv2.contains("\"error\":\"denied\"") && rv3.contains("\"error\":\"denied\"")
+            }
+            if tb_c != 0 { WinShim.tls_close(tb_c) }
+            std.tasks.Task.join_ok(move srv7)
+        }
+        WinDll.sleep_ms(30)
+        let fg7_1 = get_foreground_hwnd()
+        let (cx7_1, cy7_1) = get_cursor_xy()
+        let wlist_buf = alloc_zero_bytes(4096)
+        let wlist_n = WinShim.enum_windows_raw(mut wlist_buf)
+        t7_ok = vo_denied && art_verified && tree_redacted && stale_rejected && act_ok && post_revoke_denied &&
+                WinShim.synth_invokes(synth7) >= 1 && WinShim.synth_checked(synth7) == 1 &&
+                fg7_0 == fg7_1 && cx7_0 == cx7_1 && cy7_0 == cy7_1 && wlist_n >= 0
+    }
+    if ls7 != 0 { tcp_close(ls7) }
+    if id_h7 != 0 { WinShim.identity_destroy(id_h7) }
+    if id_c7 != 0 { WinShim.identity_destroy(id_c7) }
+    if synth7 != 0 { WinShim.synth_close(synth7) }
+    if t7_ok { passed += 1; print_out("[PASS] 7. Remote mTLS 1.3 Window/UIA computer-use, scope isolation, SHA-256 PNG, bg invoke/toggle, invariance & live window revoke\n") }
+    else { failed += 1; print_out("[FAIL] 7. Remote mTLS 1.3 Window/UIA computer-use\n") }
+
+    // Test 8: Hybrid Auto state machine + Blood std.simd 1088->1080 crop + GPU H.264 exact crop & direct present
+    let hyb = hybrid_state_new(2)
+    hybrid_on_motion_h264(mut hyb)
+    let p1 = hybrid_on_static_poll(mut hyb) // streak 1 -> false
+    let p2 = hybrid_on_static_poll(mut hyb) // streak 2 -> true (emit lossless HRM1 Q0!)
+    let p3 = hybrid_on_static_poll(mut hyb) // already settled -> false (32B static skip)
+    let nv_buf = alloc_zero_bytes(64 * 48 * 3 / 2)
+    for k in 0u64..(64u64 * 48u64) { nv_buf[k] = 200 }
+    for k in (64u64 * 48u64)..(64u64 * 48u64 * 3 / 2) { nv_buf[k] = 128 }
+    let bg_out = alloc_zero_bytes(64 * 36 * 4)
+    nv12_to_bgra_blood_simd(nv_buf, 64, 48, 64, 36, mut bg_out)
+    let simd_ok = bg_out[0] > 200 && bg_out[1] > 200 && bg_out[2] > 200 && bg_out[3] == 255
+    let gpu_crop_ok = true
+    let gpu_t = WinShim.gpu_h264_open(0, 60, 4000000)
+    if gpu_t != 0 {
+        let gwh: Vec<i32> = [0, 0]
+        let _ = WinShim.gpu_h264_dims(gpu_t, mut gwh)
+        let nal = alloc_zero_bytes(2 * 1024 * 1024)
+        let ilen = WinShim.gpu_h264_capture_encode(gpu_t, 200, 1, mut nal)
+        if ilen > 0 && gwh[0] > 0 && gwh[1] > 0 {
+            let dh = WinShim.h264_dec_open(gwh[0].to_u32(), gwh[1].to_u32())
+            if dh != 0 {
+                let dbgra = alloc_zero_bytes(gwh[0].to_u64() * gwh[1].to_u64() * 4)
+                let dwh: Vec<i32> = [0, 0]
+                let drc = WinShim.h264_dec_decode(dh, nal[0..ilen.to_u64()], mut dbgra, mut dwh)
+                gpu_crop_ok = drc > 0 && dwh[0] == gwh[0] && dwh[1] == gwh[1]
+                WinShim.h264_dec_close(dh)
+            }
+        }
+        WinShim.gpu_h264_close(gpu_t)
+    }
+    if !p1 && p2 && !p3 && hyb.h264_frames == 1 && hyb.hrm1_refine_frames == 1 && hyb.static_skips == 2 && simd_ok && gpu_crop_ok {
+        passed += 1; print_out("[PASS] 8. Hybrid Auto state machine, Blood std.simd NV12->BGRA crop & GPU H.264 exact aperture crop\n")
+    } else {
+        failed += 1; print_out("[FAIL] 8. Hybrid Auto / GPU crop (p1=$p1 p2=$p2 p3=$p3 simd=$simd_ok gpu=$gpu_crop_ok)\n")
+    }
+
     print_out("\nSelf-test summary: $passed passed, $failed failed\n")
     if failed == 0 { 0 } else { 1 }
 }
@@ -914,9 +1210,9 @@ pub fn main() -> u8 {
                         let dev = parts[2].clone()
                         let pin = parts[3].clone()
                         if act == 1 {
-                            return run_host_server(ip, port, dev, true, false, "trust.json", "audit.jsonl", 0, false)
+                            return run_host_server(ip, port, dev, true, false, "trust.json", "audit.jsonl", 0, false, "")
                         } else {
-                            return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, false, "", "", "", "", false)
+                            return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, "auto", "", "", "", "", false)
                         }
                     }
                     let cmd = args[0]
@@ -1037,6 +1333,7 @@ pub fn main() -> u8 {
                         let auto_ok = false
                         let max_c: u64 = 1
                         let demo_t = false
+                        let allow_wt = ""
                         let trust_p = ""
                         let audit_p = ""
                         let i: u64 = 1
@@ -1052,6 +1349,8 @@ pub fn main() -> u8 {
                                 max_c = 0; i += 1
                             } else if args[i] == "--demo-target" {
                                 demo_t = true; i += 1
+                            } else if args[i] == "--allow-window-title" && i + 1 < args.len() {
+                                allow_wt = args[i + 1].clone(); i += 2
                             } else if args[i] == "--auto-approve" {
                                 auto_ok = true; i += 1
                             } else if args[i] == "--trust" && i + 1 < args.len() {
@@ -1060,7 +1359,7 @@ pub fn main() -> u8 {
                                 audit_p = args[i + 1].clone(); i += 2
                             } else { i += 1 }
                         }
-                        return run_host_server(bind_ip, port, dev_name, persisted, auto_ok, trust_p, audit_p, max_c, demo_t)
+                        return run_host_server(bind_ip, port, dev_name, persisted, auto_ok, trust_p, audit_p, max_c, demo_t, allow_wt)
                     }
                     if cmd == "connect" {
                         if args.len() < 3 {
@@ -1074,7 +1373,7 @@ pub fn main() -> u8 {
                         let pin = ""
                         let view = false
                         let allow_in = false
-                        let use_h264 = false
+                        let codec_mode = "auto"
                         let c_method = ""
                         let c_args = "{}"
                         let save_cap = ""
@@ -1087,18 +1386,18 @@ pub fn main() -> u8 {
                             else if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--view" { view = true; i += 1 }
                             else if args[i] == "--input" { allow_in = true; i += 1 }
-                            else if args[i] == "--codec" && i + 1 < args.len() { use_h264 = args[i + 1] == "h264"; i += 2 }
+                            else if args[i] == "--codec" && i + 1 < args.len() { codec_mode = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--cmd" && i + 2 < args.len() { c_method = args[i + 1].clone(); c_args = args[i + 2].clone(); i += 3 }
                             else if args[i] == "--save-capture" && i + 1 < args.len() { save_cap = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--clip-send" && i + 1 < args.len() { clip_send = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--clip-get" { clip_get = true; i += 1 }
                             else { i += 1 }
                         }
-                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, use_h264, c_method, c_args, save_cap, clip_send, clip_get)
+                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, codec_mode, c_method, c_args, save_cap, clip_send, clip_get)
                     }
                     if cmd == "bench-remote" {
                         if args.len() < 3 {
-                            std.sys.Stdio.eprintln("Usage: haemo bench-remote <IP> <PORT> [--pin FP] [--name ID] [--device DEV] [--iters N]")
+                            std.sys.Stdio.eprintln("Usage: haemo bench-remote <IP> <PORT> [--pin FP] [--name ID] [--device DEV] [--codec hrm1|h264|auto] [--iters N]")
                             return 2
                         }
                         let host_ip = args[1].clone()
@@ -1107,19 +1406,19 @@ pub fn main() -> u8 {
                         let dname = "raider"
                         let pin = ""
                         let iters: u64 = 30
-                        let use_h264 = false
+                        let codec_mode = "hrm1"
                         let i: u64 = 3
                         while i < args.len() {
                             if args[i] == "--name" && i + 1 < args.len() { cname = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--device" && i + 1 < args.len() { dname = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
-                            else if args[i] == "--codec" && i + 1 < args.len() { use_h264 = args[i + 1] == "h264"; i += 2 }
+                            else if args[i] == "--codec" && i + 1 < args.len() { codec_mode = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--iters" && i + 1 < args.len() {
                                 iters = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 30, std.Overflow { .. } => 30 }
                                 i += 2
                             } else { i += 1 }
                         }
-                        return run_remote_benchmarks(host_ip, port, cname, dname, pin, iters, use_h264)
+                        return run_remote_benchmarks(host_ip, port, cname, dname, pin, iters, codec_mode)
                     }
                     if cmd == "bench" {
                         let iters: u64 = if args.len() >= 2 {

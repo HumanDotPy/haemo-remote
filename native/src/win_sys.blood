@@ -183,22 +183,33 @@ pub shareable extern service WinShim {
 
     fn banner_start(status_text: [u8]) -> u64 = "haemo_ui_banner_start";
     fn banner_is_revoked(h: u64) -> i32 = "haemo_ui_banner_is_revoked";
+    fn banner_poll_window(h: u64, mut out_hwnd1: [u64]) -> i32 = "haemo_ui_banner_poll_window";
     fn banner_stop(h: u64) = "haemo_ui_banner_stop";
 
     fn viewer_open(title: [u8]) -> u64 = "haemo_viewer_open";
     fn viewer_present(h: u64, bgra: [u8], w: i32, h_px: i32) -> i32 = "haemo_viewer_present";
     fn viewer_is_open(h: u64) -> i32 = "haemo_viewer_is_open";
+    fn viewer_hwnd(h: u64) -> u64 = "haemo_viewer_hwnd";
+    fn viewer_set_gpu_mode(h: u64, enabled: i32) = "haemo_viewer_set_gpu_mode";
     fn viewer_set_title(h: u64, title: [u8]) = "haemo_viewer_set_title";
     fn viewer_poll_event(h: u64, mut out3: [i32]) -> i32 = "haemo_viewer_poll_event";
     fn viewer_close(h: u64) = "haemo_viewer_close";
     fn ui_launcher(local_fp: [u8], mut out_cfg: [u8]) -> i32 = "haemo_ui_launcher";
+    fn enum_windows_raw(mut out: [u8]) -> i32 = "haemo_enum_windows_raw";
 
     fn gpu_h264_open(mon_index: i32, fps: u32, bitrate_bps: u32) -> u64 = "haemo_gpu_h264_open";
     fn gpu_h264_name(h: u64, mut out: [u8]) -> i32 = "haemo_gpu_h264_name";
+    fn gpu_h264_dims(h: u64, mut out_wh2: [i32]) -> i32 = "haemo_gpu_h264_dims";
     fn gpu_h264_capture_encode(h: u64, timeout_ms: u32, force_idr: i32, mut out_nal: [u8]) -> i32 = "haemo_gpu_h264_capture_encode";
+    fn gpu_h264_capture_encode_ex(h: u64, timeout_ms: u32, force_idr: i32, mut out_nal: [u8], mut meta2: [i32]) -> i32 = "haemo_gpu_h264_capture_encode_ex";
+    fn gpu_h264_readback_bgra(h: u64, mut out_bgra: [u8]) -> i32 = "haemo_gpu_h264_readback_bgra";
     fn gpu_h264_close(h: u64) = "haemo_gpu_h264_close";
     fn h264_dec_open(w: u32, h: u32) -> u64 = "haemo_h264_dec_open";
+    fn h264_dec_is_gpu(h: u64) -> i32 = "haemo_h264_dec_is_gpu";
+    fn h264_dec_attach_hwnd(h: u64, hwnd: u64) -> i32 = "haemo_h264_dec_attach_hwnd";
     fn h264_dec_decode(h: u64, nal: [u8], mut out_bgra: [u8], mut out_wh2: [i32]) -> i32 = "haemo_h264_dec_decode";
+    fn h264_dec_decode_present(h: u64, nal: [u8], mut out_wh2: [i32]) -> i32 = "haemo_h264_dec_decode_present";
+    fn h264_dec_present_bgra(h: u64, bgra: [u8], w: i32, h_px: i32) -> i32 = "haemo_h264_dec_present_bgra";
     fn h264_dec_close(h: u64) = "haemo_h264_dec_close";
 
     fn synth_open() -> u64 = "haemo_synth_target_open";
