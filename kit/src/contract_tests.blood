@@ -1,0 +1,96 @@
+namespace haemokit;
+
+priv fn fixture() -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.Value.parse(read("../protocol/v1.json")?)?
+}
+
+priv fn open_params() -> std.json.Value {
+    std.json.Value.parse(r#"{"version":"1","id":"a","ttlMs":1000,"args":{"device":"demo"}}"#) ?? .Null
+}
+
+test "catalogue and closed request validation" {
+    provide { std.sys.Host } {
+        let c = fixture()?
+        assert c.len() == 12
+        let p = open_params()
+        assert validate(c,"session.open",p)
+        assert !validate(c,"unknown",p)
+        for bad in ["0","30001","1.5","null"] {
+            assert !validate(c,"session.open",std.json.Value.parse(p.encode().replace("1000",bad))?)
+        }
+        assert !validate(c,"session.open",std.json.Value.parse(p.encode().replace("\"device\"", "\"admin\":true,\"device\""))?)
+        assert !validate(c,"session.open",std.json.Value.parse(p.encode().replace("\"device\"", "\"device\":\"demo\",\"device\""))?)
+    }
+}
+
+test "session, denied scope, stale tree, replay and revocation" {
+    provide { std.sys.Host } {
+        let c = fixture()?
+        let s = Simulator.new(["connect","semantic"])
+        assert s.call(c,"session.open",open_params()).contains("demo-1")
+        let raw = r#"{"version":"1","id":"b","ttlMs":50,"session":"demo-1","args":{"window":"sample","revision":1,"element":"submit","action":"invoke","mode":"background"}}"#
+        let p = std.json.Value.parse(raw)?
+        assert !validate(c,"control.act",std.json.Value.parse(raw.replace("background","foreground"))?)
+        assert s.call(c,"control.act",p).contains("simulated")
+        assert s.call(c,"control.act",p).contains("duplicate")
+        assert s.call(c,"control.act",std.json.Value.parse(raw.replace("\"b\"","\"c\"").replace("revision\":1","revision\":2"))?).contains("stale")
+        let list = std.json.Value.parse(r#"{"version":"1","id":"d","session":"demo-1","ttlMs":10,"args":{}}"#)?
+        assert s.call(c,"monitor.list",list).contains("denied")
+        s.revoke()
+        assert s.call(c,"control.act",p).contains("denied")
+    }
+}
+
+test "MCP requires initialization and exposes catalogue" {
+    provide { std.sys.Host } {
+        let c = fixture()?
+        let s = server()
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+        assert handle(mut s,c,list,"dev").contains("Initialize first")
+        assert handle(mut s,c,r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,"dev").contains("2025-06-18")
+        assert handle(mut s,c,r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,"dev").is_empty()
+        let response = std.json.Value.parse(handle(mut s,c,list,"dev"))?
+        assert field(field(response,"result"),"tools").len() == c.len()
+        let call = r#"{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"session.open","arguments":{"version":"1","id":"a","ttlMs":100,"args":{"device":"demo"}}}}"#
+        assert handle(mut s,c,call,"dev").contains("demo-1")
+    }
+}
+
+test "release inputs" {
+    provide { std.sys.Host } {
+        assert read("../LICENSE")?.starts_with("MIT License")
+        assert read("../VERSION")?.trim().contains("-alpha.")
+        assert digest(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}
+
+test "install refuses damage and rollback verifies the previous build" {
+    provide { std.sys.Host } {
+        let exe = "../${executable()}"
+        let root = "../dist/verify-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("../dist")?
+        std.sys.Fs.create_dir(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let data = bundle("..", exe)?
+        let hash = digest(data)
+        let path = "$root/kit.json"
+        std.sys.Fs.write(path, data)?
+        manage(["install",root.clone(),path.clone(),hash.clone()])?
+        let bad = try manage(["update",root.clone(),path.clone(),"invalid"])
+        assert bad is .Err(_)
+        let b = std.json.decode_bytes<Bundle>(data)?
+        b.version = "test-update"
+        let second = std.bytes.of_str(std.json.encode(b))
+        let other = digest(second)
+        std.sys.Fs.write(path, second)?
+        manage(["update",root.clone(),path.clone(),other.clone()])?
+        assert read("$root/active.json")?.contains(other)
+        manage(["rollback",root.clone()])?
+        let active = std.json.decode<Active>(read("$root/active.json")?)?
+        assert active.current == hash
+        assert active.previous == other
+        std.sys.Fs.write("$root/$other/VERSION", [])?
+        let tampered = try manage(["rollback",root.clone()])
+        assert tampered is .Err(_)
+    }
+}
