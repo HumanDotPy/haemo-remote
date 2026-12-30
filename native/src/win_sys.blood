@@ -117,7 +117,7 @@ pub shareable extern service WinDll {
     fn sock_send(s: u64, @ptr buf: [u8], len: i32, flags: i32) -> i32 = "send";
     fn sock_recv(s: u64, @ptr mut buf: [u8], len: i32, flags: i32) -> i32 = "recv";
     fn sock_close(s: u64) -> i32 = "closesocket";
-    fn sock_setopt_i32(s: u64, level: i32, opt: i32, val: i32, optlen: i32) -> i32 = "setsockopt";
+    fn sock_setopt_i32(s: u64, level: i32, opt: i32, @ptr val: [i32], optlen: i32) -> i32 = "setsockopt";
     fn sock_getsockname(s: u64, mut addr: WinSockAddrIn, mut namelen: i32) -> i32 = "getsockname";
 
     // User32 / GDI32 / Shcore / Kernel32 / Psapi
@@ -289,7 +289,8 @@ pub fn tcp_listen_ipv4(ip: str, port: u16) -> (u64, u16) needs { WinDll } {
     wsa_init()
     let s = WinDll.sock_create(2, 1, 6) // AF_INET, SOCK_STREAM, IPPROTO_TCP
     if s == 0 || s == std.u64.MAX { return (0, 0) }
-    let _ = WinDll.sock_setopt_i32(s, 0xFFFF, 0x0004, 1, 4) // SO_REUSEADDR
+    let one: Vec<i32> = [1]
+    let _ = WinDll.sock_setopt_i32(s, 0xFFFF, 0x0004, one, 4) // SO_REUSEADDR
     let addr = WinSockAddrIn {
         sin_family: 2,
         sin_port: htons_u16(port),
@@ -317,7 +318,8 @@ pub fn tcp_listen_loopback(port: u16) -> (u64, u16) needs { WinDll } {
 pub fn tcp_accept_one(listen_sock: u64) -> u64 needs { WinDll } {
     let c = WinDll.sock_accept(listen_sock, 0, 0)
     if c == 0 || c == std.u64.MAX { return 0 }
-    let _ = WinDll.sock_setopt_i32(c, 6, 1, 1, 4) // IPPROTO_TCP, TCP_NODELAY
+    let one: Vec<i32> = [1]
+    let _ = WinDll.sock_setopt_i32(c, 6, 1, one, 4) // IPPROTO_TCP, TCP_NODELAY
     c
 }
 
@@ -336,7 +338,8 @@ pub fn tcp_connect_ipv4(ip: str, port: u16) -> u64 needs { WinDll } {
         let _ = WinDll.sock_close(s)
         return 0
     }
-    let _ = WinDll.sock_setopt_i32(s, 6, 1, 1, 4) // TCP_NODELAY
+    let one: Vec<i32> = [1]
+    let _ = WinDll.sock_setopt_i32(s, 6, 1, one, 4) // TCP_NODELAY
     s
 }
 
@@ -345,8 +348,9 @@ pub fn tcp_connect_loopback(port: u16) -> u64 needs { WinDll } {
 }
 
 pub fn tcp_set_timeout_ms(sock: u64, ms: i32) needs { WinDll } {
-    let _ = WinDll.sock_setopt_i32(sock, 0xFFFF, 0x1006, ms, 4) // SO_RCVTIMEO
-    let _ = WinDll.sock_setopt_i32(sock, 0xFFFF, 0x1005, ms, 4) // SO_SNDTIMEO
+    let v: Vec<i32> = [ms]
+    let _ = WinDll.sock_setopt_i32(sock, 0xFFFF, 0x1006, v, 4) // SO_RCVTIMEO
+    let _ = WinDll.sock_setopt_i32(sock, 0xFFFF, 0x1005, v, 4) // SO_SNDTIMEO
 }
 
 pub fn tcp_close(sock: u64) needs { WinDll } {

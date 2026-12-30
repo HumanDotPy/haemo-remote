@@ -21,6 +21,8 @@ pub const KIND_REVOKE: u8 = 5
 pub const KIND_FRAME: u8 = 10
 pub const KIND_FRAME_PULL: u8 = 11
 pub const KIND_BLOB: u8 = 20
+pub const KIND_ARTIFACT_GET: u8 = 21
+pub const KIND_ARTIFACT_DATA: u8 = 22
 
 pub const MAX_MEDIA_FRAME_BYTES: u64 = 16 * 1024 * 1024
 
@@ -71,12 +73,15 @@ priv fn parse_frame_len(hdr: [u8]) -> u64 {
 pub fn tls_send_frame(tls: u64, channel: u8, kind: u8, payload: [u8]) -> bool needs { WinShim } {
     let max_len = if channel == CHAN_CONTROL { MAX_CONTROL_LINE_BYTES } else { MAX_MEDIA_FRAME_BYTES }
     if payload.len() > max_len { return false }
-    let hdr = write_frame_header(channel, kind, payload.len())
-    if WinShim.tls_send(tls, hdr) != 8 { return false }
-    if payload.len() > 0 {
-        if WinShim.tls_send(tls, payload) != payload.len().to_i32() { return false }
-    }
-    true
+    // Coalesce header + payload into ONE TLS record & ONE send() syscall (zero Nagle/Delayed-ACK penalty!)
+    let b = std.bytes.Bytes.with_capacity(8 + payload.len())
+    b.push_byte(channel)
+    b.push_byte(kind)
+    b.push_u16_le(0)
+    b.push_u32_le(payload.len().to_u32())
+    if payload.len() > 0 { b.push_bytes(payload) }
+    let wire = std.bytes.Bytes.into_vec(move b)
+    WinShim.tls_send(tls, wire) == wire.len().to_i32()
 }
 
 pub fn tls_recv_frame(tls: u64) -> WireFrame needs { WinShim } {

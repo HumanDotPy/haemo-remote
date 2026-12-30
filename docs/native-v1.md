@@ -26,23 +26,37 @@ Built with `blood 0.0.22` into C: scratch (`--db C:/Users/WillR/AppData/Local/Ha
 
 | Metric | Measured Baseline | Notes / Cost Breakdown |
 | --- | --- | --- |
-| Binary size (`haemo.exe`) | **830,976 B (811.5 KiB)** | vs RustDesk 1.5.5 x86_64 download 26,389,016 B (31.8× smaller); OS DLLs only |
+| Binary size (`haemo.exe`) | **933 KiB** | vs RustDesk 1.5.5 x86_64 download 26,389,016 B (~28× smaller); OS DLLs only |
 | Cold idle CPU / RAM (1s quiescent) | **0.0% CPU / 3.0 MiB private / 8.0 MiB WS** | Pre-allocation idle footprint |
 | Post-stream idle CPU / RAM (2s) | **0.0% CPU / 52.3 MiB private / 62.5 MiB WS** | After multi-frame 1440p/1080p buffers |
 | Irreducible capture: GDI `BitBlt` (2560×1440) | **35.77 ms med / 39.76 ms p95** | CPU-bound fallback baseline |
 | Irreducible capture: DXGI 1.2 (2560×1440) | **6.21 ms first / 1.95 ms poll med (4.27 ms p95)** | 5.8× faster than GDI; 27/30 zero-copy static skips |
-| HRM1 1080p Keyframe Q0 (lossless, isolated) | **8.73 ms enc / 9.37 ms dec / 107.3 KiB** | SSIM = **1.0000** (77.3× vs 8.29 MiB raw) |
-| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect) | **0.524 ms enc / 0.271 ms dec / 19.2 KiB** | 56 dirty 32×32 tiles; SSIM = **1.0000** |
-| HRM1 1080p Static Skip (0% dirty) | **4.16 ms sw-diff / 32 B wire** | Drops to <0.01 ms when DXGI signals 0 dirty rects |
-| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 5.39 ms, SSIM 1.0 / Q2: 5.75 ms, SSIM 0.9998** | 20.1 KiB wire |
+| HRM1 1080p Keyframe Q0 (lossless, zero-div) | **5.79 ms enc / 5.31 ms dec / 301.7 KiB** | SSIM = **1.0000** (27.5× vs 8.29 MiB raw) |
+| HRM1 1080p Text Scroll Delta Q0 (DXGI dirty rect) | **0.443 ms enc / 0.145 ms dec / 24.6 KiB** | 56 dirty 32×32 tiles; **0.588 ms** total enc+dec; SSIM = **1.0000** |
+| HRM1 1080p Static Skip (0% dirty) | **< 1 µs DXGI-skip / 4.22 ms sw-diff / 32 B wire** | Direct 32-byte header emit when DXGI reports 0 dirty rects |
+| HRM1 1080p Moving Grid Q0 vs Q2 | **Q0: 4.75 ms enc, 1.50 ms dec, SSIM 1.0 / Q2: SSIM 0.9998** | 73.6 KiB wire |
 | Pure Blood PNG Snapshot (640×360) | **4.53 ms / 691.7 KiB** | Stored deflate (uncompressed zlib blocks) |
-| Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 73 µs med / mTLS 1.3: 123 µs med** | **+50 µs** platform TLS 1.3 overhead |
-| Schannel mTLS 1.3 handshake / throughput | **38.2 ms handshake / 510 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG) |
-| Full reconnect (mTLS + hello + 1080p keyframe) | **36.6 ms** | Fresh auth + keyframe; stuck keys flushed |
-| Warm E2E 1080p Text Scroll (enc→mTLS→dec→Viewer) | **13.82 ms med / 14.96 ms p95 / 0 stalls >100 ms** | Fits within 16.67 ms 60 Hz frame budget |
+| Loopback TCP vs Schannel mTLS 1.3 control RTT | **Raw: 100 µs med / mTLS 1.3: 88 µs med** | Coalesced single-record TLS + `TCP_NODELAY` |
+| Schannel mTLS 1.3 handshake / throughput | **38.2 ms handshake / 398–510 MiB/s media** | Strict TLS 1.3 mutual auth (ECDSA-P256 CNG, stable SPKI SHA-256) |
+| Full loopback reconnect (mTLS + hello + keyframe) | **36.6 ms** | Fresh auth + keyframe; stuck keys flushed |
+| Warm E2E 1080p Text Scroll (enc→mTLS→dec→Viewer) | **14.10 ms med / 15.59 ms p95 / 0 stalls >100 ms** | Fits within 16.67 ms 60 Hz frame budget |
 | UIA `tree.read` (with password redaction) | **21.87 ms med / 23.42 ms p95** | One-time per UI update vs continuous video |
 | UIA `control.act` (background `Invoke`) | **5.77 ms med / 6.52 ms p95** | **0 video bytes**; foreground & cursor invariant |
 | Isolated `window.capture` (`PrintWindow`) | **8.39 ms med / 12.39 ms p95** | Respects `WDA_EXCLUDEFROMCAPTURE`; no fallback |
+
+## Live Two-Machine Tailscale Baselines (`zerorequiem` → `raider` @ `100.74.187.46:7443`, N=30)
+
+Direct Tailscale LAN path (`tailscale ping` = **2 ms**). Both peers mutually authenticate via Schannel TLS 1.3 with deterministic SPKI SHA-256 pinning (wrong-pin rejected immediately with exit code 1 in 131 ms).
+
+| Metric | Before Client `TCP_NODELAY` + Coalescing | After Client Fix (Host Pending Update) |
+| --- | --- | --- |
+| Cold mTLS 1.3 handshake (over Tailscale) | **37.7 ms** | **76.8 ms** (cold Wi-Fi variance) |
+| Control `monitor.list` RTT (N=30) | **101.7 ms med / 140.1 ms p95** | **51.4 ms med / 56.6 ms p95** (2× drop; remaining ~48 ms is host-side old build Delayed ACK) |
+| Remote `screen.capture` (1920×1080 PNG+SHA-256) | **194.0 ms** | **119.1 ms** |
+| Live 1080p DXGI→HRM1→mTLS→dec keyframe | **356.4 ms** (1.09 MiB wire) | **325.5 ms** (1.09 MiB wire) |
+| Live 1080p steady frame / rate / stalls>100ms | **131.7 ms med / ~8 fps / 20 stalls** | **78.1 ms med / ~13 fps / 2 stalls** (23/29 static skips, 473 KiB/s avg) |
+| Full reconnect (mTLS + open + topology + keyframe) | **736.1 ms** | **579.2 ms** |
+| Live Remote MCP stdio (`haemo mcp --remote`) | — | **449 ms** full initialize + `session.open` + `monitor.list` |
 
 ## Coordination Notes for Remote Veins (Astra)
 

@@ -498,3 +498,175 @@ priv fn bench_warm_e2e_pipeline(n: u64, f0: [u8], f1: [u8], w: i32, h: i32, dr: 
     sort_u64(mut lats)
     (pct_us(lats, 50), pct_us(lats, 95), stalls)
 }
+
+// Real two-machine Tailscale/LAN remote benchmark against a live Haemo host!
+pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, iters: u64) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
+    let n = if iters < 5 { 5 } else { iters }
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== Haemo Remote Two-Machine Live Benchmark ($client_name -> $device_name @ $host_ip:$port, N=$n) ===\n")
+
+    let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to load CNG identity '$client_name'")
+        return 1
+    }
+
+    // 1. Cold connect + Schannel mTLS 1.3 handshake + SPKI pin verification + hello
+    let t_hs0 = std.perf.now_ns()
+    let sock = tcp_connect_ipv4(host_ip, port)
+    if sock == 0 {
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: failed to connect to $host_ip:$port")
+        return 1
+    }
+    let tls = WinShim.tls_connect(sock, id, 15000)
+    let t_hs1 = std.perf.now_ns()
+    if tls == 0 {
+        tcp_close(sock)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed")
+        return 1
+    }
+    let peer_fp = tls_peer_fp_str(tls)
+    if !expected_fp.is_empty() && peer_fp != expected_fp {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: host fingerprint mismatch (got=$peer_fp, expected=$expected_fp)")
+        return 1
+    }
+    let proto_id = WinShim.tls_proto_id(tls)
+    if tls_handshake_hello_client(tls, 1, 1) != 1 {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: protocol version negotiation failed")
+        return 1
+    }
+    let hs_us = (t_hs1 - t_hs0) / 1000
+    out.push_str("  Host SPKI SHA-256: $peer_fp (pinned=${!expected_fp.is_empty()}, tls_proto=$proto_id)\n")
+    out.push_str("  Cold mTLS 1.3 Handshake (over network): $hs_us us\n")
+
+    // 2. session.open + N control monitor.list RTTs
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"br_open\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"))
+    let ro = tls_recv_frame(tls)
+    let ro_s = std.text.from_utf8(ro.payload) catch { std.Malformed { .. } => "" }
+    let sid = extract_result_session(ro_s)
+    if sid.is_empty() {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: session.open failed: $ro_s")
+        return 1
+    }
+
+    let ctrl_rtts = Vec.with_capacity<u64>(n)
+    let rev: i64 = 0
+    let mon_id = "mon_0"
+    for i in 0..n {
+        let t0 = std.perf.now_ns()
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"br_m_$i\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid)}\",\"args\":{}}}"))
+        let rm = tls_recv_frame(tls)
+        let t1 = std.perf.now_ns()
+        if !rm.ok { break }
+        ctrl_rtts.push(t1 - t0)
+        if i == 0 {
+            let rm_s = std.text.from_utf8(rm.payload) catch { std.Malformed { .. } => "" }
+            let (r0, m0) = extract_result_mon_rev(rm_s)
+            rev = r0
+            mon_id = m0
+        }
+    }
+    sort_u64(mut ctrl_rtts)
+    out.push_str("  Control monitor.list RTT (N=${ctrl_rtts.len()}): median=${pct_us(ctrl_rtts, 50)} us, p95=${pct_us(ctrl_rtts, 95)} us\n")
+
+    // 3. Live screen.capture (1080p PNG + SHA-256 on remote host)
+    let t_cap0 = std.perf.now_ns()
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"screen.capture\",\"params\":{\"version\":\"1\",\"id\":\"br_cap\",\"ttlMs\":15000,\"session\":\"${json_escape_str(sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev}}}"))
+    let rc = tls_recv_frame(tls)
+    let t_cap1 = std.perf.now_ns()
+    let rc_s = std.text.from_utf8(rc.payload) catch { std.Malformed { .. } => "" }
+    out.push_str("  Remote screen.capture (PNG+SHA256): ${(t_cap1 - t_cap0) / 1000} us -> $rc_s\n")
+
+    // 4. Live DXGI + HRM1 streaming over Tailscale (stream.start + N frame pulls)
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"stream.start\",\"params\":{\"version\":\"1\",\"id\":\"br_st\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev}}}"))
+    let _ = tls_recv_frame(tls)
+
+    let vbuf: Vec<u8> = []
+    let pull_msg = std.bytes.of_str("pull")
+    let frame_lats = Vec.with_capacity<u64>(n)
+    let total_wire: u64 = 0
+    let kf_wire: u64 = 0
+    let kf_us: u64 = 0
+    let static_skips: u64 = 0
+    let stalls: u64 = 0
+    let fw_px: i32 = 0
+    let fh_px: i32 = 0
+
+    let t_stream0 = std.perf.now_ns()
+    for i in 0..n {
+        let t0 = std.perf.now_ns()
+        if !tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME_PULL, pull_msg) { break }
+        let mf = tls_recv_frame(tls)
+        if !mf.ok || mf.channel != CHAN_MEDIA || mf.kind != KIND_FRAME { break }
+        let (dok, dw, dh, _, dtiles) = decode_frame_hrm1(mf.payload, mut vbuf)
+        let t1 = std.perf.now_ns()
+        if !dok { break }
+        fw_px = dw; fh_px = dh
+        let dt = t1 - t0
+        total_wire += mf.payload.len()
+        if i == 0 {
+            kf_wire = mf.payload.len()
+            kf_us = dt / 1000
+        } else {
+            frame_lats.push(dt)
+            if dt > 100000000 { stalls += 1 }
+            if dtiles == 0 { static_skips += 1 }
+        }
+    }
+    let t_stream1 = std.perf.now_ns()
+    sort_u64(mut frame_lats)
+    let stream_ms = if t_stream1 > t_stream0 { (t_stream1 - t_stream0) / 1000000 } else { 1 }
+    let avg_kibs = (total_wire * 1000) / (stream_ms * 1024)
+    let eff_fps = (n * 1000) / stream_ms
+    out.push_str("  Live Stream (${fw_px}x${fh_px} DXGI->HRM1->mTLS1.3->dec):\n")
+    out.push_str("    First Keyframe:  $kf_us us, wire=$kf_wire B\n")
+    out.push_str("    Steady Frame:    median=${pct_us(frame_lats, 50)} us, p95=${pct_us(frame_lats, 95)} us, stalls>100ms=$stalls\n")
+    out.push_str("    Delivered Rate:  ~$eff_fps fps, avg wire=$avg_kibs KiB/s, static_skips=$static_skips/${n - 1}\n")
+
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("bench_close"))
+    WinShim.tls_close(tls)
+
+    // 5. Real network Reconnect Recovery (fresh mTLS 1.3 + hello + session.open + monitor.list + stream.start + keyframe)
+    let tr0 = std.perf.now_ns()
+    let sock2 = tcp_connect_ipv4(host_ip, port)
+    let tls2 = if sock2 != 0 { WinShim.tls_connect(sock2, id, 15000) } else { 0 }
+    let reconn_ok = false
+    if tls2 != 0 {
+        let pfp2 = tls_peer_fp_str(tls2)
+        if (expected_fp.is_empty() || pfp2 == expected_fp) && tls_handshake_hello_client(tls2, 1, 1) == 1 {
+            let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"rc1\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"))
+            let rso = std.text.from_utf8(tls_recv_frame(tls2).payload) catch { std.Malformed { .. } => "" }
+            let sid2 = extract_result_session(rso)
+            if !sid2.is_empty() {
+                let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"rc2\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid2)}\",\"args\":{}}}"))
+                let rsm = std.text.from_utf8(tls_recv_frame(tls2).payload) catch { std.Malformed { .. } => "" }
+                let (rev2, m2) = extract_result_mon_rev(rsm)
+                let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"stream.start\",\"params\":{\"version\":\"1\",\"id\":\"rc3\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid2)}\",\"args\":{\"monitor\":\"$m2\",\"revision\":$rev2}}}"))
+                let _ = tls_recv_frame(tls2)
+                let _ = tls_send_frame(tls2, CHAN_MEDIA, KIND_FRAME_PULL, pull_msg)
+                let mf2 = tls_recv_frame(tls2)
+                if mf2.ok && mf2.channel == CHAN_MEDIA {
+                    let (ok2, _, _, _, _) = decode_frame_hrm1(mf2.payload, mut vbuf)
+                    reconn_ok = ok2
+                }
+            }
+        }
+        let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("bench_done"))
+        WinShim.tls_close(tls2)
+    }
+    let tr1 = std.perf.now_ns()
+    out.push_str("  Full Reconnect (mTLS+open+topology+keyframe): ${(tr1 - tr0) / 1000} us (ok=$reconn_ok)\n")
+
+    WinShim.identity_destroy(id)
+    let txt = out.to_str() catch { std.Malformed { .. } => "" }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(txt))
+    0
+}

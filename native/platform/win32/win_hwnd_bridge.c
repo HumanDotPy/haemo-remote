@@ -159,6 +159,7 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_KEYDOWN:
             if (wp == VK_F11 && v) { v->fit_mode = !v->fit_mode; InvalidateRect(hwnd, NULL, FALSE); }
+            else if (wp == VK_F9 && v) { viewer_push_evt(v, 6, 0, 0); }
             else if (v) {
                 int32_t sc = (int32_t)((lp >> 16) & 0xFF);
                 if (lp & (1 << 24)) sc |= 0xE000;
@@ -166,7 +167,7 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_KEYUP:
-            if (v && wp != VK_F11) {
+            if (v && wp != VK_F11 && wp != VK_F9) {
                 int32_t sc = (int32_t)((lp >> 16) & 0xFF);
                 if (lp & (1 << 24)) sc |= 0xE000;
                 viewer_push_evt(v, 5, sc, 0);

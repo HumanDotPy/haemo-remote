@@ -248,6 +248,20 @@ pub fn session_verify_artifact(st: SessionState, art_id: str, now_ns: u64) -> Op
     .None
 }
 
+// Fetch verified immutable artifact bytes + SHA-256 (checks session binding, expiry, and SHA-256 integrity)
+pub fn session_fetch_artifact(st: SessionState, art_id: str, now_ns: u64) -> Option<(str, Vec<u8>)> needs { WinDll } {
+    for i in 0..st.artifacts.len() {
+        let a = st.artifacts[i]
+        if a.id == art_id && a.session_id == st.session_id {
+            if now_ns > a.expires_ns { return .None }
+            let actual = sha256_hex_win(a.bytes)
+            if actual != a.sha256 { return .None }
+            return .Some((actual, a.bytes.clone()))
+        }
+    }
+    .None
+}
+
 // Restricted local audit log — records ONLY peer_fp prefix, actor, decision, action class, timestamp, outcome.
 // NEVER logs pixels, file paths, text, keystrokes, or secrets!
 pub fn audit_record(log_path: str, peer_fp: str, actor: str, decision: str, action_class: str, outcome: str) needs { std.sys.Fs } {
