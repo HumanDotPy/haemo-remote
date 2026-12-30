@@ -1,0 +1,19 @@
+Package {
+    name: "haemo_enroll_raider"
+    entry: "haemo_enroll_raider.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCloseAlgorithmProvider",
+            "BCryptCreateHash",
+            "BCryptDestroyHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "MessageBoxW"
+        ]
+        windows: Link {
+            libs: ["bcrypt", "user32"]
+        }
+    }
+}
