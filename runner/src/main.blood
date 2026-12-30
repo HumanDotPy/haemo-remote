@@ -184,6 +184,33 @@ priv fn run_deploy(ip: str, port: u16, pub_name: str, expected_fp: str, bin_path
     if resp_s.contains("\"ok\":true") { 0 } else { 1 }
 }
 
+priv fn run_sign_offline(pub_name: str, bin_path: str, seq: u64, ver: str, ttl_s: u64, out_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, RunnerShim } {
+    let bin_bytes = std.sys.Fs.read(bin_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read binary '$bin_path'")
+            return 1
+        }
+    }
+    let id = RunnerShim.id_create(std.bytes.of_str(pub_name), 1)
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to load CNG publisher identity '$pub_name'")
+        return 1
+    }
+    let .Some(m) = sign_manifest(id, pub_name, seq, ver, ttl_s, bin_bytes) else {
+        RunnerShim.id_destroy(id)
+        std.sys.Stdio.eprintln("error: failed to sign manifest")
+        return 1
+    }
+    let pub_fp = id_fp_str(id)
+    RunnerShim.id_destroy(id)
+    let j = std.json.encode(m)
+    if !out_path.is_empty() {
+        let _ = try std.sys.write_text(out_path, j)
+    }
+    pout("publisher_fp=$pub_fp\n$j\n")
+    0
+}
+
 priv fn run_simple_op(ip: str, port: u16, pub_name: str, expected_fp: str, op: str) -> u8 needs { std.sys.Stdio, WinDll, RunnerShim } {
     let (id, tls) = dial_runner(ip, port, pub_name, expected_fp, true)
     if tls == 0 {
@@ -480,6 +507,29 @@ pub fn main() -> u8 {
                             return 2
                         }
                         return run_deploy(ip, port, pub_name, pin, bin_p, seq, ver, ttl_s)
+                    }
+                    if cmd == "sign" {
+                        let bin_p = ""
+                        let seq: u64 = 1
+                        let ver = "0.1.0-alpha.8"
+                        let pub_name = "zerorequiem"
+                        let ttl_s: u64 = 86400
+                        let out_p = ""
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i] == "--bin" && i + 1 < args.len() { bin_p = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--seq" && i + 1 < args.len() { seq = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }; i += 2 }
+                            else if args[i] == "--version" && i + 1 < args.len() { ver = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--name" && i + 1 < args.len() { pub_name = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--ttl-s" && i + 1 < args.len() { ttl_s = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 86400, std.Overflow { .. } => 86400 }; i += 2 }
+                            else if args[i] == "--out" && i + 1 < args.len() { out_p = args[i + 1].clone(); i += 2 }
+                            else { i += 1 }
+                        }
+                        if bin_p.is_empty() {
+                            std.sys.Stdio.eprintln("Usage: haemo-runner sign --bin <HAEMO_EXE> --seq <N> --version <VER> [--name zerorequiem] [--ttl-s 86400] [--out FILE]")
+                            return 2
+                        }
+                        return run_sign_offline(pub_name, bin_p, seq, ver, ttl_s, out_p)
                     }
                     if cmd == "status" || cmd == "rollback" {
                         if args.len() < 3 {

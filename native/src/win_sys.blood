@@ -133,6 +133,8 @@ pub shareable extern service WinDll {
     fn get_dc(hwnd: u64) -> u64 = "GetDC";
     fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC";
     fn is_window(hwnd: u64) -> i32 = "IsWindow";
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic";
+    fn get_window_text_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetWindowTextW";
     fn message_box_w(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], kind: u32) -> i32 = "MessageBoxW";
     fn set_dpi_awareness(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext";
     fn get_dpi_for_monitor(hmon: u64, dpi_type: i32, mut dx: u32, mut dy: u32) -> i32 = "GetDpiForMonitor";
@@ -921,4 +923,47 @@ pub fn clipboard_write_text(text: str) -> bool needs { WinDll, std.Unsafe } {
     let ok = WinDll.set_clipboard_data(1, h) != 0
     let _ = WinDll.close_clipboard()
     ok
+}
+
+pub fn get_window_title(hwnd: u64) -> str needs { WinDll } {
+    if hwnd == 0 || WinDll.is_window(hwnd) == 0 { return "" }
+    let wbuf = Vec.with_capacity<u16>(128)
+    for _ in 0..128 { wbuf.push(0) }
+    let n = WinDll.get_window_text_w(hwnd, mut wbuf, 127)
+    if n <= 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64() * 2)
+    for i in 0..n.to_u64() {
+        let ch = wbuf[i].to_u32()
+        if ch < 0x80 {
+            out.push_byte(ch.to_u8())
+        } else if ch < 0x800 {
+            out.push_byte((0xC0 | (ch >> 6)).to_u8())
+            out.push_byte((0x80 | (ch & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xE0 | (ch >> 12)).to_u8())
+            out.push_byte((0x80 | ((ch >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (ch & 0x3F)).to_u8())
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn list_shareable_windows() -> Vec<(u64, str)> needs { WinShim } {
+    let buf = alloc_zero_bytes(16384)
+    let n = WinShim.enum_windows_raw(mut buf)
+    let res = Vec.new<(u64, str)>()
+    if n <= 0 { return res }
+    let txt = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => "" }
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let sep = ln.find("|") catch { NotFound => continue }
+        let hs = ln[0..sep].clone()
+        let title = ln[(sep + 1)..ln.len()].clone()
+        let hwnd = std.num.parse_u64(hs) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if hwnd != 0 && !title.is_empty() {
+            res.push((hwnd, title))
+        }
+    }
+    res
 }

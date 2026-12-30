@@ -28,6 +28,7 @@ pub struct HostEngine {
     pub fg_lease_window: str
     pub fg_lease_expires_ns: u64
     pub fg_lease_quiet_ms: u32
+    pub allow_all_windows: bool
 }
 
 pub fn host_engine_new(device_name: str, peer_fp: str, actor: str, audit_path: str, synthetic_mode: bool) -> HostEngine needs { WinDll, WinShim } {
@@ -60,7 +61,8 @@ pub fn host_engine_new(device_name: str, peer_fp: str, actor: str, audit_path: s
         last_tree_window: "",
         fg_lease_window: "",
         fg_lease_expires_ns: 0,
-        fg_lease_quiet_ms: 500
+        fg_lease_quiet_ms: 500,
+        allow_all_windows: false
     }
 }
 

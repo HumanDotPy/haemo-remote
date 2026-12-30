@@ -35,6 +35,8 @@ Package {
             "GetDC",
             "ReleaseDC",
             "IsWindow",
+            "IsIconic",
+            "GetWindowTextW",
             "MessageBoxW",
             "SetProcessDpiAwarenessContext",
             "GetDpiForMonitor",

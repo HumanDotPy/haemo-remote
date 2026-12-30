@@ -92,7 +92,150 @@ priv fn mcp_write_tool_result(id_raw: str, res_json: str) needs { std.sys.Stdio 
     }
 }
 
-pub fn run_mcp_stdio(mut eng: HostEngine) needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+pub struct RemotePeerPool {
+    pub peers_path: str
+    pub client_name: str
+    pub id_handle: u64
+    pub conns: Map<str, u64>
+}
+
+pub fn peer_pool_new(peers_path: str, client_name: str) -> RemotePeerPool {
+    RemotePeerPool {
+        peers_path: peers_path.clone(),
+        client_name: client_name.clone(),
+        id_handle: 0,
+        conns: Map.new<str, u64>()
+    }
+}
+
+pub fn peer_pool_close_one(mut pool: RemotePeerPool, machine: str) needs { WinShim } {
+    if pool.conns.remove(machine) is .Some(tls) {
+        if tls != 0 {
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("mcp_close"))
+            WinShim.tls_close(tls)
+        }
+    }
+}
+
+pub fn peer_pool_close_all(mut pool: RemotePeerPool) needs { WinShim } {
+    let ks = pool.conns.keys_view()
+    let names = Vec.new<str>()
+    for i in 0..ks.len() { names.push(ks[i].clone()) }
+    for i in 0..names.len() {
+        peer_pool_close_one(mut pool, names[i])
+    }
+    if pool.id_handle != 0 {
+        WinShim.identity_destroy(pool.id_handle)
+        pool.id_handle = 0
+    }
+}
+
+pub fn peer_pool_enrolled_json(pool: RemotePeerPool) -> str needs { std.sys.Fs } {
+    if pool.peers_path.is_empty() { return "[]" }
+    let book = address_book_load(pool.peers_path)
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_byte(91)
+    let emitted: u64 = 0
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        if p.pin.len() != 64 { continue }
+        let pref = p.pin[0..12].clone()
+        let conn = pool.conns.contains(p.name)
+        if emitted > 0 { b.push_byte(44) }
+        b.push_str("{\"machine\":\"${json_escape_str(p.name)}\",\"ip\":\"${json_escape_str(p.ip)}\",\"port\":${p.port},\"pinPrefix\":\"$pref\",\"connected\":$conn}")
+        emitted += 1
+    }
+    b.push_byte(93)
+    b.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, args_txt: str) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    if pool.peers_path.is_empty() {
+        return "{\"ok\":false,\"error\":\"untrusted_machine\",\"detail\":\"no enrolled peers file configured\"}"
+    }
+    let book = address_book_load(pool.peers_path)
+    let found = false
+    let target_ip = ""
+    let target_port: u16 = 0
+    let target_pin = ""
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        if p.name == machine && p.pin.len() == 64 {
+            found = true
+            target_ip = p.ip.clone()
+            target_port = p.port
+            target_pin = p.pin.clone()
+            break
+        }
+    }
+    if !found {
+        peer_pool_close_one(mut pool, machine)
+        return "{\"ok\":false,\"error\":\"untrusted_machine\",\"detail\":\"machine not enrolled with pinned fingerprint in peers.json\"}"
+    }
+
+    let tls: u64 = 0
+    if pool.conns.lookup(machine) is .Some(h) {
+        tls = h
+    }
+    if tls == 0 {
+        if pool.id_handle == 0 {
+            let cname = if pool.client_name.is_empty() { "zerorequiem" } else { pool.client_name.clone() }
+            pool.id_handle = WinShim.identity_create(std.bytes.of_str(cname), 1)
+            if pool.id_handle == 0 {
+                return "{\"ok\":false,\"error\":\"identity_error\",\"detail\":\"failed to load local CNG identity\"}"
+            }
+        }
+        let sock = tcp_connect_ipv4(target_ip, target_port)
+        if sock == 0 {
+            return "{\"ok\":false,\"error\":\"unreachable\",\"detail\":\"could not connect to enrolled machine\"}"
+        }
+        let h = WinShim.tls_connect(sock, pool.id_handle, 10000)
+        if h == 0 {
+            tcp_close(sock)
+            return "{\"ok\":false,\"error\":\"tls_failed\",\"detail\":\"mTLS 1.3 handshake failed\"}"
+        }
+        let got_fp = tls_peer_fp_str(h)
+        if got_fp != target_pin {
+            WinShim.tls_close(h)
+            return "{\"ok\":false,\"error\":\"pin_mismatch\",\"detail\":\"remote host certificate pin mismatch\"}"
+        }
+        if tls_handshake_hello_client(h, 1, 1) != 1 {
+            WinShim.tls_close(h)
+            return "{\"ok\":false,\"error\":\"protocol_mismatch\",\"detail\":\"v1 handshake failed\"}"
+        }
+        tls = h
+        pool.conns.insert(machine.clone(), tls)
+    }
+
+    let env = "{\"method\":\"${json_escape_str(tool)}\",\"params\":$args_txt}"
+    if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str(env)) {
+        peer_pool_close_one(mut pool, machine)
+        return "{\"ok\":false,\"error\":\"disconnected\",\"detail\":\"remote connection closed during send\"}"
+    }
+    let resp = tls_recv_frame(tls)
+    if !resp.ok || resp.kind == KIND_REVOKE {
+        peer_pool_close_one(mut pool, machine)
+        return "{\"ok\":false,\"error\":\"revoked\",\"detail\":\"remote host revoked or closed session\"}"
+    }
+    std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"bad_response\"}" }
+}
+
+priv fn extract_machine_arg(args_slice: [u8]) -> str {
+    let cur = std.json.Cursor.new(args_slice)
+    let f = cur.get_field("machine") catch { std.json.Bad { .. } => return "" }
+    let .Some(v) = f else { return "" }
+    v.as_str() catch { std.json.Bad { .. } => "" }
+}
+
+priv fn inject_enrolled_machines(disc_json: str, enrolled_json: str) -> str {
+    let b: [u8] = disc_json
+    if b.len() < 2 || b[b.len() - 1] != 125 { return disc_json.clone() }
+    let prefix = disc_json[0..(b.len() - 1)].clone()
+    "$prefix,\"enrolledMachines\":$enrolled_json}"
+}
+
+pub fn run_mcp_stdio(mut eng: HostEngine, peers_path: str, client_name: str) needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+    let pool = peer_pool_new(peers_path.clone(), client_name.clone())
     let in_buf = std.bytes.Bytes.new()
     let stage: u32 = 0 // 0=init, 1=initialized_wait, 2=ready
 
@@ -129,7 +272,7 @@ pub fn run_mcp_stdio(mut eng: HostEngine) needs { std.sys.Stdio, std.sys.Fs, Win
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.1.0-alpha.1\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.1.0-alpha.8\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {
@@ -161,7 +304,18 @@ pub fn run_mcp_stdio(mut eng: HostEngine) needs { std.sys.Stdio, std.sys.Fs, Win
             }
             let received_ns = std.perf.now_ns()
             let res_json = if is_cua_tool(tname) {
-                cua_dispatch(mut eng, tname, raw[a_start..a_end])
+                let target_m = extract_machine_arg(raw[a_start..a_end])
+                if !target_m.is_empty() && target_m != "local" {
+                    let args_txt = std.text.from_utf8_slice(raw[a_start..a_end]) catch { std.Malformed { .. } => "{}" }
+                    peer_pool_call_cua(mut pool, target_m, tname, args_txt)
+                } else {
+                    let loc = cua_dispatch(mut eng, tname, raw[a_start..a_end])
+                    if tname == "cua.discover" && !pool.peers_path.is_empty() {
+                        inject_enrolled_machines(loc, peer_pool_enrolled_json(pool))
+                    } else {
+                        loc
+                    }
+                }
             } else {
                 engine_dispatch(mut eng, tname, raw[a_start..a_end], received_ns)
             }
@@ -170,6 +324,7 @@ pub fn run_mcp_stdio(mut eng: HostEngine) needs { std.sys.Stdio, std.sys.Fs, Win
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
         }
     }
+    peer_pool_close_all(mut pool)
 }
 
 // Remote MCP stdio server: proxies all 12 protocol/v1.json tools over a pinned Schannel mTLS 1.3 link!
@@ -241,7 +396,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.1.0-alpha.1\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.1.0-alpha.8\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {

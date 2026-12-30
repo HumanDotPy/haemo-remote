@@ -87,10 +87,13 @@ All CUA state, revision hashing, diff skipping, lease enforcement, audit, and MC
 
 ---
 
-## 5. Coordination Proposal for Remote Veins (`protocol/v1.json` Preserved)
+## 5. Multi-Machine Enrolled Routing, DSH Skill & Remote Veins Coordination (`protocol/v1.json` Preserved)
 
-`protocol/v1.json` and `F:/RemoteVeins` remain completely untouched in this milestone. For future v1.1 / v2 coordination with Astra (`F:/RemoteVeins`):
-
-1. **Additive Control Channel Kinds**: Reserve `KIND_CUA_REQ = 16` and `KIND_CUA_RESP = 17` on `CHAN_CONTROL` (UTF-8 JSON envelopes `{"tool":"cua.*","args":{...}}` → `{"ok":bool,...}`), cleanly ignored/rejected by v1-only peers.
-2. **Additive Capability Flag**: Advertise `"cua_v1"` in session hello capabilities so Remote Veins routers can route `cua.*` requests directly to CUA-capable peers without proxying raw display pixels when semantic observation suffices.
-3. **Scope Compatibility**: Reuse existing `view` (for `cua.discover`, `cua.observe`, `cua.verify`) and `input` (for `cua.act`, `cua.lease`) scopes without expanding authority or introducing unattended permissions.
+- **Division of ownership**: Remote Veins owns mesh scheduling, hardware/quota telemetry, and durable task orchestration (`veins` / `veins-tools` / `veins-link`). Haemo owns live local and remote desktop interaction (`cua.*` tools over pinned mTLS 1.3).
+- **Multi-machine routing**: Launching `haemo mcp --peers <peers.json> [--local-all-windows] [--allow-input]` exposes local windows alongside all explicitly enrolled machines in `%LOCALAPPDATA%\HaemoRemote\peers.json` (`enrolledMachines` in `cua.discover`). Passing `"machine": "<alias>"` to any `cua.*` tool lazily dials and caches a pinned Schannel mTLS 1.3 connection (`KIND_CUA_REQ=16` / `KIND_CUA_RESP=17`), strictly failing closed on unpinned/unlisted machines (`untrusted_machine`) and evicting immediately on remote revocation.
+- **Real Windows app support**: Resident `IUIAutomationCacheRequest` caches `RuntimeId` (`r:<id0>.<id1>...`) for unambiguous single-IPC addressing of unnamed/duplicate controls, extracts WinUI3/RichEdit document text via `IUIAutomationTextPattern`, filters empty layout chrome, supports `query`/`role` filtering in `cua.observe`, and provides background `type_text` plus explicit lease-gated `fg_click`/`fg_type`/`fg_key` (with restricted system shortcuts unconditionally blocked).
+- **DSH Skill & `full-access` inheritance**: See [docs/dsh-skill/SKILL.md](file:///F:/HaemoRemote/docs/dsh-skill/SKILL.md). Registering `haemo mcp` via `@deepseek-ai/dsh-mcp-client` in `cordis.patch.yml` plus installing the skill under `~/.dsh/skills/haemo-cua/SKILL.md` runs Haemo's tools directly inside the regular chat session so they inherit the regular chat's permission mode (including `full-access`), unlike DSH's separate CUA preset.
+- **Remote Veins contract**: Verified directly against `F:/RemoteVeins/veins-tools.exe cua-contract <haemo.exe>` (`protocol/v1.json` and `F:/RemoteVeins` untouched).
+  1. **Additive Control Channel Kinds**: `KIND_CUA_REQ = 16` and `KIND_CUA_RESP = 17` on `CHAN_CONTROL` (UTF-8 JSON envelopes).
+  2. **Additive Capability Flag**: Proposed `"cua_v1"` for future session negotiation; never forwarded through the Veins task gateway.
+  3. **Scope Compatibility**: Reuses existing `view`/`inspect`/`window`/`semantic`/`input` scopes without expanding authority.
