@@ -81,10 +81,16 @@ pub fn trust_revoke_peer(mut store: TrustStore, peer_fp: str) -> bool {
     found
 }
 
+// Only a zero deadline denotes durable trust. An unavailable clock must
+// never extend a time-limited enrollment.
+pub fn trust_time_valid(deadline: u64, now_s: u64) -> bool {
+    deadline == 0 || (now_s != 0 && now_s < deadline)
+}
+
 pub fn trust_lookup_active(store: TrustStore, peer_fp: str, now_unix_s: u64) -> Option<EnrolledPeer> {
     for i in 0..store.peers.len() {
         let p = store.peers[i]
-        if p.peer_fp == peer_fp && !p.revoked && (p.expires_unix_s == 0 || now_unix_s < p.expires_unix_s) {
+        if p.peer_fp == peer_fp && !p.revoked && trust_time_valid(p.expires_unix_s, now_unix_s) {
             return .Some(EnrolledPeer {
                 peer_fp: p.peer_fp.clone(),
                 actor: p.actor.clone(),
@@ -280,4 +286,17 @@ pub fn audit_record(log_path: str, peer_fp: str, actor: str, decision: str, acti
     // Retention bound: keep at most ~128 KiB
     let next = if existing.len() > 131072 { line } else { "$existing$line" }
     let _ = try std.sys.write_text(log_path, next)
+}
+
+test "Enrollment expiry is exclusive and distinct from non-expiring trust" {
+    let ts = trust_store_empty()
+    trust_enroll(mut ts, "temporary", "viewer", ["connect", "view"], ["mon_0"], 10)
+    assert(trust_lookup_active(ts, "temporary", 0).is_none())
+    assert(trust_lookup_active(ts, "temporary", 9).is_some())
+    assert(trust_lookup_active(ts, "temporary", 10).is_none())
+    assert(trust_lookup_active(ts, "temporary", 11).is_none())
+    trust_enroll(mut ts, "paired", "viewer", ["connect"], ["mon_0"], 0)
+    assert(trust_lookup_active(ts, "paired", 1000000).is_some())
+    assert(trust_revoke_peer(mut ts, "paired"))
+    assert(trust_lookup_active(ts, "paired", 1000000).is_none())
 }
