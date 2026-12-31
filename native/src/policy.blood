@@ -194,10 +194,10 @@ pub fn session_revoke(mut st: SessionState, reason: str) needs { std.sys.Fs } {
 }
 
 // Check TTL (monotonic) and per-session request-ID deduplication
-pub fn session_check_and_record_call(mut st: SessionState, call: ValidatedCall, received_ns: u64, now_ns: u64) -> str {
+priv fn session_check_and_record_call(mut st: SessionState, call: ValidatedCall, received_ns: u64, now_ns: u64) -> str {
     if st.revoked { return "denied" }
     if !st.scopes.contains(call.scope) { return "denied" }
-    if st.cancelled_ids.contains(call.id) { return "cancelled" }
+    if st.cancelled_ids.contains(call.id.value) { return "cancelled" }
 
     // Monotonic TTL enforcement: elapsed >= ttlMs -> expired
     let elapsed_ms = if now_ns >= received_ns { (now_ns - received_ns) / 1000000 } else { 0 }
@@ -208,7 +208,7 @@ pub fn session_check_and_record_call(mut st: SessionState, call: ValidatedCall, 
         st.active = false
         return "closed"
     }
-    if !st.seen_ids.insert(call.id.clone()) {
+    if !st.seen_ids.insert(call.id.value.clone()) {
         return "duplicate"
     }
     ""

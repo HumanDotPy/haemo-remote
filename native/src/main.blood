@@ -1103,15 +1103,15 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
 
     // Test 1: Closed v1 schema validation & duplicate-key rejection
     let t1_ok = true
-    let ok_open = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
+    let ok_open = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
     if ok_open.is_err() { t1_ok = false }
-    let bad_extra = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}"))
+    let bad_extra = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}"))
     if bad_extra.is_ok() { t1_ok = false }
-    let bad_dup = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"id\":\"a2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
+    let bad_dup = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"id\":\"a2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
     if bad_dup.is_ok() { t1_ok = false }
-    let bad_fg = validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"b1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
+    let bad_fg = try validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"b1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
     if bad_fg.is_ok() { t1_ok = false }
-    let bad_ttl = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":30001,\"args\":{\"device\":\"demo\"}}"))
+    let bad_ttl = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":30001,\"args\":{\"device\":\"demo\"}}"))
     if bad_ttl.is_ok() { t1_ok = false }
     if t1_ok { passed += 1; print_out("[PASS] 1. v1 closed schema, duplicate-key, TTL & foreground-fallback rejection\n") }
     else { failed += 1; print_out("[FAIL] 1. v1 schema validation\n") }
@@ -2758,7 +2758,7 @@ pub fn main() -> u8 {
                             print_out("{\"error\":\"invalid_request\"}\n")
                             return 1
                         }
-                        match validate_v1_params(args[1], std.bytes.of_str(args[2])) {
+                        match try validate_v1_params(args[1], std.bytes.of_str(args[2])) {
                             .Ok(_) => {
                                 print_out("{\"method\":\"${json_escape_str(args[1])}\",\"valid\":true}\n")
                                 return 0
@@ -3060,11 +3060,11 @@ pub fn main() -> u8 {
 }
 
 test "v1 protocol rejects duplicate keys, extra fields, foreground fallback and bad ttl" {
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}")).is_ok())
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"id\":\"ok2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}")).is_err())
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}")).is_err())
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":0,\"args\":{\"device\":\"demo\"}}")).is_err())
-    assert(validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}")).is_err())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))).is_ok())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"id\":\"ok2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))).is_err())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}"))).is_err())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":0,\"args\":{\"device\":\"demo\"}}"))).is_err())
+    assert((try validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))).is_err())
 }
 
 test "codec HRM1 lossless roundtrip, static skip and PNG signature" {

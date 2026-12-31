@@ -1,0 +1,49 @@
+namespace haemo;
+
+test "v1 validates every payload and preserves decoded values" {
+    let .Ok(sessionopen) = try validate_v1_params("session.open", r#"{"version":"1","id":"id","ttlMs":30000,"args":{"device":"demo"}}"#) else { assert false; return }
+    assert sessionopen.method is .SessionOpen { device } && device.value == "demo"
+    let .Ok(sessionclose) = try validate_v1_params("session.close", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{}}"#) else { assert false; return }
+    assert sessionclose.method is .SessionClose { session } && session.value == "sid"
+    let .Ok(monitorlist) = try validate_v1_params("monitor.list", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{}}"#) else { assert false; return }
+    assert monitorlist.method is .MonitorList { session } && session.value == "sid"
+    let .Ok(streamstart) = try validate_v1_params("stream.start", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"monitor":"main","revision":42}}"#) else { assert false; return }
+    assert streamstart.method is .StreamStart { session, monitor, revision } && session.value == "sid" && monitor.value == "main" && revision == 42
+    let .Ok(screencapture) = try validate_v1_params("screen.capture", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"monitor":"main","revision":42}}"#) else { assert false; return }
+    assert screencapture.method is .ScreenCapture { session, monitor, revision } && session.value == "sid" && monitor.value == "main" && revision == 42
+    let .Ok(windowcapture) = try validate_v1_params("window.capture", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"window":"win"}}"#) else { assert false; return }
+    assert windowcapture.method is .WindowCapture { session, window } && session.value == "sid" && window.value == "win"
+    let .Ok(treeread) = try validate_v1_params("tree.read", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"window":"win"}}"#) else { assert false; return }
+    assert treeread.method is .TreeRead { session, window } && session.value == "sid" && window.value == "win"
+    let .Ok(controlact) = try validate_v1_params("control.act", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"window":"win","element":"submit","action":"toggle","revision":42,"mode":"background"}}"#) else { assert false; return }
+    assert controlact.method is .ControlAct { session, window, element, action, revision } && session.value == "sid" && window.value == "win" && element.value == "submit" && action == .Toggle && revision == 42
+    let .Ok(pointersend) = try validate_v1_params("pointer.send", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"monitor":"main","revision":42,"x":0,"y":2147483647,"button":"left"}}"#) else { assert false; return }
+    assert pointersend.method is .PointerSend { session, monitor, revision, x, y, button } && session.value == "sid" && monitor.value == "main" && revision == 42 && x == 0 && y == 2147483647 && button == .Left
+    let .Ok(keysend) = try validate_v1_params("key.send", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"scan":22,"edge":"up"}}"#) else { assert false; return }
+    assert keysend.method is .KeySend { session, scan, edge } && session.value == "sid" && scan == 22 && edge == .Up
+    let .Ok(clipboardoffer) = try validate_v1_params("clipboard.offer", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"artifact":"data","direction":"receive"}}"#) else { assert false; return }
+    assert clipboardoffer.method is .ClipboardOffer { session, artifact, direction } && session.value == "sid" && artifact.value == "data" && direction == .Receive
+    let .Ok(fileoffer) = try validate_v1_params("file.offer", r#"{"version":"1","id":"id","ttlMs":30000,"session":"sid","args":{"artifact":"data","direction":"receive"}}"#) else { assert false; return }
+    assert fileoffer.method is .FileOffer { session, artifact, direction } && session.value == "sid" && artifact.value == "data" && direction == .Receive
+}
+
+test "v1 rejects duplicate, escaped, missing and unknown keys, trailing data and non-integer input" {
+    let bad: Vec<str> = [
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":"0","edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":true,"edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":0.5,"edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":2147483648,"edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":-1,"edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":0,"edge":"up"}}{}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":0,"scan":1,"edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":0,"other":1,"edge":"up"}}"#,
+        r#"{"version":"1","id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ttlMs":1,"session":"s","args":{"scan":0,"edge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":{"scan":0,"\u0065dge":"up"}}"#,
+        r#"{"version":"1","id":"id","ttlMs":1,"session":"s","id":"x","args":{"scan":0,"edge":"up"}}"#
+    ]
+    for raw in bad { assert (try validate_v1_params("key.send", raw)).is_err() }
+    assert (try validate_v1_params("session.close", r#"{"version":"1","id":"id","ttlMs":1,"session":"s","args":[]}"#)).is_err()
+    assert err_response_json("id", "denied") == r#"{"id":"id","error":"denied"}"#
+    assert ok_response_json("id", "{}") == r#"{"id":"id","result":{}}"#
+}

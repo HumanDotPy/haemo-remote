@@ -481,7 +481,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
                 continue
             }
             // Validate v1 params locally before sending over mTLS!
-            match validate_v1_params(tname, raw[a_start..a_end]) {
+            match try validate_v1_params(tname, raw[a_start..a_end]) {
                 .Err(_) => {
                     mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
                     continue
