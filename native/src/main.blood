@@ -149,7 +149,8 @@ priv fn handle_one_host_connection(
     let mpol_conn = mesh_policy_load(eff_mesh_pol, device_name)
     let mesh_mode_on = mpol_conn.mode == PRODUCT_MODE_OWNER_MESH && !mpol_conn.kill_switch && !mpol_conn.root_grants.is_empty()
     let granted_scopes: Vec<str> = []
-    let enrolled = trust_lookup_active(trust, peer_fp, 0)
+    let enrolled = trust_lookup_active(trust, peer_fp, win_now_unix_s())
+    let trust_deadline: u64 = 0
     let is_enrolled = enrolled.is_some()
     let approved = false
     if wants_support {
@@ -233,6 +234,7 @@ priv fn handle_one_host_connection(
         audit_record(audit_path, peer_fp, req.viewer_name, "allow_support_invite", "invite.redeem", "view_only")
     } else if enrolled is .Some(ep) {
         approved = true
+        trust_deadline = ep.expires_unix_s
         granted_scopes = ep.scopes
         audit_record(audit_path, peer_fp, ep.actor, "allow_enrolled", "session.consent", "ok")
     } else if mesh_mode_on {
@@ -338,6 +340,13 @@ priv fn handle_one_host_connection(
             file_recv_abort(mut file_rx)
             let _ = flush_all_inputs(mut eng.input)
             session_revoke(mut eng.session, "peer_closed")
+            break
+        }
+        // A blocking receive can cross the enrolled peer's deadline.
+        if trust_deadline != 0 && !trust_time_valid(trust_deadline, win_now_unix_s()) {
+            session_revoke(mut eng.session, "trust_expired")
+            audit_record(audit_path, peer_fp, "peer", "deny", "session.consent", "trust_expired")
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "revoked")
             break
         }
         if f.channel != CHAN_MESH && eng.banner is .MeshOnly {
