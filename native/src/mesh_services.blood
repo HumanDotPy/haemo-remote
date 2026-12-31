@@ -347,7 +347,7 @@ priv fn handle_mesh_resource(mut rt: MeshRuntime, socket: u64, req: MeshRequest,
         let out_data = if req.action == "health" && !rt.audit_path.is_empty() {
             let ex = std.sys.Fs.exists(rt.audit_path) catch { std.sys.IoError { .. } => false }
             if ex {
-                let txt = std.sys.Fs.read_text(rt.audit_path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+                let txt = std.sys.Fs.read_text(rt.audit_path) ?? ""
                 let lines = txt.lines()
                 let total_l: u64 = 0
                 let cua_tail = Vec.new<str>()

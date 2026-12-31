@@ -462,7 +462,7 @@ pub fn delegated_link_canonical_payload(link: DelegatedLink) -> str {
         b.push_byte(47)
         for a in 0..sc.actions.len() { if a > 0 { b.push_byte(44) }; b.push_str(sc.actions[a]) }
     }
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }
 
 priv fn hex_decode_mesh(s: str) -> Option<Vec<u8>> {
@@ -698,7 +698,7 @@ pub fn owner_policy_bump_generation(mut policy: OwnerPolicy) {
 // Remote Veins advisory compatibility check:
 // Verifies a Remote Veins placement grant aligns on node, generation, and expiry — while NEVER
 // substituting for a local Haemo OwnerPolicy authorization decision.
-pub fn veins_advisory_matches_policy(policy: OwnerPolicy, vg: VeinsAdvisoryGrant, now_s: u64) -> bool {
+priv fn veins_advisory_matches_policy(policy: OwnerPolicy, vg: VeinsAdvisoryGrant, now_s: u64) -> bool {
     let now_ms = now_s * 1000
     vg.node == policy.machine_id && vg.generation == policy.policy_generation && now_ms < vg.expires_ms
 }
@@ -754,9 +754,9 @@ pub fn mesh_policy_save(path: str, policy: OwnerPolicy) -> bool needs { std.sys.
 
 pub fn mesh_audit_append(path: str, line: str) needs { std.sys.Fs } {
     if path.is_empty() { return }
-    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let ex = std.sys.Fs.exists(path) ?? return
     let prev = if ex {
-        std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        std.sys.Fs.read_text(path) ?? return
     } else { "" }
     let next = if prev.len() > 262144 { "$line\n" } else { "$prev$line\n" }
     let _ = try std.sys.write_text(path, next)
