@@ -41,6 +41,21 @@ pub fn default_audit_path() -> str needs { std.sys.Env, std.sys.Fs } {
     "${default_config_dir()}\\audit.jsonl"
 }
 
+pub fn normalize_spki_pin(raw: str) -> str {
+    let s = ab_lower_ascii(raw.trim())
+    if s.len() != 64 { return "" }
+    let bs: [u8] = s
+    for i in 0..64 {
+        let c = bs[i]
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return "" }
+    }
+    s
+}
+
+pub fn is_valid_spki_pin(raw: str) -> bool {
+    !normalize_spki_pin(raw).is_empty()
+}
+
 pub fn address_book_load(path: str) -> AddressBook needs { std.sys.Fs } {
     if path.is_empty() { return address_book_empty() }
     let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
@@ -49,17 +64,42 @@ pub fn address_book_load(path: str) -> AddressBook needs { std.sys.Fs } {
         std.sys.IoError { .. } => return address_book_empty(),
         std.Malformed { .. } => return address_book_empty()
     }
-    std.json.decode<AddressBook>(txt) catch { std.json.Bad { .. } => address_book_empty() }
+    let decoded = std.json.decode<AddressBook>(txt) catch { std.json.Bad { .. } => return address_book_empty() }
+    let clean = Vec.new<SavedPeer>()
+    for i in 0..decoded.peers.len() {
+        let p = decoded.peers[i]
+        let cpin = normalize_spki_pin(p.pin)
+        if !cpin.is_empty() {
+            clean.push(SavedPeer {
+                name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+                pin: cpin, codec: p.codec.clone(), allow_input: p.allow_input
+            })
+        }
+    }
+    AddressBook { peers: clean }
 }
 
 pub fn address_book_save(path: str, book: AddressBook) -> bool needs { std.sys.Fs } {
     if path.is_empty() { return false }
-    let txt = std.json.encode(book)
+    let clean = Vec.new<SavedPeer>()
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        let cpin = normalize_spki_pin(p.pin)
+        if cpin.is_empty() { return false }
+        clean.push(SavedPeer {
+            name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+            pin: cpin, codec: p.codec.clone(), allow_input: p.allow_input
+        })
+    }
+    let txt = std.json.encode(AddressBook { peers: clean })
     let _ = try std.sys.write_text(path, txt)
     true
 }
 
-pub fn address_book_upsert(mut book: AddressBook, move entry: SavedPeer) {
+pub fn address_book_upsert(mut book: AddressBook, move entry: SavedPeer) -> bool {
+    let cpin = normalize_spki_pin(entry.pin)
+    if cpin.is_empty() { return false }
+    entry.pin = cpin
     let next = Vec.new<SavedPeer>()
     for i in 0..book.peers.len() {
         let p = book.peers[i]
@@ -72,6 +112,7 @@ pub fn address_book_upsert(mut book: AddressBook, move entry: SavedPeer) {
     }
     next.push(move entry)
     book.peers = next
+    true
 }
 
 pub fn address_book_remove(mut book: AddressBook, name: str) -> bool {
@@ -179,15 +220,9 @@ pub fn parse_invite_link(raw: str) -> ParsedInvite {
         return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "invite missing /<fingerprint>" }
     } }
     let authority = body[0..slash_idx].clone()
-    let pin_raw = ab_lower_ascii(body[(slash_idx + 1)..body.len()].trim())
-    if pin_raw.len() != 64 {
+    let pin_raw = normalize_spki_pin(body[(slash_idx + 1)..body.len()])
+    if pin_raw.is_empty() {
         return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "fingerprint must be 64 hex chars" }
-    }
-    let pbytes: [u8] = pin_raw
-    for i in 0..pbytes.len() {
-        if !is_hex_lower_or_upper(pbytes[i]) {
-            return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "fingerprint contains non-hex char" }
-        }
     }
     let name = ""
     let hostport = authority.clone()

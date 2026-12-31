@@ -169,12 +169,27 @@ pub fn tls_handshake_hello_client(tls: u64, min_ver: u32, max_ver: u32) -> u32 n
     if txt.starts_with("ok|v=1") { 1 } else { 0 }
 }
 
-pub fn tls_handshake_hello_server(tls: u64) -> u32 needs { WinShim } {
+pub fn tls_handshake_hello_client_support(tls: u64) -> bool needs { WinShim } {
+    let msg = "v1|min=1|max=1|caps=dxgi,hrm1,uia,support_invite"
+    if !tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, std.bytes.of_str(msg)) { return false }
+    let reply = tls_recv_frame(tls)
+    if !reply.ok || reply.channel != CHAN_CONTROL || reply.kind != KIND_HELLO { return false }
+    let txt = std.text.from_utf8(reply.payload) catch { std.Malformed { .. } => "" }
+    txt.starts_with("ok|v=1") && txt.contains("support_invite")
+}
+
+pub fn tls_handshake_hello_server_ex(tls: u64) -> (u32, bool) needs { WinShim } {
     let req = tls_recv_frame(tls)
-    if !req.ok || req.channel != CHAN_CONTROL || req.kind != KIND_HELLO { return 0 }
+    if !req.ok || req.channel != CHAN_CONTROL || req.kind != KIND_HELLO { return (0, false) }
     let txt = std.text.from_utf8(req.payload) catch { std.Malformed { .. } => "" }
     let ver: u32 = if txt.contains("min=1") && txt.contains("max=1") { 1 } else { 0 }
-    let resp = if ver == 1 { "ok|v=1|caps=dxgi,hrm1,uia,cua_v1,mesh_v1" } else { "err|incompatible" }
+    let wants_support = ver == 1 && txt.contains("support_invite")
+    let resp = if ver == 1 { "ok|v=1|caps=dxgi,hrm1,uia,cua_v1,mesh_v1,support_invite" } else { "err|incompatible" }
     let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, std.bytes.of_str(resp))
+    (ver, wants_support)
+}
+
+pub fn tls_handshake_hello_server(tls: u64) -> u32 needs { WinShim } {
+    let (ver, _) = tls_handshake_hello_server_ex(tls)
     ver
 }

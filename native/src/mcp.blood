@@ -162,11 +162,12 @@ pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, arg
     let target_pin = ""
     for i in 0..book.peers.len() {
         let p = book.peers[i]
-        if p.name == machine && p.pin.len() == 64 {
+        let cpin = normalize_spki_pin(p.pin)
+        if p.name == machine && !cpin.is_empty() {
             found = true
             target_ip = p.ip.clone()
             target_port = p.port
-            target_pin = p.pin.clone()
+            target_pin = cpin
             break
         }
     }
@@ -191,15 +192,12 @@ pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, arg
         if sock == 0 {
             return "{\"ok\":false,\"error\":\"unreachable\",\"detail\":\"could not connect to enrolled machine\"}"
         }
-        let h = WinShim.tls_connect(sock, pool.id_handle, 10000)
+        let (h, _, terr) = tls_connect_pinned(sock, pool.id_handle, target_pin, 10000)
         if h == 0 {
-            tcp_close(sock)
-            return "{\"ok\":false,\"error\":\"tls_failed\",\"detail\":\"mTLS 1.3 handshake failed\"}"
-        }
-        let got_fp = tls_peer_fp_str(h)
-        if got_fp != target_pin {
-            WinShim.tls_close(h)
-            return "{\"ok\":false,\"error\":\"pin_mismatch\",\"detail\":\"remote host certificate pin mismatch\"}"
+            if terr == "spki_pin_mismatch" {
+                return "{\"ok\":false,\"error\":\"pin_mismatch\",\"detail\":\"remote host certificate pin mismatch\"}"
+            }
+            return "{\"ok\":false,\"error\":\"tls_failed\",\"detail\":\"mTLS 1.3 handshake failed ($terr)\"}"
         }
         if tls_handshake_hello_client(h, 1, 1) != 1 {
             WinShim.tls_close(h)
@@ -373,6 +371,11 @@ pub fn run_mcp_stdio_ex(mut eng: HostEngine, peers_path: str, client_name: str, 
 
 // Remote MCP stdio server: proxies all 12 protocol/v1.json tools over a pinned Schannel mTLS 1.3 link!
 pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_fp: str) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
+    let pinned_fp = normalize_spki_pin(expected_host_fp)
+    if pinned_fp.is_empty() {
+        std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required for remote MCP")
+        return 2
+    }
     let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load CNG identity '$client_name'")
@@ -384,18 +387,14 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
         std.sys.Stdio.eprintln("error: could not connect to $host_ip:$port")
         return 1
     }
-    let tls = WinShim.tls_connect(sock, id, 15000)
+    let (tls, peer_fp, terr) = tls_connect_pinned(sock, id, pinned_fp, 15000)
     if tls == 0 {
-        tcp_close(sock)
         WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed")
-        return 1
-    }
-    let peer_fp = tls_peer_fp_str(tls)
-    if !expected_host_fp.is_empty() && peer_fp != expected_host_fp {
-        WinShim.tls_close(tls)
-        WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: host fingerprint mismatch (got=$peer_fp, expected=$expected_host_fp)")
+        if terr == "spki_pin_mismatch" {
+            std.sys.Stdio.eprintln("error: host fingerprint mismatch (got=$peer_fp, expected=$pinned_fp)")
+        } else {
+            std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed ($terr)")
+        }
         return 1
     }
     if tls_handshake_hello_client(tls, 1, 1) != 1 {

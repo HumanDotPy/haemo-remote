@@ -146,7 +146,22 @@ priv fn run_serve(bind_ip: str, runner_port: u16, haemo_port: u16, dev_name: str
     0
 }
 
+priv fn runner_is_valid_spki_pin(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() != 64 { return false }
+    let bs: [u8] = s
+    for i in 0..64 {
+        let c = bs[i]
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return false }
+    }
+    true
+}
+
 priv fn dial_runner(ip: str, port: u16, pub_name: str, expected_runner_fp: str, persisted: bool) -> (u64, u64) needs { std.sys.Stdio, WinDll, RunnerShim } {
+    if !runner_is_valid_spki_pin(expected_runner_fp) {
+        std.sys.Stdio.eprintln("error: valid 64-hex runner SPKI pin is required (refusing unpinned dial)")
+        return (0, 0)
+    }
     let id = RunnerShim.id_create(std.bytes.of_str(pub_name), if persisted { 1 } else { 0 })
     if id == 0 { return (0, 0) }
     let s = tcp_connect_ipv4(ip, port)
@@ -154,7 +169,7 @@ priv fn dial_runner(ip: str, port: u16, pub_name: str, expected_runner_fp: str, 
     let tls = RunnerShim.tls_connect(s, id, 15000)
     if tls == 0 { tcp_close(s); RunnerShim.id_destroy(id); return (0, 0) }
     let rfp = tls_peer_fp_str(tls)
-    if !expected_runner_fp.is_empty() && rfp != expected_runner_fp {
+    if rfp.len() != 64 || rfp != expected_runner_fp.trim() {
         std.sys.Stdio.eprintln("error: runner SPKI mismatch (got=$rfp, expected=$expected_runner_fp)")
         RunnerShim.tls_close(tls)
         RunnerShim.id_destroy(id)

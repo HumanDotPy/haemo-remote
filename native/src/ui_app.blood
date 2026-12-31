@@ -132,10 +132,14 @@ pub struct UiAppState {
 
     // Cross-Network Transport & One-Time Remote Support Invite (Link + Short Code)
     pub settings_path: str = ""
+    pub support_store_path: str = ""
     pub transport_cfg: TransportSettings = TransportSettings {}
     pub support_code: str = ""
     pub support_link: str = ""
     pub support_expires: u64 = 0
+    pub active_support_input: str = ""
+    pub active_support_code: str = ""
+    pub active_support_expires: u64 = 0
 }
 
 pub enum UiMsg {
@@ -382,6 +386,7 @@ pub fn ui_state_init(
         upd_preview_msg: "",
         upd_state,
         settings_path: st_settings_p,
+        support_store_path: "$config_dir\\support-invites.json",
         transport_cfg: t_cfg
     }
 }
@@ -1011,20 +1016,21 @@ pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
 // ---------- State Transitions & Real Side Effects ----------
 
 priv fn ui_launch_viewer_for(mut s: UiAppState, ip: str, port: u16, dev: str, pin: str, codec: str, allow_in: bool, want_aud: bool) needs { WinDll } {
-    if !is_safe_bind_ipv4(ip) {
-        ui_set_status(mut s, "Refused unsafe target IP '$ip'.", .Danger)
+    if !is_valid_dial_ipv4(ip) {
+        ui_set_status(mut s, "Refused invalid target IP '$ip'.", .Danger)
         return
     }
-    if !pin.is_empty() && pin.len() != 64 {
-        ui_set_status(mut s, "Pinned SPKI must be empty (prompt) or exactly 64 hex chars.", .Danger)
+    let clean_pin = normalize_spki_pin(pin)
+    if clean_pin.is_empty() {
+        ui_set_status(mut s, "Refused unpinned connect: a valid 64-hex Host SPKI pin is required.", .Danger)
         return
     }
     let eff_dev = if dev.is_empty() { ip.clone() } else { dev.clone() }
     let in_flag = if allow_in { " --input" } else { "" }
     let aud_flag = if want_aud { " --audio" } else { "" }
-    let pin_flag = if !pin.is_empty() { " --pin $pin" } else { "" }
+    let pin_flag = " --pin $clean_pin"
     if s.headless_mode {
-        ui_set_status(mut s, "Viewer launch queued for $eff_dev ($ip:$port, codec=$codec).", .Ok)
+        ui_set_status(mut s, "Viewer launch queued for $eff_dev ($ip:$port, codec=$codec, pinned=true).", .Ok)
         return
     }
     let args_s = "connect $ip $port --name \"${s.local_device}\" --device \"$eff_dev\"$pin_flag --view --codec $codec$in_flag$aud_flag"
@@ -1034,6 +1040,39 @@ priv fn ui_launch_viewer_for(mut s: UiAppState, ip: str, port: u16, dev: str, pi
     } else {
         win_child_detach(vh)
         ui_set_status(mut s, "Opened Viewer for '$eff_dev' ($ip:$port, PID $vpid, codec=$codec).", .Ok)
+    }
+}
+
+priv fn ui_launch_support_viewer(mut s: UiAppState, raw_support: str, code_disp: str, exp_s: u64, codec: str) needs { WinDll, std.sys.Clock } {
+    let p = parse_any_connect_input(raw_support)
+    if !p.ok || !p.is_v2_support {
+        ui_set_status(mut s, "Refused invalid support invite: ${p.error}", .Danger)
+        return
+    }
+    if is_parsed_support_expired(p, win_now_unix_s()) || (exp_s > 0 && exp_s <= win_now_unix_s()) {
+        ui_set_status(mut s, "Refused expired one-time support invite ($code_disp).", .Danger)
+        return
+    }
+    let has_direct = !p.direct_ip.is_empty() && p.direct_port > 0 && is_valid_spki_pin(p.host_fp)
+    let has_rv = (!p.rendezvous_host.is_empty() && p.rendezvous_port > 0) || (!s.transport_cfg.rendezvous_host.is_empty() && s.transport_cfg.rendezvous_port > 0)
+    if !has_direct && !has_rv {
+        ui_set_status(mut s, "Short code requires a configured Rendezvous server (or paste full haemo://support/... link).", .Danger)
+        return
+    }
+    if s.headless_mode {
+        ui_set_status(mut s, "Support viewer launch queued ($code_disp, mode=attended_support, pinned=true, codec=$codec).", .Ok)
+        return
+    }
+    let rv_flags = if !s.transport_cfg.rendezvous_host.is_empty() && s.transport_cfg.rendezvous_port > 0 {
+        " --rv-host \"${s.transport_cfg.rendezvous_host}\" --rv-port ${s.transport_cfg.rendezvous_port}"
+    } else { "" }
+    let args_s = "connect --support \"$raw_support\" --name \"${s.local_device}\"$rv_flags --view --codec $codec"
+    let (vh, vpid) = win_spawn_self_child(args_s)
+    if vh == 0 {
+        ui_set_status(mut s, "Failed to launch Support Viewer.", .Danger)
+    } else {
+        win_child_detach(vh)
+        ui_set_status(mut s, "Opened One-Time Support Viewer ($code_disp, PID $vpid, host approval required).", .Ok)
     }
 }
 
@@ -1181,7 +1220,7 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
                         s.host_child_pid = 4242
                         ui_set_status(mut s, "Hosting active on $ip:$port (device=$eff_dev).", .Ok)
                     } else {
-                        let args_s = "host --bind $ip --port $port --name \"$eff_dev\" --trust \"${s.trust_path}\" --audit \"${s.audit_path}\" --mesh-policy \"${s.mesh_policy_path}\" --loop"
+                        let args_s = "host --bind $ip --port $port --name \"$eff_dev\" --trust \"${s.trust_path}\" --audit \"${s.audit_path}\" --mesh-policy \"${s.mesh_policy_path}\" --support-store \"${s.support_store_path}\" --loop"
                         let (h, pid) = win_spawn_self_child(args_s)
                         if h == 0 {
                             ui_set_status(mut s, "Failed to start local Haemo Host child process.", .Danger)
@@ -1196,24 +1235,49 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
         }
         .InviteInputChanged { ch } => { let _ = s.invite_input.apply_change(ch) }
         .ApplyInvite => {
-            let p = parse_any_connect_input(s.invite_input.value)
+            let raw_in = s.invite_input.value.trim()
+            let p = parse_any_connect_input(raw_in)
             if !p.ok {
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
                 ui_set_status(mut s, "Invalid invite or code: ${p.error}", .Danger)
+            } else if p.is_v2_support && is_parsed_support_expired(p, win_now_unix_s()) {
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
+                s.peer_name.set("")
+                s.peer_ip.set("")
+                s.peer_port.set("")
+                s.peer_pin.set("")
+                ui_set_status(mut s, "Rejected expired support invite (${p.short_code}). Request a fresh code from the host.", .Danger)
+            } else if p.is_v2_support {
+                // Always clear stale peer fields so a bare short code never dials a previous target!
+                s.peer_name.set(p.host_name.clone())
+                s.peer_ip.set(p.direct_ip.clone())
+                s.peer_port.set(if p.direct_port > 0 { "${p.direct_port}" } else { "" })
+                s.peer_pin.set(p.host_fp.clone())
+                s.active_support_input = raw_in.clone()
+                s.active_support_code = p.short_code.clone()
+                s.active_support_expires = p.expires_unix_s
+                ui_set_status(mut s, "Loaded one-time support invite (${p.short_code}). Click Connect; host approval is still required.", .Ok)
             } else {
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
                 if !p.host_name.is_empty() { s.peer_name.set(p.host_name.clone()) }
                 if !p.direct_ip.is_empty() { s.peer_ip.set(p.direct_ip.clone()) }
                 if p.direct_port > 0 { s.peer_port.set("${p.direct_port}") }
                 if !p.host_fp.is_empty() { s.peer_pin.set(p.host_fp.clone()) }
-                if p.is_v2_support {
-                    ui_set_status(mut s, "Loaded one-time support invite (${p.short_code}). Review peer identity and click Connect; host approval is still required.", .Ok)
-                } else {
-                    ui_set_status(mut s, "Loaded invite for '${p.host_name}' (${p.direct_ip}:${p.direct_port}, pinned ${short_fp_str(p.host_fp)}).", .Ok)
-                }
+                ui_set_status(mut s, "Loaded invite for '${p.host_name}' (${p.direct_ip}:${p.direct_port}, pinned ${short_fp_str(p.host_fp)}).", .Ok)
             }
         }
         .SelectSavedPeer { idx } => {
             if idx < s.book.peers.len() {
                 let p = s.book.peers[idx]
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
                 s.peer_name.set(p.name.clone())
                 s.peer_ip.set(p.ip.clone())
                 s.peer_port.set("${p.port}")
@@ -1307,25 +1371,32 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
             }
         }
         .ConnectViewer => {
-            let ip = s.peer_ip.value.trim()
-            let port = parse_u16_or(s.peer_port.value, 7443)
-            let dev = s.peer_name.value.trim()
-            let pin = s.peer_pin.value.trim()
-            ui_launch_viewer_for(mut s, ip, port, dev, pin, codec_from_idx(s.codec_idx), s.allow_input, s.stream_audio)
+            if !s.active_support_input.is_empty() {
+                let raw_sup = s.active_support_input.clone()
+                let scode = s.active_support_code.clone()
+                let sexp = s.active_support_expires
+                ui_launch_support_viewer(mut s, raw_sup, scode, sexp, codec_from_idx(s.codec_idx))
+            } else {
+                let ip = s.peer_ip.value.trim()
+                let port = parse_u16_or(s.peer_port.value, 7443)
+                let dev = s.peer_name.value.trim()
+                let pin = s.peer_pin.value.trim()
+                ui_launch_viewer_for(mut s, ip, port, dev, pin, codec_from_idx(s.codec_idx), s.allow_input, s.stream_audio)
+            }
         }
         .SavePeer => {
             let name = s.peer_name.value.trim()
             let ip = s.peer_ip.value.trim()
             let port = parse_u16_or(s.peer_port.value, 7443)
-            let pin = s.peer_pin.value.trim()
-            if name.is_empty() || !is_safe_bind_ipv4(ip) {
-                ui_set_status(mut s, "Peer Name and a safe IPv4 address are required to save.", .Danger)
+            let clean_pin = normalize_spki_pin(s.peer_pin.value)
+            if name.is_empty() || !is_safe_bind_ipv4(ip) || clean_pin.is_empty() {
+                ui_set_status(mut s, "Peer Name, safe IPv4, and a valid 64-hex SPKI pin are required to save.", .Danger)
             } else {
                 let _ = s.pending.remove(name)
                 let _ = s.peer_telemetry.remove(name)
-                address_book_upsert(mut s.book, SavedPeer {
+                let _ = address_book_upsert(mut s.book, SavedPeer {
                     name: name.clone(), ip: ip.clone(), port,
-                    pin: pin.clone(), codec: codec_from_idx(s.codec_idx), allow_input: s.allow_input
+                    pin: clean_pin, codec: codec_from_idx(s.codec_idx), allow_input: s.allow_input
                 })
                 let _ = address_book_save(s.peers_path, s.book)
                 ui_set_status(mut s, "Saved peer '$name' ($ip:$port) to fleet address book.", .Ok)
@@ -1553,10 +1624,29 @@ pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg
                 s.transport_cfg.rendezvous_host, s.transport_cfg.rendezvous_port,
                 SUPPORT_INVITE_DEFAULT_TTL_S, win_now_unix_s()
             )
+            // Persist invite to host's shared support-invites.json so live host accepts redemption!
+            let store = support_store_load(s.support_store_path, 20)
+            support_store_register(mut store, inv.clone())
+            let saved = support_store_save(s.support_store_path, store)
+            let rv_note = ""
+            if !s.headless_mode && !s.transport_cfg.rendezvous_host.is_empty() && s.transport_cfg.rendezvous_port > 0 {
+                let lid = WinShim.identity_create(std.bytes.of_str("haemo-local"), 1)
+                if lid != 0 {
+                    if build_signed_offer_for_invite(lid, inv.clone()) is .Some(so) {
+                        let (rok, rerr) = rdv_client_register(s.transport_cfg.rendezvous_host, s.transport_cfg.rendezvous_port, so)
+                        rv_note = if rok { " + registered with rendezvous" } else { " (rendezvous register failed: $rerr)" }
+                    }
+                    WinShim.identity_destroy(lid)
+                }
+            }
             s.support_code = inv.short_code.clone()
             s.support_link = format_support_invite_link(inv)
             s.support_expires = inv.expires_unix_s
-            ui_set_status(mut s, "Generated 5-min single-use support code ${s.support_code} (host approval still required).", .Ok)
+            if saved {
+                ui_set_status(mut s, "Generated & registered 5-min single-use support code ${s.support_code}${rv_note} (host approval still required).", .Ok)
+            } else {
+                ui_set_status(mut s, "Failed to persist support invite store.", .Danger)
+            }
         }
         .CopySupportCode => {
             if !s.headless_mode && !s.support_code.is_empty() { let _ = clipboard_write_text(s.support_code) }
@@ -1590,16 +1680,29 @@ pub fn run_blood_desktop_ui_with_url(initial_url: str) -> u8 needs { std.sys.Env
         cfg_dir, dev, lfp, pref_ip, is_haemo_installed(), false
     )
     if !initial_url.is_empty() {
-        st.invite_input.set(initial_url.clone())
-        let parsed = parse_any_connect_input(initial_url)
-        if parsed.ok {
+        let raw_u = initial_url.trim()
+        st.invite_input.set(raw_u.clone())
+        let parsed = parse_any_connect_input(raw_u)
+        if !parsed.ok {
+            ui_set_status(mut st, "Opened link could not be parsed: ${parsed.error}", .Danger)
+        } else if parsed.is_v2_support && is_parsed_support_expired(parsed, win_now_unix_s()) {
+            st.peer_name.set(""); st.peer_ip.set(""); st.peer_port.set(""); st.peer_pin.set("")
+            ui_set_status(mut st, "Opened support link has expired (${parsed.short_code}). Request a new link from the host.", .Danger)
+        } else if parsed.is_v2_support {
+            st.peer_name.set(parsed.host_name.clone())
+            st.peer_ip.set(parsed.direct_ip.clone())
+            st.peer_port.set(if parsed.direct_port > 0 { "${parsed.direct_port}" } else { "" })
+            st.peer_pin.set(parsed.host_fp.clone())
+            st.active_support_input = raw_u.clone()
+            st.active_support_code = parsed.short_code.clone()
+            st.active_support_expires = parsed.expires_unix_s
+            ui_set_status(mut st, "Opened support invite (${parsed.short_code}). Click Connect; host approval is still required.", .Accent)
+        } else {
             if !parsed.host_name.is_empty() { st.peer_name.set(parsed.host_name.clone()) }
             if !parsed.direct_ip.is_empty() { st.peer_ip.set(parsed.direct_ip.clone()) }
             if parsed.direct_port > 0 { st.peer_port.set("${parsed.direct_port}") }
             if !parsed.host_fp.is_empty() { st.peer_pin.set(parsed.host_fp.clone()) }
-            ui_set_status(mut st, "Opened invite link for review (${parsed.short_code}). Host approval is still required before connecting.", .Accent)
-        } else {
-            ui_set_status(mut st, "Opened link could not be parsed: ${parsed.error}", .Danger)
+            ui_set_status(mut st, "Opened invite link for '${parsed.host_name}'. Click Connect to start pinned mTLS 1.3.", .Accent)
         }
     }
     let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
@@ -1727,9 +1830,24 @@ test "headless_blood_desktop_ui_workflows" {
                         ui_handle_msg(mut cur, move m, mut cmds)
                     }))
 
+                    // 0. L2-01: ConnectViewer and SavePeer MUST fail closed on empty, short, or non-hex SPKI pin
+                    st.peer_pin.set("")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.book.peers.len() == 0)
+                    st.peer_pin.set("deadbeef")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+                    st.peer_pin.set("z89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+
                     // 1. Parse invite link, save peer, probe fleet telemetry & theme toggle
                     st.invite_input.set("haemo://raider@100.74.187.46:7443/$fp_peer")
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Ok && st.status_msg.contains("pinned=true"))
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
                     assert(st.book.peers.len() == 1)
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.ProbeAllPeers, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
@@ -1752,6 +1870,27 @@ test "headless_blood_desktop_ui_workflows" {
                     assert(!st.watch && st.pending.is_empty() && st.jobs.is_empty())
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.GenerateSupportInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
                     assert(!st.support_code.is_empty() && st.support_link.starts_with("haemo://support/"))
+                    // L2-03: GenerateSupportInvite persisted the invite to support-invites.json on disk!
+                    let loaded_sup = support_store_load(st.support_store_path, 20)
+                    assert(loaded_sup.invites_by_id.len() == 1)
+                    // L2-03: Applying an expired haemo://support/... link is REJECTED
+                    let exp_link = "haemo://support/sup-expired1?fp=$fp_peer&c=234-567-89A&exp=1000&d=127.0.0.1:7443"
+                    st.invite_input.set(exp_link)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("expired") && st.active_support_input.is_empty())
+                    // L2-03: Applying a bare short code CLEARS stale peer fields and refuses Connect without rendezvous!
+                    st.peer_ip.set("100.74.187.46")
+                    st.peer_pin.set(fp_peer.clone())
+                    st.invite_input.set(st.support_code.clone())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.peer_ip.value.is_empty() && st.peer_pin.value.is_empty() && !st.active_support_input.is_empty())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Rendezvous"))
+                    // L2-03: Applying a fresh full support link routes ConnectViewer through support launch!
+                    st.invite_input.set(st.support_link.clone())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Ok && st.status_msg.contains("Support viewer launch queued"))
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTransportMode { idx: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
                     assert(st.transport_cfg.transport_mode == "direct_first")
                     assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTransportMode { idx: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))

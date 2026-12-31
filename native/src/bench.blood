@@ -732,6 +732,11 @@ priv fn bench_warm_e2e_pipeline(n: u64, f0: [u8], f1: [u8], w: i32, h: i32, dr: 
 // Real two-machine Tailscale/LAN remote benchmark against a live Haemo host!
 // codec_mode: "hrm1", "h264", or "auto" (Hybrid GPU H.264 motion + lossless HRM1 Q0 static-text settle)
 pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, iters: u64, codec_mode: str) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
+    let pinned_fp = normalize_spki_pin(expected_fp)
+    if pinned_fp.is_empty() {
+        std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required for bench-remote")
+        return 2
+    }
     let n = if iters < 5 { 5 } else { iters }
     let is_auto = codec_mode == "auto"
     let is_h264 = codec_mode == "h264"
@@ -753,19 +758,15 @@ pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_n
         std.sys.Stdio.eprintln("error: failed to connect to $host_ip:$port")
         return 1
     }
-    let tls = WinShim.tls_connect(sock, id, 15000)
+    let (tls, peer_fp, terr) = tls_connect_pinned(sock, id, pinned_fp, 15000)
     let t_hs1 = std.perf.now_ns()
     if tls == 0 {
-        tcp_close(sock)
         WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed")
-        return 1
-    }
-    let peer_fp = tls_peer_fp_str(tls)
-    if !expected_fp.is_empty() && peer_fp != expected_fp {
-        WinShim.tls_close(tls)
-        WinShim.identity_destroy(id)
-        std.sys.Stdio.eprintln("error: host fingerprint mismatch (got=$peer_fp, expected=$expected_fp)")
+        if terr == "spki_pin_mismatch" {
+            std.sys.Stdio.eprintln("error: host fingerprint mismatch (got=$peer_fp, expected=$pinned_fp)")
+        } else {
+            std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed ($terr)")
+        }
         return 1
     }
     let proto_id = WinShim.tls_proto_id(tls)
@@ -776,7 +777,7 @@ pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_n
         return 1
     }
     let hs_us = (t_hs1 - t_hs0) / 1000
-    out.push_str("  Host SPKI SHA-256: $peer_fp (pinned=${!expected_fp.is_empty()}, tls_proto=$proto_id)\n")
+    out.push_str("  Host SPKI SHA-256: $peer_fp (pinned=true, tls_proto=$proto_id)\n")
     out.push_str("  Cold mTLS 1.3 Handshake (over network): $hs_us us\n")
 
     // 2. session.open + N control monitor.list RTTs
@@ -909,11 +910,14 @@ pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_n
     // 5. Real network Reconnect Recovery (fresh mTLS 1.3 + hello + session.open + monitor.list + stream.start + keyframe)
     let tr0 = std.perf.now_ns()
     let sock2 = tcp_connect_ipv4(host_ip, port)
-    let tls2 = if sock2 != 0 { WinShim.tls_connect(sock2, id, 15000) } else { 0 }
+    let tls2: u64 = 0
+    if sock2 != 0 {
+        let (t2, _, _) = tls_connect_pinned(sock2, id, pinned_fp, 15000)
+        tls2 = t2
+    }
     let reconn_ok = false
     if tls2 != 0 {
-        let pfp2 = tls_peer_fp_str(tls2)
-        if (expected_fp.is_empty() || pfp2 == expected_fp) && tls_handshake_hello_client(tls2, 1, 1) == 1 {
+        if tls_handshake_hello_client(tls2, 1, 1) == 1 {
             let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"rc1\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"))
             let rso = std.text.from_utf8(tls_recv_frame(tls2).payload) catch { std.Malformed { .. } => "" }
             let sid2 = extract_result_session(rso)

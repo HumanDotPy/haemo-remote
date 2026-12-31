@@ -319,12 +319,16 @@ pub fn sign_rendezvous_offer(host_id: u64, move o: RendezvousOffer) -> Option<Re
 
 pub fn verify_rendezvous_offer(o: RendezvousOffer, expected_fp: str, now_s: u64) -> str needs { WinDll, WinShim } {
     if o.session_id.is_empty() || o.session_id.len() > 64 { return "bad_session_id" }
-    if o.host_fp.len() != 64 { return "bad_host_fp" }
-    if !expected_fp.is_empty() && o.host_fp != expected_fp { return "host_fp_mismatch" }
+    let clean_host_fp = normalize_spki_pin(o.host_fp)
+    if clean_host_fp.is_empty() { return "bad_host_fp" }
+    if !expected_fp.is_empty() {
+        let clean_exp = normalize_spki_pin(expected_fp)
+        if clean_exp.is_empty() || clean_host_fp != clean_exp { return "host_fp_mismatch" }
+    }
     if o.expires_unix_s <= now_s { return "offer_expired" }
     let .Some(pub_bytes) = rdv_hex_decode(o.host_pub_hex) else { return "bad_host_pub" }
     if pub_bytes.len() != 65 { return "bad_host_pub" }
-    if sha256_hex_win(pub_bytes) != o.host_fp { return "host_pub_spki_mismatch" }
+    if sha256_hex_win(pub_bytes) != clean_host_fp { return "host_pub_spki_mismatch" }
     let .Some(sig_bytes) = rdv_hex_decode(o.sig_hex) else { return "bad_sig" }
     if sig_bytes.len() != 64 { return "bad_sig" }
     let canon = rendezvous_offer_canonical(o)
@@ -682,7 +686,14 @@ pub fn dial_cross_network_mtls(
     expected_host_fp: str
 ) -> CrossNetConn needs { WinDll, WinShim, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
-    let pin = if !expected_host_fp.is_empty() { expected_host_fp.clone() } else { offer.host_fp.clone() }
+    let raw_pin = if !expected_host_fp.is_empty() { expected_host_fp.clone() } else { offer.host_fp.clone() }
+    let pin = normalize_spki_pin(raw_pin)
+    if pin.is_empty() {
+        return CrossNetConn {
+            ok: false, tls: 0, path_kind: "none", remote_ip: "", remote_port: 0, peer_fp: "",
+            setup_us: (std.sys.Clock.now() - t0) / 1000, error: "invalid_host_pin"
+        }
+    }
     let ordered = prioritize_candidates(offer.candidates, cfg.transport_mode)
     let direct_budget = if cfg.direct_timeout_ms > 0 { cfg.direct_timeout_ms } else { 450 }
     for c in ordered {
@@ -691,18 +702,15 @@ pub fn dial_cross_network_mtls(
         let sock = tcp_connect_ipv4_bounded(c.ip, c.port, direct_budget)
         if sock == 0 { continue }
         tcp_set_timeout_ms(sock, 5000)
-        let tls = WinShim.tls_connect(sock, client_id, 4000)
+        let (tls, pfp, terr) = tls_connect_pinned(sock, client_id, pin, 4000)
         if tls == 0 {
-            tcp_close(sock)
-            continue
-        }
-        let pfp = tls_peer_fp_str(tls)
-        if !pin.is_empty() && pfp != pin {
-            WinShim.tls_close(tls)
-            return CrossNetConn {
-                ok: false, tls: 0, path_kind: "direct:${c.kind}", remote_ip: c.ip.clone(), remote_port: c.port,
-                peer_fp: pfp, setup_us: (std.sys.Clock.now() - t0) / 1000, error: "host_pin_mismatch"
+            if terr == "spki_pin_mismatch" {
+                return CrossNetConn {
+                    ok: false, tls: 0, path_kind: "direct:${c.kind}", remote_ip: c.ip.clone(), remote_port: c.port,
+                    peer_fp: pfp, setup_us: (std.sys.Clock.now() - t0) / 1000, error: "host_pin_mismatch"
+                }
             }
+            continue
         }
         return CrossNetConn {
             ok: true, tls, path_kind: "direct:${c.kind}", remote_ip: c.ip.clone(), remote_port: c.port,
@@ -713,20 +721,12 @@ pub fn dial_cross_network_mtls(
     if !offer.relay_host.is_empty() && offer.relay_port > 0 && !offer.relay_token.is_empty() {
         let rsock = rdv_dial_relay_socket(offer.relay_host, offer.relay_port, offer.relay_token, "viewer", 8000)
         if rsock != 0 {
-            let tls = WinShim.tls_connect(rsock, client_id, 6000)
+            let (tls, pfp, terr) = tls_connect_pinned(rsock, client_id, pin, 6000)
             if tls == 0 {
-                tcp_close(rsock)
+                let err_tag = if terr == "spki_pin_mismatch" { "relay_host_pin_mismatch" } else { "relay_mtls_failed" }
                 return CrossNetConn {
                     ok: false, tls: 0, path_kind: "relay", remote_ip: offer.relay_host.clone(), remote_port: offer.relay_port,
-                    peer_fp: "", setup_us: (std.sys.Clock.now() - t0) / 1000, error: "relay_mtls_failed"
-                }
-            }
-            let pfp = tls_peer_fp_str(tls)
-            if !pin.is_empty() && pfp != pin {
-                WinShim.tls_close(tls)
-                return CrossNetConn {
-                    ok: false, tls: 0, path_kind: "relay", remote_ip: offer.relay_host.clone(), remote_port: offer.relay_port,
-                    peer_fp: pfp, setup_us: (std.sys.Clock.now() - t0) / 1000, error: "relay_host_pin_mismatch"
+                    peer_fp: pfp, setup_us: (std.sys.Clock.now() - t0) / 1000, error: err_tag
                 }
             }
             return CrossNetConn {
