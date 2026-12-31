@@ -2661,6 +2661,10 @@ pub fn main() -> u8 {
                         print_out("Haemo Remote (Blood-native v0.2.0-alpha.5)\nUsage: haemo <ui|install|uninstall|update|invite|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|mesh-contract|mesh-enroll|mesh-policy|mesh-delegate|mesh-call|bench|bench-remote|selftest>\n")
                         return 0
                     }
+                    if (cmd == "install" || cmd == "uninstall" || cmd == "update") && !win_package_root().is_empty() {
+                        print_out("Manage this preview through Windows or use Check for updates inside Haemo.\n")
+                        return 1
+                    }
                     if cmd == "update" {
                         let sub = if args.len() >= 2 { args[1].clone() } else { "status" }
                         let st_p = default_update_state_path()

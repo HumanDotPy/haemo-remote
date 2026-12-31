@@ -185,6 +185,7 @@ pub shareable extern service WinDll {
     fn get_disk_free_space_ex_w(@ptr path: [u16], mut free: u64, mut total: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW";
     fn get_system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes";
     fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount";
+    fn get_current_package_path(mut size: u32, @ptr mut buf: [u16]) -> i32 = "GetCurrentPackagePath";
     fn get_module_file_name_w(hmod: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW";
     fn create_process_w(app: u64, @ptr mut cmd: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, cwd: u64, @ptr si: [u8], @ptr mut pi: [u8]) -> i32 = "CreateProcessW";
     fn get_exit_code_process(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
@@ -522,10 +523,29 @@ priv fn read_u32_le_bytes(b: [u8], off: u64) -> u32 {
     v
 }
 
-// Spawn ONLY our own running haemo.exe with the given argument string (CREATE_NO_WINDOW, zero arbitrary shell!).
+// GetCurrentPackagePath counts the terminator. Unpackaged processes have no root.
+pub fn win_package_root() -> str needs { WinDll } {
+    let buf = Vec.with_capacity<u16>(1024)
+    for _ in 0..1024 { buf.push(0) }
+    let size: u32 = 1024
+    if WinDll.get_current_package_path(mut size, mut buf) != 0 || size < 2 || size > 1024 { return "" }
+    utf16_slice_to_utf8(buf, size.to_u64() - 1)
+}
+
+pub fn win_spawn_package_update() -> u64 needs { WinDll } {
+    let root = win_package_root()
+    if root.is_empty() { return 0 }
+    let (h, _) = win_spawn_child("$root\\bin\\HaemoUpdate.exe", "")
+    h
+}
+
+// Only the current executable and the fixed companion in our package are supported.
 // Returns (process_handle, pid) or (0, 0) on failure.
 pub fn win_spawn_self_child(args_str: str) -> (u64, u32) needs { WinDll } {
-    let exe = win_current_exe_path()
+    win_spawn_child(win_current_exe_path(), args_str)
+}
+
+priv fn win_spawn_child(exe: str, args_str: str) -> (u64, u32) needs { WinDll } {
     if exe.is_empty() { return (0, 0) }
     let full = "\"$exe\" $args_str"
     let cmd_u16 = std.sys.utf8_to_utf16_nul(full)
