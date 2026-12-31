@@ -126,6 +126,62 @@ priv fn sync_mesh_cua_grant_windows(mut eng: HostEngine, mpol: OwnerPolicy, peer
     (any_cua, mpol.policy_generation)
 }
 
+priv struct DesktopGrants {
+    scopes: Set<str>
+    allowed: Set<str>
+    windows: Map<str, u64>
+    all_windows: bool
+}
+
+priv fn begin_window_grant(mut eng: HostEngine) -> DesktopGrants {
+    let saved = DesktopGrants {
+        scopes: eng.session.scopes.clone(), allowed: eng.session.allowed_windows.clone(),
+        windows: eng.window_map.clone(), all_windows: eng.allow_all_windows
+    }
+    eng.session.scopes = Set.new<str>()
+    eng.session.allowed_windows = Set.new<str>()
+    eng.window_map = Map.new<str, u64>()
+    eng.allow_all_windows = false
+    saved
+}
+
+priv fn end_window_grant(mut eng: HostEngine, move saved: DesktopGrants) {
+    if eng.session.revoked { return }
+    eng.session.scopes = saved.scopes
+    eng.session.allowed_windows = saved.allowed
+    eng.window_map = saved.windows
+    eng.allow_all_windows = saved.all_windows
+}
+
+test "Window grant cannot broaden a desktop session or outlive one request" {
+    provide { std.sys.MemFs } {
+        provide { WinDll } {
+            provide { WinShim } {
+                let eng = host_engine_new("demo", "fp", "tester", "", true)
+                session_grant_scopes(mut eng.session, ["connect", "view"])
+                engine_register_window(mut eng, "shared", 10)
+                eng.allow_all_windows = true
+                let saved = begin_window_grant(mut eng)
+                assert !eng.allow_all_windows && !eng.session.allowed_windows.contains("shared")
+                assert !session_has_scope(eng.session, "view")
+                session_grant_scopes(mut eng.session, ["connect", "input"])
+                engine_register_window(mut eng, "mesh_win", 20)
+                end_window_grant(mut eng, move saved)
+                assert eng.allow_all_windows && eng.session.allowed_windows.contains("shared")
+                assert session_has_scope(eng.session, "view")
+                assert !session_has_scope(eng.session, "input")
+                assert !eng.session.allowed_windows.contains("mesh_win")
+                assert (try eng.window_map.get("mesh_win")) is .Err(_)
+                let saved_again = begin_window_grant(mut eng)
+                session_revoke(mut eng.session, "stop")
+                end_window_grant(mut eng, move saved_again)
+                assert eng.session.revoked && !eng.allow_all_windows
+                assert !session_has_scope(eng.session, "view")
+            }
+        }
+    }
+}
+
 priv fn handle_one_host_connection(
     cs: u64, id: u64, device_name: str, auto_approve: bool, trust_path: str, audit_path: str,
     synth_hwnd: u64, allow_win_title: str, allow_all_wins: bool,
@@ -365,15 +421,25 @@ priv fn handle_one_host_connection(
             if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, resp) { break }
         } else if f.channel == CHAN_CONTROL && f.kind == KIND_CUA_REQ {
             let mpol_cua = mesh_policy_load(eff_mesh_pol, device_name)
+            // A window-specific grant applies only to this CUA request. Preserve
+            // the independently consented desktop scopes and window bindings.
+            let saved = begin_window_grant(mut eng)
             let (mesh_cua_ok, mgen) = sync_mesh_cua_grant_windows(mut eng, mpol_cua, peer_fp, device_name, mut mesh_synth_h, win_now_unix_s())
-            let resp = cua_dispatch_envelope(mut eng, f.payload)
+            let resp = ""
+            if mesh_cua_ok {
+                resp = cua_dispatch_envelope(mut eng, f.payload)
+            }
+            end_window_grant(mut eng, move saved)
+            if !mesh_cua_ok {
+                resp = cua_dispatch_envelope(mut eng, f.payload)
+            }
             mesh_mu.with { mut rt => desktop_route(mut rt, tls, peer_fp, eng.session, "cua") }
             if mesh_cua_ok {
                 let req_txt = std.text.from_utf8(f.payload) catch { std.Malformed { .. } => "{}" }
                 let cmethod = extract_json_str_field(req_txt, "method")
                 let out_s = if resp.contains("\"ok\":true") { "ok" } else { "denied" }
                 let ts_u = win_now_unix_s()
-                let audit_ln = "{\"ts\":$ts_u,\"machine\":\"${json_escape_str(device_name)}\",\"mode\":\"owner_agent_mesh\",\"gen\":$mgen,\"peer\":\"$pshort\",\"service\":\"cua\",\"resource\":\"window:Haemo Synthetic Target\",\"action\":\"${json_escape_str(cmethod)}\",\"outcome\":\"$out_s\"}"
+                let audit_ln = "{\"ts\":$ts_u,\"machine\":\"${json_escape_str(device_name)}\",\"mode\":\"owner_agent_mesh\",\"gen\":$mgen,\"peer\":\"$pshort\",\"service\":\"cua\",\"resource\":\"window:owner-grant\",\"action\":\"${json_escape_str(cmethod)}\",\"outcome\":\"$out_s\"}"
                 mesh_audit_append(eff_mesh_aud, audit_ln)
             }
             if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_RESP, resp) { break }
