@@ -59,6 +59,12 @@ static void run_case(int test) {
 }
 
 int main(void) {
+    // Preserve physical and extended keys. Ignore non-hardware packet messages.
+    assert(viewer_scan('G', 0x00220000) == 0x22);
+    assert(viewer_scan(VK_RIGHT, 0x014d0000) == 0xe04d);
+    assert(viewer_scan('G', 0) == (int)MapVirtualKeyW('G', MAPVK_VK_TO_VSC));
+    assert(viewer_scan(VK_PACKET, 0x00410000) == 0);
+    assert(viewer_scan(VK_PROCESSKEY, 0) == 0);
     WSADATA ws;
     assert(!WSAStartup(MAKEWORD(2, 2), &ws));
     assert(haemo_ui_banner_is_revoked(0));
