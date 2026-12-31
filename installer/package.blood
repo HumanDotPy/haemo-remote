@@ -1,7 +1,7 @@
 Package {
     toolchain: "0.0.26"
     name: "haemosetup"
-    version: "0.2.0-alpha.2"
+    version: "0.2.0-alpha.4"
     entry: "haemosetup.main"
     windows: Windows {
         icon: "assets/haemo.ico"

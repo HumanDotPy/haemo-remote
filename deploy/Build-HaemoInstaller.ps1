@@ -1,6 +1,6 @@
 param(
-    [string]$Version = '0.2.0-alpha.2',
-    [uint32]$Sequence = 2,
+    [string]$Version = '',
+    [uint32]$Sequence,
     [string]$Channel = 'haemo-stable',
     [string]$OutDir = '',
     [string]$CngKeyName = 'HaemoRemote-Installer-v1',
@@ -15,34 +15,37 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 $env:PATH = "$BloodBin;$env:PATH"
 $bloodExe = Join-Path $BloodBin 'blood.exe'
 if (-not (Test-Path $bloodExe)) { throw "Pinned Blood compiler not found at $bloodExe" }
-$verOut = (& $bloodExe --version | Out-String).Trim()
-if ($verOut -notlike 'blood 0.0.26*') { throw "Refusing unpinned Blood compiler: expected 0.0.26, got '$verOut'" }
-Write-Output "COMPILER=$verOut"
-
-Push-Location (Join-Path $repoRoot 'native')
-try {
-    blood load .
-    if ($LASTEXITCODE) { throw 'blood load native failed' }
-    blood build -o (Join-Path $OutDir 'haemo.exe')
-    if ($LASTEXITCODE) { throw 'blood build native failed' }
-} finally { Pop-Location }
-
-Push-Location (Join-Path $repoRoot 'installer')
-try {
-    blood load .
-    if ($LASTEXITCODE) { throw 'blood load installer failed' }
-    blood check
-    if ($LASTEXITCODE) { throw 'blood check installer failed' }
-    blood lint
-    if ($LASTEXITCODE) { throw 'blood lint installer failed' }
-    blood test
-    if ($LASTEXITCODE) { throw 'blood test installer failed' }
-    blood build -o (Join-Path $OutDir 'haemo-setup-stub.exe')
-    if ($LASTEXITCODE) { throw 'blood build installer failed' }
-} finally { Pop-Location }
+$release = (Get-Content -LiteralPath (Join-Path $repoRoot 'VERSION') -Raw).Trim()
+if (!$Version) { $Version = $release }
+if ($Version -cne $release -or $Version -cnotmatch '^0\.2\.0-alpha\.([1-9]\d*)$') {
+    throw 'Installer version must match VERSION and the desktop alpha series'
+}
+$expectedSequence = [uint32]$Matches[1]
+if (!$PSBoundParameters.ContainsKey('Sequence')) { $Sequence = $expectedSequence }
+if ($Sequence -ne $expectedSequence) { throw 'Sequence must match the desktop alpha number' }
+foreach ($pkg in 'native', 'installer') {
+    $spec = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "$pkg/package.blood")
+    if (!$spec.Contains("version: `"$Version`"")) { throw "Version mismatch in $pkg" }
+}
+if ($AuthenticodeThumbprint -and !(Test-Path -LiteralPath $SignTool)) { throw 'Requested SignTool is missing' }
+& (Join-Path $repoRoot 'scripts/Assert-Blood.ps1') -Compiler $bloodExe
+$env:BLOOD_TOOLCHAIN = 'local'
+$PSNativeCommandUseErrorActionPreference = $true
+foreach ($pkg in 'native', 'installer') {
+    Push-Location (Join-Path $repoRoot $pkg)
+    try {
+        if ($pkg -eq 'native') { & $bloodExe pkg fetch }
+        & $bloodExe --frozen check
+        & $bloodExe --frozen lint
+        & $bloodExe --frozen test
+        $output = if ($pkg -eq 'native') { 'haemo.exe' } else { 'haemo-setup-stub.exe' }
+        & $bloodExe --frozen build -o (Join-Path $OutDir $output)
+    } finally { Pop-Location }
+}
 
 $haemoExe = Join-Path $OutDir 'haemo.exe'
 $stubExe = Join-Path $OutDir 'haemo-setup-stub.exe'

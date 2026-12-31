@@ -314,7 +314,7 @@ pub fn run_mcp_stdio_ex(mut eng: HostEngine, peers_path: str, client_name: str, 
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.2.0-alpha.1\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.2.0-alpha.4\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {
@@ -439,7 +439,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.2.0-alpha.1\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.2.0-alpha.4\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {
