@@ -71,6 +71,7 @@ jobs:
               blood --frozen build -o "$env:RUNNER_TEMP/haemo.exe"
             } finally { Pop-Location }
             ./scripts/test-consent.ps1 -HostExe "$env:RUNNER_TEMP/haemo.exe"
+            ./deploy/Test-HaemoPreview.ps1 -Application "$env:RUNNER_TEMP/haemo.exe"
           }
           $version = (Get-Content VERSION -Raw).Trim()
           if ($version -notmatch '^\d+\.\d+\.\d+-alpha\.\d+$') { throw "Expected alpha" }
