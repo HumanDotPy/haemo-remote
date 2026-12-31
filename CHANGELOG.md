@@ -1,3 +1,8 @@
+# 0.2.0-alpha.5 — Viewer compatibility and trust lifetime
+
+- Add Session → Toggle Click Compatibility for older hosts and handle virtual keys without scan codes.
+- Check expiring trust before granting access and after a blocking receive. Confine mesh window authority to the current request.
+
 # 0.2.0-alpha.4 — Windows desktop preview
 
 - Per-user setup with independent payload verification and replay checks.

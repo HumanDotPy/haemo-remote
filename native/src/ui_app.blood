@@ -5,7 +5,7 @@
 
 namespace haemo;
 
-pub const HAEMO_UI_VERSION: str = "v0.2.0-alpha.4"
+pub const HAEMO_UI_VERSION: str = "v0.2.0-alpha.5"
 
 @derive(Copy)
 pub struct FleetPoint {
