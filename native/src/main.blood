@@ -1935,7 +1935,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
             if h1_rogue_opt is .Some(h1r) {
                 let req_r = req13.clone()
                 req_r.chain = [h1r, h2.clone()]
-                rogue_ok = authorize_mesh_request(pol13, req_r, 2000, true).code == "issuer_key_mismatch"
+                rogue_ok = decision_code(authorize_mesh_request(pol13, req_r, 2000, true)) == "issuer_key_mismatch"
             }
 
             // Revocation cascade test: revoke lead root grant -> leaf denied immediately!
@@ -1943,9 +1943,9 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
             owner_policy_revoke_grant(mut pol_rev13, "rg-13")
             let dec_rev = authorize_mesh_request(pol_rev13, req13, 2000, true)
 
-            t13_ok = dec_ok.allowed && dec_ok.effective_depth == 2 &&
-                     dec_tamp.code == "invalid_signature" && rogue_ok &&
-                     dec_rev.code == "revoked" && aud13.contains("\"allow\":true")
+            t13_ok = permitted(dec_ok) && decision_depth(dec_ok) == 2 &&
+                     decision_code(dec_tamp) == "invalid_signature" && rogue_ok &&
+                     decision_code(dec_rev) == "revoked" && aud13.contains("\"allow\":true")
         }
     }
     if id_lead13 != 0 { WinShim.identity_destroy(id_lead13) }

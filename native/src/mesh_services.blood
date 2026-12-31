@@ -681,28 +681,18 @@ pub fn mesh_dispatch_wire(mut rt: MeshRuntime, mut eng: HostEngine, socket: u64,
     let audit_line = mesh_audit_entry_json(policy, req.clone(), dec, now_s)
     mesh_audit_append(rt.audit_path, audit_line)
 
-    if !dec.allowed {
-        return mesh_err_json(req.request_id, dec.code, dec.detail, dec.policy_generation)
+    match dec {
+        .Deny { code, detail, generation } => mesh_err_json(req.request_id, deny_wire(code), detail, generation)
+        .Allow { service, depth, generation } => {
+            mesh_route(mut rt, socket, req, policy)
+            match service {
+                .Fs => handle_mesh_fs(policy, req, wreq.payload, generation, depth)
+                .Resource => handle_mesh_resource(mut rt, socket, req, wreq.payload, now_s, generation, depth)
+                .Compute => handle_mesh_compute(policy, req, wreq.payload, generation, depth)
+                .Agent => handle_mesh_agent(mut rt, req, wreq.payload, generation, depth)
+                .Cua => handle_mesh_cua(mut eng, req, wreq.payload, generation, depth)
+                .AdminJea => handle_mesh_admin_jea(req, generation, depth)
+            }
+        }
     }
-
-    mesh_route(mut rt, socket, req, policy)
-    if req.service == "fs" {
-        return handle_mesh_fs(policy, req, wreq.payload, dec.policy_generation, dec.effective_depth)
-    }
-    if req.service == "resource" {
-        return handle_mesh_resource(mut rt, socket, req, wreq.payload, now_s, dec.policy_generation, dec.effective_depth)
-    }
-    if req.service == "compute" {
-        return handle_mesh_compute(policy, req, wreq.payload, dec.policy_generation, dec.effective_depth)
-    }
-    if req.service == "agent" {
-        return handle_mesh_agent(mut rt, req, wreq.payload, dec.policy_generation, dec.effective_depth)
-    }
-    if req.service == "cua" {
-        return handle_mesh_cua(mut eng, req, wreq.payload, dec.policy_generation, dec.effective_depth)
-    }
-    if req.service == "admin_jea" {
-        return handle_mesh_admin_jea(req, dec.policy_generation, dec.effective_depth)
-    }
-    mesh_err_json(req.request_id, "unsupported", "unknown mesh service", dec.policy_generation)
 }

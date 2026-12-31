@@ -103,7 +103,22 @@ test "mesh auth: delegated subagent gets Raider subset while ZeroRequiem and sib
                 desktop_locked: false, protected_window: false
             }
             let d1 = authorize_mesh_request(raider_pol, req_ok, 2000, false)
-            assert(d1.allowed && d1.code == "allow" && d1.effective_depth == 1)
+            assert(permitted(d1) && decision_code(d1) == "allow" && decision_depth(d1) == 1)
+
+
+            assert mesh_audit_entry_json(raider_pol, req_ok, d1, 2000) == r#"{"ts":2000,"machine":"raider","gen":3,"req":"req-1","actor":"subagent-deepseek","root":"rg-lead-raider-1","depth":1,"svc":"fs","act":"write","res":"C:\\work\\haemo\\src\\main.blood","allow":true,"code":"allow"}"#
+            let variant = req_ok.clone()
+            variant.chain[0].scopes[0].resources[0] = r"C:\WORK\Haemo"
+            let prefix = "haemo-mesh-del-v1|dg-sub-deepseek-1|rg-lead-raider-1|lead-neon|subagent-deepseek|2222222222222222222222222222222222222222222222222222222222222222|3|1100|3000|1|fs:raider/"
+            let suffix = "/read,write;cua:raider/window:Codex/discover,observe"
+            assert delegated_link_canonical_payload(sub_link) == "${prefix}C:/work/haemo$suffix"
+            assert permitted(authorize_mesh_request(raider_pol, variant, 2000, false))
+            assert delegated_link_canonical_payload(variant.chain[0]) == "${prefix}C:\\WORK\\Haemo$suffix"
+            variant.chain[0].scopes[0].actions = ["invoke"]
+            assert decision_code(authorize_mesh_request(raider_pol, variant, 2000, false)) == "scope_amplification"
+            let malformed = raider_pol.clone()
+            malformed.root_grants[0].scopes[0].resources = ["C:/work/../other"]
+            assert decision_code(authorize_mesh_request(malformed, req_ok, 2000, false)) == "invalid_root_scope"
 
             // 2. Sibling directory prefix confusion ("C:/work/haemo2/x") -> DENY!
             let req_sib = MeshRequest {
@@ -115,7 +130,7 @@ test "mesh auth: delegated subagent gets Raider subset while ZeroRequiem and sib
                 desktop_locked: false, protected_window: false
             }
             let d2 = authorize_mesh_request(raider_pol, req_sib, 2000, false)
-            assert(!d2.allowed && d2.code == "scope_denied")
+            assert(!permitted(d2) && decision_code(d2) == "scope_denied")
 
             // 3. Cross-machine isolation: same Raider token presented against ZeroRequiem -> DENY!
             let zrq_pol = OwnerPolicy {
@@ -134,7 +149,7 @@ test "mesh auth: delegated subagent gets Raider subset while ZeroRequiem and sib
                 desktop_locked: false, protected_window: false
             }
             let d3 = authorize_mesh_request(zrq_pol, req_zrq, 2000, false)
-            assert(!d3.allowed && d3.code == "scope_denied")
+            assert(!permitted(d3) && decision_code(d3) == "scope_denied")
 
             // 4. Delegated CUA observe on Codex -> ALLOW, but CUA act (not delegated!) -> DENY!
             let req_cua_obs = MeshRequest {
@@ -145,7 +160,7 @@ test "mesh auth: delegated subagent gets Raider subset while ZeroRequiem and sib
                 root_grant_id: "rg-lead-raider-1", chain: [sub_link.clone()],
                 desktop_locked: false, protected_window: false
             }
-            assert(authorize_mesh_request(raider_pol, req_cua_obs, 2000, false).allowed)
+            assert(permitted(authorize_mesh_request(raider_pol, req_cua_obs, 2000, false)))
             let req_cua_act = MeshRequest {
                 request_id: "req-5", machine: "raider", service: "cua",
                 resource: "window:Codex", action: "act",
@@ -154,7 +169,7 @@ test "mesh auth: delegated subagent gets Raider subset while ZeroRequiem and sib
                 root_grant_id: "rg-lead-raider-1", chain: [sub_link],
                 desktop_locked: false, protected_window: false
             }
-            assert(!authorize_mesh_request(raider_pol, req_cua_act, 2000, false).allowed)
+            assert(!permitted(authorize_mesh_request(raider_pol, req_cua_act, 2000, false)))
         }
     }
 }
@@ -172,7 +187,7 @@ test "mesh auth: non-amplification rejects scope, machine, TTL, depth, cycle, tr
                 presenter_actor: "subagent-deepseek", presenter_fp: "2222222222222222222222222222222222222222222222222222222222222222",
                 root_grant_id: "rg-lead-raider-1", chain: [bad_machine], desktop_locked: false, protected_window: false
             }
-            assert(authorize_mesh_request(pol, r_bm, 2000, false).code == "scope_amplification")
+            assert(decision_code(authorize_mesh_request(pol, r_bm, 2000, false)) == "scope_amplification")
 
             // B. TTL extension beyond parent expiry (5000) -> DENY!
             let bad_ttl = synth_subagent_link()
@@ -182,7 +197,7 @@ test "mesh auth: non-amplification rejects scope, machine, TTL, depth, cycle, tr
                 presenter_actor: "subagent-deepseek", presenter_fp: "2222222222222222222222222222222222222222222222222222222222222222",
                 root_grant_id: "rg-lead-raider-1", chain: [bad_ttl], desktop_locked: false, protected_window: false
             }
-            assert(authorize_mesh_request(pol, r_ttl, 2000, false).code == "ttl_amplification_or_expired")
+            assert(decision_code(authorize_mesh_request(pol, r_ttl, 2000, false)) == "ttl_amplification_or_expired")
 
             // C. Depth amplification (remaining_depth == parent max_depth 2) -> DENY!
             let bad_depth = synth_subagent_link()
@@ -192,7 +207,7 @@ test "mesh auth: non-amplification rejects scope, machine, TTL, depth, cycle, tr
                 presenter_actor: "subagent-deepseek", presenter_fp: "2222222222222222222222222222222222222222222222222222222222222222",
                 root_grant_id: "rg-lead-raider-1", chain: [bad_depth], desktop_locked: false, protected_window: false
             }
-            assert(authorize_mesh_request(pol, r_dep, 2000, false).code == "depth_amplification")
+            assert(decision_code(authorize_mesh_request(pol, r_dep, 2000, false)) == "depth_amplification")
 
             // D. Delegation cycle (Lead -> Subagent -> Lead) -> DENY!
             let hop1 = synth_subagent_link()
@@ -208,7 +223,7 @@ test "mesh auth: non-amplification rejects scope, machine, TTL, depth, cycle, tr
                 presenter_actor: "lead-neon", presenter_fp: "1111111111111111111111111111111111111111111111111111111111111111",
                 root_grant_id: "rg-lead-raider-1", chain: [hop1, hop2], desktop_locked: false, protected_window: false
             }
-            assert(authorize_mesh_request(pol, r_cyc, 2000, false).code == "cycle_detected")
+            assert(decision_code(authorize_mesh_request(pol, r_cyc, 2000, false)) == "cycle_detected")
 
             // E. Path traversal, UNC escape, ADS, and secret-file hard blocks -> ALL DENY!
             assert(canonicalize_mesh_resource("fs", "C:/work/haemo/../Windows/System32").is_none())
@@ -224,13 +239,13 @@ test "mesh auth: non-amplification rejects scope, machine, TTL, depth, cycle, tr
                 presenter_actor: "lead-neon", presenter_fp: "1111111111111111111111111111111111111111111111111111111111111111",
                 root_grant_id: "rg-lead-raider-1", chain: [], desktop_locked: false, protected_window: false
             }
-            assert(authorize_mesh_request(pol, r_jea_ok, 2000, false).allowed)
+            assert(permitted(authorize_mesh_request(pol, r_jea_ok, 2000, false)))
             let r_jea_bad = MeshRequest {
                 request_id: "a6", machine: "raider", service: "admin_jea", resource: "jea:powershell.exec", action: "invoke",
                 presenter_actor: "lead-neon", presenter_fp: "1111111111111111111111111111111111111111111111111111111111111111",
                 root_grant_id: "rg-lead-raider-1", chain: [], desktop_locked: false, protected_window: false
             }
-            assert(authorize_mesh_request(pol, r_jea_bad, 2000, false).code == "unsafe_jea_verb")
+            assert(decision_code(authorize_mesh_request(pol, r_jea_bad, 2000, false)) == "unsafe_jea_verb")
         }
     }
 }
@@ -249,32 +264,32 @@ test "mesh auth: cascading revocation, generation bump, kill switch, attended mo
             let pol1 = synth_raider_policy()
             let locked_req = base_req.clone()
             locked_req.desktop_locked = true
-            assert(authorize_mesh_request(pol1, locked_req, 2000, false).code == "desktop_locked")
+            assert(decision_code(authorize_mesh_request(pol1, locked_req, 2000, false)) == "desktop_locked")
 
             // 2. Protected window fails closed!
             let prot_req = base_req.clone()
             prot_req.protected_window = true
-            assert(authorize_mesh_request(pol1, prot_req, 2000, false).code == "protected_window")
+            assert(decision_code(authorize_mesh_request(pol1, prot_req, 2000, false)) == "protected_window")
 
             // 3. Attended Human Support mode rejects OwnerAgentMesh tokens!
             let pol_att = synth_raider_policy()
             pol_att.mode = PRODUCT_MODE_ATTENDED
-            assert(authorize_mesh_request(pol_att, base_req.clone(), 2000, false).code == "mode_mismatch")
+            assert(decision_code(authorize_mesh_request(pol_att, base_req.clone(), 2000, false)) == "mode_mismatch")
 
             // 4. Revoking root grant cascades immediately to delegated subagent!
             let pol_rev = synth_raider_policy()
             owner_policy_revoke_grant(mut pol_rev, "rg-lead-raider-1")
-            assert(authorize_mesh_request(pol_rev, base_req.clone(), 2000, false).code == "revoked")
+            assert(decision_code(authorize_mesh_request(pol_rev, base_req.clone(), 2000, false)) == "revoked")
 
             // 5. Bumping policy_generation invalidates stale delegated chains (aligned with Remote Veins)!
             let pol_gen = synth_raider_policy()
             owner_policy_bump_generation(mut pol_gen)
-            assert(authorize_mesh_request(pol_gen, base_req.clone(), 2000, false).code == "stale_generation")
+            assert(decision_code(authorize_mesh_request(pol_gen, base_req.clone(), 2000, false)) == "stale_generation")
 
             // 6. Local owner kill switch immediately denies all mesh requests!
             let pol_kill = synth_raider_policy()
             pol_kill.kill_switch = true
-            assert(authorize_mesh_request(pol_kill, base_req.clone(), 2000, false).code == "kill_switch_active")
+            assert(decision_code(authorize_mesh_request(pol_kill, base_req.clone(), 2000, false)) == "kill_switch_active")
 
             // 7. Remote Veins advisory grant generation alignment check
             let vg_ok = VeinsAdvisoryGrant { actor: "lead-neon", node: "raider", agent: "codex", tool: "agent", generation: 3, expires_ms: 5000000 }
