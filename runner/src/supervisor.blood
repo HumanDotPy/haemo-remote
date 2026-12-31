@@ -1,0 +1,378 @@
+// Haemo Dev Runner — Safe Atomic Staging, Owned-Child Supervision, Health Gate & Auto-Rollback
+// - Strictly manages ONLY its own spawned `haemo.exe` child handle (zero arbitrary command execution).
+// - Preserves existing `trust.json` untouched across all updates and rollbacks.
+// - Pre-swap smoke check (`validate` + `catalog`) + post-start liveness & port health check.
+// - Automatically rolls back to SHA-256-verified `last-good/haemo.exe` if new binary crashes or fails health.
+
+namespace haemo_runner;
+
+@derive(std.Json)
+pub struct SlotMeta {
+    pub sequence: u64
+    pub version: str
+    pub sha256: str
+    pub bin_path: str
+}
+
+@derive(std.Json)
+pub struct RunnerStatusResp {
+    pub ok: bool
+    pub runner_fp: str
+    pub active_seq: u64
+    pub active_ver: str
+    pub active_sha256: str
+    pub child_pid: u32
+    pub child_alive: bool
+    pub last_good_seq: u64
+    pub last_good_ver: str
+    pub last_event: str
+}
+
+@derive(std.Json)
+pub struct DeployResp {
+    pub ok: bool
+    pub rolled_back: bool
+    pub error: str
+    pub active_seq: u64
+    pub active_ver: str
+    pub child_pid: u32
+}
+
+pub struct Supervisor {
+    pub bind_ip: str
+    pub haemo_port: u16
+    pub device_name: str
+    pub pinned_pub_fp: str
+    pub state_dir: str
+    pub trust_path: str
+    pub audit_path: str
+    pub runner_fp: str
+    pub active: SlotMeta
+    pub last_good: SlotMeta
+    pub child_h: u64
+    pub status_win_h: u64
+    pub last_event: str
+    pub smoke_check: bool
+    pub crash_restarts: u64
+    pub last_restart_s: u64
+}
+
+priv fn load_slot(path: str) -> SlotMeta needs { std.sys.Fs } {
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return SlotMeta { sequence: 0, version: "none", sha256: "", bin_path: "" } }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return SlotMeta { sequence: 0, version: "none", sha256: "", bin_path: "" },
+        std.Malformed { .. } => return SlotMeta { sequence: 0, version: "none", sha256: "", bin_path: "" }
+    }
+    std.json.decode<SlotMeta>(txt) catch { std.json.Bad { .. } => SlotMeta { sequence: 0, version: "none", sha256: "", bin_path: "" } }
+}
+
+priv fn save_slot(path: str, meta: SlotMeta) needs { std.sys.Fs } {
+    let _ = try std.sys.write_text(path, std.json.encode(meta))
+}
+
+pub fn runner_audit(state_dir: str, peer_fp: str, op: str, seq: u64, sha: str, outcome: str) needs { std.sys.Fs, WinDll } {
+    let p = "$state_dir/runner-audit.jsonl"
+    let ts = now_unix_s()
+    let pshort = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
+    let sshort = if sha.len() > 16 { sha[0..16].clone() } else { sha.clone() }
+    let line = "{\"ts\":$ts,\"peer\":\"$pshort\",\"op\":\"$op\",\"seq\":$seq,\"sha\":\"$sshort\",\"outcome\":\"$outcome\"}\n"
+    let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+    let prev = if ex {
+        std.sys.Fs.read_text(p) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    } else { "" }
+    let next = if prev.len() > 131072 { line } else { "$prev$line" }
+    let _ = try std.sys.write_text(p, next)
+}
+
+pub fn supervisor_init(bind_ip: str, haemo_port: u16, device_name: str, pinned_pub_fp: str, state_dir: str, trust_path: str, runner_fp: str, status_win_h: u64) -> Supervisor needs { std.sys.Fs, WinDll, RunnerShim } {
+    let _ = try std.sys.Fs.make_dir_all("$state_dir/releases")
+
+    let active = load_slot("$state_dir/active.json")
+    let last_good = load_slot("$state_dir/last-good.json")
+
+    // If no active immutable release exists yet, bootstrap from an existing sibling haemo.exe WITHOUT touching trust.json
+    let has_active = !active.bin_path.is_empty() && (std.sys.Fs.exists(active.bin_path) catch { std.sys.IoError { .. } => false })
+    if !has_active {
+        let exe_dir = get_exe_dir()
+        let sibling = "$exe_dir/haemo.exe"
+        let has_sib = std.sys.Fs.exists(sibling) catch { std.sys.IoError { .. } => false }
+        if has_sib {
+            let bytes = std.sys.Fs.read(sibling) catch { std.sys.IoError { .. } => [] }
+            if bytes.len() >= MIN_BIN_BYTES {
+                let sha = sha256_hex(bytes)
+                let rel0 = "$state_dir/releases/haemo-seq-0.exe"
+                let wr_ok = true
+                try { std.sys.Fs.write(rel0, bytes)? } catch { std.sys.IoError { .. } => { wr_ok = false } }
+                if wr_ok {
+                    active = SlotMeta { sequence: 0, version: "0.1.0-alpha.bootstrap", sha256: sha.clone(), bin_path: rel0.clone() }
+                    last_good = SlotMeta { sequence: 0, version: "0.1.0-alpha.bootstrap", sha256: sha, bin_path: rel0 }
+                    save_slot("$state_dir/active.json", active)
+                    save_slot("$state_dir/last-good.json", last_good)
+                }
+            }
+        }
+    }
+
+    let sup = Supervisor {
+        bind_ip: bind_ip.clone(),
+        haemo_port,
+        device_name: device_name.clone(),
+        pinned_pub_fp: pinned_pub_fp.clone(),
+        state_dir: state_dir.clone(),
+        trust_path: trust_path.clone(),
+        audit_path: "$state_dir/haemo-audit.jsonl",
+        runner_fp: runner_fp.clone(),
+        active,
+        last_good,
+        child_h: 0,
+        status_win_h,
+        last_event: "initialized",
+        smoke_check: true,
+        crash_restarts: 0,
+        last_restart_s: 0
+    }
+    let _ = supervisor_start_active(mut sup)
+    supervisor_refresh_ui(sup)
+    sup
+}
+
+pub fn supervisor_refresh_ui(sup: Supervisor) needs { RunnerShim } {
+    if sup.status_win_h == 0 { return }
+    let alive = if sup.child_h != 0 { RunnerShim.proc_is_alive(sup.child_h) != 0 } else { false }
+    let pid = if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 }
+    let st_s = if alive { "HEALTHY" } else { "STOPPED" }
+    let sha_p = if sup.active.sha256.len() > 12 { sup.active.sha256[0..12].clone() } else { "none" }
+    let msg = "Bind: ${sup.bind_ip} | Haemo :${sup.haemo_port} ($st_s, PID=$pid)\nActive: seq=#${sup.active.sequence} (${sup.active.version}) sha=$sha_p | Last-Good: #${sup.last_good.sequence}\nLast Event: ${sup.last_event}"
+    RunnerShim.ui_status_update(sup.status_win_h, std.bytes.of_str(msg))
+}
+
+pub fn supervisor_stop_child(mut sup: Supervisor) needs { RunnerShim } {
+    if sup.child_h != 0 {
+        RunnerShim.proc_kill(sup.child_h)
+        sup.child_h = 0
+    }
+}
+
+pub fn supervisor_start_active(mut sup: Supervisor) -> bool needs { std.sys.Fs, WinDll, RunnerShim } {
+    supervisor_stop_child(mut sup)
+    let bin = sup.active.bin_path.clone()
+    if bin.is_empty() { return false }
+    let ex = std.sys.Fs.exists(bin) catch { std.sys.IoError { .. } => false }
+    if !ex { return false }
+
+    // Verify immutable release binary SHA-256 against active.json before launching!
+    if !sup.active.sha256.is_empty() {
+        let bytes = std.sys.Fs.read(bin) catch { std.sys.IoError { .. } => [] }
+        if sha256_hex(bytes) != sup.active.sha256 {
+            sup.last_event = "active_sha256_mismatch"
+            return false
+        }
+    }
+
+    let bin_w = bin.replace("/", "\\")
+    let trust_w = sup.trust_path.replace("/", "\\")
+    let audit_w = sup.audit_path.replace("/", "\\")
+    let cmd = "\"$bin_w\" host --bind ${sup.bind_ip} --port ${sup.haemo_port} --name ${sup.device_name} --trust \"$trust_w\" --audit \"$audit_w\" --loop"
+    let ch = RunnerShim.proc_spawn(std.bytes.of_str(cmd), std.bytes.of_str(sup.state_dir.replace("/", "\\")))
+    if ch == 0 {
+        sup.last_event = "spawn_failed"
+        return false
+    }
+    sup.child_h = ch
+
+    // Post-start liveness + port listening probe (up to 2.5s)
+    let healthy = false
+    for _ in 0..10 {
+        WinDll.sleep_ms(250)
+        if RunnerShim.proc_is_alive(ch) == 0 {
+            healthy = false
+            break
+        }
+        if tcp_probe_open(sup.bind_ip, sup.haemo_port) {
+            healthy = true
+            break
+        }
+    }
+    if !healthy {
+        supervisor_stop_child(mut sup)
+        return false
+    }
+    true
+}
+
+// Pre-swap smoke test on staged binary: runs `catalog` and `validate` strictly bounded to 5s each!
+priv fn run_staged_smoke_test(staged_path: str) -> bool needs { RunnerShim } {
+    let sp = staged_path.replace("/", "\\")
+    let rc1 = RunnerShim.proc_run_wait(std.bytes.of_str("\"$sp\" catalog"), 5000)
+    if rc1 != 0 { return false }
+    let rc2 = RunnerShim.proc_run_wait(std.bytes.of_str("\"$sp\" validate session.open \"{\\\"version\\\":\\\"1\\\",\\\"id\\\":\\\"smk1\\\",\\\"ttlMs\\\":5000,\\\"args\\\":{\\\"device\\\":\\\"demo\\\"}}\""), 5000)
+    rc2 == 0
+}
+
+// Verified rollback to immutable last-known-good release (re-checks SHA-256; ZERO file overwrites!)
+pub fn supervisor_rollback(mut sup: Supervisor, peer_fp: str, reason: str) -> bool needs { std.sys.Fs, WinDll, RunnerShim } {
+    let lg_bin = sup.last_good.bin_path.clone()
+    let ex = !lg_bin.is_empty() && (std.sys.Fs.exists(lg_bin) catch { std.sys.IoError { .. } => false })
+    if !ex || sup.last_good.sha256.is_empty() {
+        sup.last_event = "rollback_no_last_good"
+        runner_audit(sup.state_dir, peer_fp, "rollback", sup.last_good.sequence, sup.last_good.sha256, "no_last_good")
+        supervisor_refresh_ui(sup)
+        return false
+    }
+    let bytes = std.sys.Fs.read(lg_bin) catch { std.sys.IoError { .. } => [] }
+    if sha256_hex(bytes) != sup.last_good.sha256 {
+        sup.last_event = "rollback_sha_mismatch"
+        runner_audit(sup.state_dir, peer_fp, "rollback", sup.last_good.sequence, sup.last_good.sha256, "sha_mismatch")
+        supervisor_refresh_ui(sup)
+        return false
+    }
+    supervisor_stop_child(mut sup)
+    sup.active = SlotMeta {
+        sequence: sup.last_good.sequence,
+        version: sup.last_good.version.clone(),
+        sha256: sup.last_good.sha256.clone(),
+        bin_path: sup.last_good.bin_path.clone()
+    }
+    save_slot("${sup.state_dir}/active.json", sup.active)
+    let ok = supervisor_start_active(mut sup)
+    sup.last_event = if ok { "rolled_back($reason)->seq#${sup.active.sequence}" } else { "rollback_start_failed" }
+    runner_audit(sup.state_dir, peer_fp, "rollback", sup.active.sequence, sup.active.sha256, if ok { "ok" } else { "failed" })
+    supervisor_refresh_ui(sup)
+    ok
+}
+
+// Execute full verified immutable release -> smoke test -> preserve last-good -> switch pointer -> health gate -> auto-rollback!
+pub fn supervisor_apply_update(mut sup: Supervisor, peer_fp: str, m: SignedManifest, bin_bytes: Vec<u8>) -> DeployResp needs { std.sys.Fs, WinDll, RunnerShim } {
+    let now_s = now_unix_s()
+    let verr = verify_manifest(m, sup.pinned_pub_fp, sup.active.sequence, now_s)
+    if !verr.is_empty() {
+        sup.last_event = "rejected:$verr"
+        runner_audit(sup.state_dir, peer_fp, "deploy", m.sequence, m.sha256, verr)
+        supervisor_refresh_ui(sup)
+        return DeployResp { ok: false, rolled_back: false, error: verr, active_seq: sup.active.sequence, active_ver: sup.active.version.clone(), child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 } }
+    }
+    if bin_bytes.len() != m.size {
+        runner_audit(sup.state_dir, peer_fp, "deploy", m.sequence, m.sha256, "size_mismatch")
+        return DeployResp { ok: false, rolled_back: false, error: "size_mismatch", active_seq: sup.active.sequence, active_ver: sup.active.version.clone(), child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 } }
+    }
+    let actual_sha = sha256_hex(bin_bytes)
+    if actual_sha != m.sha256 {
+        sup.last_event = "rejected:sha256_mismatch"
+        runner_audit(sup.state_dir, peer_fp, "deploy", m.sequence, actual_sha, "sha256_mismatch")
+        supervisor_refresh_ui(sup)
+        return DeployResp { ok: false, rolled_back: false, error: "sha256_mismatch", active_seq: sup.active.sequence, active_ver: sup.active.version.clone(), child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 } }
+    }
+
+    // 1. Write to a brand-new immutable release path (never overwrites a running/locked Windows .exe!)
+    let rel_path = "${sup.state_dir}/releases/haemo-seq-${m.sequence}.exe"
+    let wr_ok = true
+    try { std.sys.Fs.write(rel_path, bin_bytes)? } catch { std.sys.IoError { .. } => { wr_ok = false } }
+    if !wr_ok {
+        return DeployResp { ok: false, rolled_back: false, error: "stage_write_failed", active_seq: sup.active.sequence, active_ver: sup.active.version.clone(), child_pid: 0 }
+    }
+
+    // 2. Pre-swap smoke check (catalog + validate) directly on immutable release
+    if sup.smoke_check && !run_staged_smoke_test(rel_path) {
+        win_delete_quiet(rel_path)
+        sup.last_event = "rejected:smoke_failed(seq#${m.sequence})"
+        runner_audit(sup.state_dir, peer_fp, "deploy", m.sequence, m.sha256, "smoke_failed")
+        supervisor_refresh_ui(sup)
+        return DeployResp { ok: false, rolled_back: false, error: "smoke_failed", active_seq: sup.active.sequence, active_ver: sup.active.version.clone(), child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 } }
+    }
+
+    // 3. Preserve current verified active slot as last-known-good BEFORE stopping child
+    if !sup.active.bin_path.is_empty() && !sup.active.sha256.is_empty() {
+        sup.last_good = SlotMeta {
+            sequence: sup.active.sequence,
+            version: sup.active.version.clone(),
+            sha256: sup.active.sha256.clone(),
+            bin_path: sup.active.bin_path.clone()
+        }
+        save_slot("${sup.state_dir}/last-good.json", sup.last_good)
+    }
+
+    // 4. Stop ONLY our owned child handle & switch active pointer to the new immutable release
+    supervisor_stop_child(mut sup)
+    sup.active = SlotMeta {
+        sequence: m.sequence,
+        version: m.version.clone(),
+        sha256: m.sha256.clone(),
+        bin_path: rel_path.clone()
+    }
+    save_slot("${sup.state_dir}/active.json", sup.active)
+
+    // 5. Launch new release & verify post-start liveness + port listening
+    if !supervisor_start_active(mut sup) {
+        let rb = supervisor_rollback(mut sup, peer_fp, "health_failed")
+        return DeployResp { ok: false, rolled_back: rb, error: "health_failed", active_seq: sup.active.sequence, active_ver: sup.active.version.clone(), child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 } }
+    }
+
+    sup.last_event = "updated->seq#${m.sequence}(${m.version})"
+    runner_audit(sup.state_dir, peer_fp, "deploy", m.sequence, m.sha256, "ok")
+    supervisor_refresh_ui(sup)
+    DeployResp {
+        ok: true, rolled_back: false, error: "",
+        active_seq: sup.active.sequence, active_ver: sup.active.version.clone(),
+        child_pid: RunnerShim.proc_pid(sup.child_h)
+    }
+}
+
+pub fn supervisor_restart(mut sup: Supervisor, peer_fp: str) -> DeployResp needs { std.sys.Fs, WinDll, RunnerShim } {
+    sup.crash_restarts = 0
+    let ok = supervisor_start_active(mut sup)
+    sup.last_event = if ok { "restarted->seq#${sup.active.sequence}" } else { "restart_failed" }
+    runner_audit(sup.state_dir, peer_fp, "restart", sup.active.sequence, sup.active.sha256, if ok { "ok" } else { "failed" })
+    supervisor_refresh_ui(sup)
+    DeployResp {
+        ok, rolled_back: false, error: if ok { "" } else { "restart_failed" },
+        active_seq: sup.active.sequence, active_ver: sup.active.version.clone(),
+        child_pid: if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 }
+    }
+}
+
+pub fn supervisor_watchdog_tick(mut sup: Supervisor) -> bool needs { std.sys.Fs, WinDll, RunnerShim } {
+    if sup.active.bin_path.is_empty() { return false }
+    let alive = if sup.child_h != 0 { RunnerShim.proc_is_alive(sup.child_h) != 0 } else { false }
+    if alive {
+        let now_s = now_unix_s()
+        if sup.crash_restarts > 0 && now_s > sup.last_restart_s + 300 {
+            sup.crash_restarts = 0
+        }
+        return false
+    }
+    let now_s = now_unix_s()
+    if now_s < sup.last_restart_s + 5 { return false }
+    if sup.crash_restarts >= 5 {
+        if sup.last_event != "watchdog_paused_crash_loop" {
+            sup.last_event = "watchdog_paused_crash_loop"
+            runner_audit(sup.state_dir, "watchdog", "watchdog_pause", sup.active.sequence, sup.active.sha256, "crash_loop")
+            supervisor_refresh_ui(sup)
+        }
+        return false
+    }
+    sup.crash_restarts += 1
+    sup.last_restart_s = now_s
+    let ok = supervisor_start_active(mut sup)
+    sup.last_event = if ok { "watchdog_restarted(#${sup.crash_restarts})" } else { "watchdog_restart_failed(#${sup.crash_restarts})" }
+    runner_audit(sup.state_dir, "watchdog", "watchdog_restart", sup.active.sequence, sup.active.sha256, if ok { "ok" } else { "failed" })
+    supervisor_refresh_ui(sup)
+    ok
+}
+
+pub fn supervisor_status(sup: Supervisor) -> RunnerStatusResp needs { RunnerShim } {
+    let alive = if sup.child_h != 0 { RunnerShim.proc_is_alive(sup.child_h) != 0 } else { false }
+    let pid = if sup.child_h != 0 { RunnerShim.proc_pid(sup.child_h) } else { 0 }
+    RunnerStatusResp {
+        ok: true,
+        runner_fp: sup.runner_fp.clone(),
+        active_seq: sup.active.sequence,
+        active_ver: sup.active.version.clone(),
+        active_sha256: sup.active.sha256.clone(),
+        child_pid: pid,
+        child_alive: alive,
+        last_good_seq: sup.last_good.sequence,
+        last_good_ver: sup.last_good.version.clone(),
+        last_event: sup.last_event.clone()
+    }
+}

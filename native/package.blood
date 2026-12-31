@@ -1,0 +1,221 @@
+Package {
+    toolchain: "0.0.26"
+    name: "haemo"
+    version: "0.2.0-alpha.4"
+    entry: "haemo.main"
+    windows: Windows {
+        icon: "assets/haemo.ico"
+        product: "Haemo Remote"
+        description: "Blood-Native Remote Desktop & Mesh Agent"
+        company: "HumanDotPy"
+    }
+    caps: [.Env, .Fs, .Stdio, .Clock, .Net, .Random, .Scheduler, .Process]
+    ffi: Ffi {
+        symbols: [
+            // Direct Win32 DLL bindings called straight from pure Blood (zero C wrapper!)
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCloseAlgorithmProvider",
+            "BCryptCreateHash",
+            "BCryptDestroyHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "BCryptGenRandom",
+            "WSAStartup",
+            "socket",
+            "bind",
+            "listen",
+            "accept",
+            "connect",
+            "send",
+            "recv",
+            "sendto",
+            "recvfrom",
+            "ioctlsocket",
+            "WSAPoll",
+            "getsockopt",
+            "closesocket",
+            "setsockopt",
+            "getsockname",
+            "select",
+            "GetSystemMetrics",
+            "GetForegroundWindow",
+            "GetCursorPos",
+            "GetLastInputInfo",
+            "SendInput",
+            "GetWindowRect",
+            "GetWindowDisplayAffinity",
+            "PrintWindow",
+            "GetDC",
+            "ReleaseDC",
+            "IsWindow",
+            "IsIconic",
+            "GetWindowTextW",
+            "MessageBoxW",
+            "SetProcessDpiAwarenessContext",
+            "GetDpiForMonitor",
+            "CreateCompatibleDC",
+            "DeleteDC",
+            "CreateCompatibleBitmap",
+            "GetDIBits",
+            "SelectObject",
+            "BitBlt",
+            "DeleteObject",
+            "GetCurrentProcess",
+            "GetProcessTimes",
+            "GetProcessMemoryInfo",
+            "GetTickCount",
+            "Sleep",
+            "OpenClipboard",
+            "CloseClipboard",
+            "EmptyClipboard",
+            "GetClipboardData",
+            "SetClipboardData",
+            "GlobalAlloc",
+            "GlobalLock",
+            "GlobalUnlock",
+            "GlobalSize",
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "MoveFileExW",
+            "DeleteFileW",
+            "GetFileSizeEx",
+            "GetFileAttributesW",
+            "GetFinalPathNameByHandleW",
+            "GlobalMemoryStatusEx",
+            "GetDiskFreeSpaceExW",
+            "GetSystemTimes",
+            "GetActiveProcessorCount",
+            "GetModuleFileNameW",
+            "CreateProcessW",
+            "GetExitCodeProcess",
+            "TerminateProcess",
+            // Minimal unavoidable C shims: Schannel TLS 1.3 structs, DXGI/UIA COM vtables, Win32 WNDPROC pumps
+            "haemo_identity_create",
+            "haemo_identity_fingerprint",
+            "haemo_identity_export_pub",
+            "haemo_identity_sign",
+            "haemo_verify_ecdsa_pub",
+            "haemo_identity_destroy",
+            "haemo_tls_accept",
+            "haemo_tls_connect",
+            "haemo_tls_peer_fingerprint",
+            "haemo_tls_protocol_id",
+            "haemo_tls_send",
+            "haemo_tls_recv_exact",
+            "haemo_tls_close",
+            "haemo_dxgi_open",
+            "haemo_dxgi_width",
+            "haemo_dxgi_height",
+            "haemo_dxgi_acquire",
+            "haemo_dxgi_close",
+            "haemo_desktop_status",
+            "haemo_uia_open",
+            "haemo_uia_close",
+            "haemo_uia_read_tree",
+            "haemo_uia_read_tree_v2",
+            "haemo_uia_act_background",
+            "haemo_uia_act_v2",
+            "haemo_ui_banner_start",
+            "haemo_ui_banner_is_revoked",
+            "haemo_ui_banner_poll_window",
+            "haemo_ui_banner_watch",
+            "haemo_ui_banner_stop",
+            "haemo_viewer_open",
+            "haemo_viewer_present",
+            "haemo_viewer_is_open",
+            "haemo_viewer_hwnd",
+            "haemo_viewer_set_gpu_mode",
+            "haemo_viewer_set_remote_dims",
+            "haemo_viewer_set_title",
+            "haemo_viewer_poll_event",
+            "haemo_viewer_close",
+            "haemo_ui_launcher",
+            "haemo_ui_launcher_v2",
+            "haemo_ui_mesh_enroll_dialog",
+            "haemo_ui_pick_file_open",
+            "haemo_enum_windows_raw",
+            "haemo_gpu_h264_open",
+            "haemo_gpu_h264_name",
+            "haemo_gpu_h264_dims",
+            "haemo_gpu_h264_set_bitrate",
+            "haemo_gpu_h264_capture_encode",
+            "haemo_gpu_h264_capture_encode_ex",
+            "haemo_gpu_h264_readback_bgra",
+            "haemo_gpu_h264_close",
+            "haemo_h264_dec_open",
+            "haemo_h264_dec_is_gpu",
+            "haemo_h264_dec_attach_hwnd",
+            "haemo_h264_dec_decode",
+            "haemo_h264_dec_decode_present",
+            "haemo_h264_dec_present_bgra",
+            "haemo_h264_dec_close",
+            "haemo_synth_target_open",
+            "haemo_synth_target_hwnd",
+            "haemo_synth_target_invokes",
+            "haemo_synth_target_checked",
+            "haemo_synth_target_close",
+            "haemo_enum_monitors_raw",
+            "haemo_audio_cap_open",
+            "haemo_audio_cap_read",
+            "haemo_audio_cap_close",
+            "haemo_audio_play_open",
+            "haemo_audio_play_write",
+            "haemo_audio_play_close"
+        ]
+        windows: Link {
+            c_sources: [
+                "platform/win32/win_schannel.c",
+                "platform/win32/win_com_bridge.c",
+                "platform/win32/win_hwnd_bridge.c",
+                "platform/win32/win_gpu_h264.c",
+                "platform/win32/win_audio_wasapi.c"
+            ]
+            libs: [
+                "ws2_32",
+                "secur32",
+                "crypt32",
+                "ncrypt",
+                "bcrypt",
+                "d3d11",
+                "dxgi",
+                "dxguid",
+                "mfplat",
+                "mfuuid",
+                "strmiids",
+                "user32",
+                "gdi32",
+                "shcore",
+                "ole32",
+                "oleaut32",
+                "uiautomationcore",
+                "psapi",
+                "comdlg32",
+                "advapi32"
+            ]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+        macos: Link {
+            c_sources: [
+                "platform/macos/mac_tls_crypto.c",
+                "platform/macos/mac_capture_ax.c",
+                "platform/posix/posix_media_fallback.c"
+            ]
+            include_dirs: ["platform"]
+            frameworks: ["CoreFoundation", "Security", "CoreGraphics", "ApplicationServices"]
+        }
+        linux: Link {
+            c_sources: [
+                "platform/linux/linux_tls_crypto.c",
+                "platform/linux/linux_capture_atspi.c",
+                "platform/posix/posix_media_fallback.c"
+            ]
+            include_dirs: ["platform"]
+            c_flags: ["-DHAEMO_LINUX_X11"]
+            libs: ["ssl", "crypto", "X11", "Xrandr"]
+            ld_flags: ["-pthread"]
+        }
+    }
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }]
+}

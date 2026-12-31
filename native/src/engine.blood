@@ -1,0 +1,432 @@
+// Haemo Remote — Pure Blood Live Host Engine (All 12 v1 Methods)
+// Binds authenticated mTLS 1.3 peers, consent/enrollment policy, live monitors,
+// DXGI/GDI/isolated-window capture, Blood PNG/HRM1 media, UIA background controls,
+// scoped SendInput, and transfer offers into one clean, testable Blood engine.
+
+namespace haemo;
+
+// Mesh-only authorization ends before the first desktop frame. A zero or
+// invalid attended handle is a denial, never a transition to a local engine.
+@derive(Copy)
+priv enum BannerPolicy {
+    Local
+    MeshOnly
+    Attended { handle: u64 }
+}
+
+priv fn visible_for(policy: BannerPolicy, mesh: bool, revoked: u64 -> bool) -> bool {
+    match policy {
+        .Local => true
+        .MeshOnly => mesh
+        .Attended { handle } => handle != 0 && !revoked(handle)
+    }
+}
+
+priv fn require_visibility(mut eng: HostEngine, mesh: bool) -> bool needs { WinShim, WinDll, std.sys.Fs } {
+    if visible_for(eng.banner, mesh, { h => WinShim.banner_is_revoked(h) != 0 }) { return true }
+    if !eng.session.revoked {
+        let _ = flush_all_inputs(mut eng.input)
+        eng.fg_lease_window = ""
+        eng.fg_lease_expires_ns = 0
+        session_revoke(mut eng.session, "host_banner_unavailable")
+    }
+    false
+}
+
+pub struct HostEngine {
+    pub session: SessionState
+    pub trust: TrustStore
+    pub input: InputTracker
+    pub monitors: Vec<MonitorInfo>
+    pub mon_revision: i64
+    pub tree_revision: i64
+    pub window_map: Map<str, u64> // Approved logical window handle -> live HWND
+    pub active_stream_id: str
+    pub active_stream_mon: i32
+    priv banner: BannerPolicy
+    pub yield_local_ms: u32
+    pub offer_seq: u64
+    pub art_seq: u64
+    pub synthetic_mode: bool
+    // Resident Blood-native CUA state (shared local & remote over mTLS 1.3)
+    pub uia_handle: u64
+    pub last_tree_hash: str
+    pub last_tree_window: str
+    pub fg_lease_window: str
+    pub fg_lease_expires_ns: u64
+    pub fg_lease_quiet_ms: u32
+    pub allow_all_windows: bool
+}
+
+pub fn host_engine_new(device_name: str, peer_fp: str, actor: str, audit_path: str, synthetic_mode: bool) -> HostEngine needs { WinDll, WinShim } {
+    let mons: Vec<MonitorInfo> = if synthetic_mode {
+        let v = Vec.new<MonitorInfo>()
+        v.push(MonitorInfo { id: "main", index: 0, x: 0, y: 0, width: 1920, height: 1080, dpi_x: 96, dpi_y: 96, primary: true })
+        v
+    } else {
+        list_monitors()
+    }
+    let rev = if synthetic_mode { 1 } else { monitor_topology_revision(mons) }
+    HostEngine {
+        session: session_state_new(device_name, peer_fp, actor, audit_path),
+        trust: trust_store_empty(),
+        input: input_tracker_new(),
+        monitors: mons,
+        mon_revision: rev,
+        tree_revision: 1,
+        window_map: Map.new<str, u64>(),
+        active_stream_id: "",
+        active_stream_mon: -1,
+        banner: .Local,
+        yield_local_ms: 0, // Set >0 (e.g. 500) in attended live desktop sessions to yield to human input
+        offer_seq: 0,
+        art_seq: 0,
+        synthetic_mode,
+        uia_handle: 0,
+        last_tree_hash: "",
+        last_tree_window: "",
+        fg_lease_window: "",
+        fg_lease_expires_ns: 0,
+        fg_lease_quiet_ms: 500,
+        allow_all_windows: false
+    }
+}
+
+pub fn host_engine_cleanup(mut eng: HostEngine) needs { WinShim } {
+    if eng.uia_handle != 0 {
+        WinShim.uia_close(eng.uia_handle)
+        eng.uia_handle = 0
+    }
+    eng.fg_lease_window = ""
+    eng.fg_lease_expires_ns = 0
+}
+
+pub fn engine_register_window(mut eng: HostEngine, logical_id: str, hwnd: u64) {
+    eng.window_map.insert(logical_id.clone(), hwnd)
+    session_allow_window(mut eng.session, logical_id)
+    eng.tree_revision += 1
+}
+
+pub fn engine_revoke_window(mut eng: HostEngine, logical_id: str) {
+    let _ = eng.window_map.remove(logical_id.clone())
+    session_revoke_window(mut eng.session, logical_id.clone())
+    if eng.fg_lease_window == logical_id {
+        eng.fg_lease_window = ""
+        eng.fg_lease_expires_ns = 0
+    }
+    eng.tree_revision += 1
+}
+
+pub fn engine_refresh_monitors(mut eng: HostEngine) needs { WinDll, WinShim } {
+    if eng.synthetic_mode { return }
+    let mons = list_monitors()
+    let rev = monitor_topology_revision(mons)
+    eng.monitors = mons
+    eng.mon_revision = rev
+}
+
+priv fn find_monitor_by_id(mons: [MonitorInfo], mon_id: str) -> Option<MonitorInfo> {
+    for i in 0..mons.len() {
+        let m = mons[i]
+        if m.id == mon_id {
+            return .Some(MonitorInfo {
+                id: m.id.clone(), index: m.index, x: m.x, y: m.y,
+                width: m.width, height: m.height, dpi_x: m.dpi_x, dpi_y: m.dpi_y, primary: m.primary
+            })
+        }
+    }
+    .None
+}
+
+priv fn session_matches(state: SessionState, token: Token) -> bool {
+    state.active && token.value == state.session_id
+}
+
+// Dispatch a validated v1 control call and return exact {id, result} or {id, error} JSON.
+pub fn engine_dispatch(mut eng: HostEngine, method: str, params_json: [u8], received_ns: u64) -> str needs { WinDll, WinShim, std.sys.Fs } {
+    let parsed = try validate_v1_params(method, params_json)
+    let call = match parsed {
+        .Ok(c) => c,
+        .Err(_) => return err_response_json("", "invalid_request")
+    }
+
+    if !require_visibility(mut eng, false) { return err_response_json(call.id.value, "denied") }
+
+    let now_ns = std.perf.now_ns()
+    let gate_err = session_check_and_record_call(mut eng.session, call, received_ns, now_ns)
+    if !gate_err.is_empty() {
+        audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "deny", method, gate_err)
+        return err_response_json(call.id.value, gate_err)
+    }
+
+    match call.method {
+        .SessionOpen { device } => {
+            if eng.session.active || device.value != eng.session.device_name {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            eng.session.serial += 1
+            let sid = "${eng.session.device_name}-${eng.session.serial}"
+            eng.session.session_id = sid.clone()
+            eng.session.active = true
+            eng.session.started_ns = now_ns
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "session.open", "ok")
+            return ok_response_json(call.id.value, "{\"session\":\"${json_escape_str(sid)}\"}")
+        }
+        .SessionClose { session } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            let _ = flush_all_inputs(mut eng.input)
+            eng.session.active = false
+            eng.session.session_id = ""
+            eng.active_stream_id = ""
+            eng.active_stream_mon = -1
+            eng.session.artifacts.clear()
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "session.close", "ok")
+            return ok_response_json(call.id.value, "{}")
+        }
+        .MonitorList { session } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            engine_refresh_monitors(mut eng)
+            let b = std.bytes.Bytes.with_capacity(256)
+            b.push_str("{\"revision\":${eng.mon_revision},\"monitors\":[")
+            for i in 0..eng.monitors.len() {
+                if i > 0 { b.push_byte(44) }
+                b.push_str("\"${json_escape_str(eng.monitors[i].id)}\"")
+            }
+            b.push_str("]}")
+            let res = b.to_str() catch { std.Malformed { .. } => "{\"revision\":1,\"monitors\":[]}" }
+            return ok_response_json(call.id.value, res)
+        }
+        .StreamStart { session, monitor, revision } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            engine_refresh_monitors(mut eng)
+            if revision != eng.mon_revision { return err_response_json(call.id.value, "stale") }
+            let .Some(mon) = find_monitor_by_id(eng.monitors, monitor.value) else {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            let sid = "stream_${eng.session.serial}_${mon.index}"
+            eng.active_stream_id = sid.clone()
+            eng.active_stream_mon = mon.index
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "stream.start", "ok")
+            return ok_response_json(call.id.value, "{\"stream\":\"${json_escape_str(sid)}\"}")
+        }
+        .ScreenCapture { session, monitor, revision } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            engine_refresh_monitors(mut eng)
+            if revision != eng.mon_revision { return err_response_json(call.id.value, "stale") }
+            let .Some(mon) = find_monitor_by_id(eng.monitors, monitor.value) else {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            let frame = if eng.synthetic_mode {
+                CapturedFrame { ok: true, width: 64, height: 64, protected_denied: false, bgra: alloc_zero_bytes(64 * 64 * 4) }
+            } else {
+                gdi_capture_monitor(mon)
+            }
+            if !frame.ok { return err_response_json(call.id.value, "unavailable") }
+            let png = encode_bgra_to_png(frame.bgra, frame.width, frame.height)
+            let sha = sha256_hex_win(png)
+            eng.art_seq += 1
+            let art_id = "cap_${eng.session.serial}_${eng.art_seq}"
+            if !session_store_artifact(mut eng.session, art_id.clone(), "capture", "image/png", "receive", png, sha, now_ns, 60, true) {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "screen.capture", "ok")
+            return ok_response_json(call.id.value, "{\"artifact\":\"$art_id\",\"width\":${frame.width},\"height\":${frame.height},\"mime\":\"image/png\"}")
+        }
+        .WindowCapture { session, window } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            if !eng.session.allowed_windows.contains(window.value) {
+                return err_response_json(call.id.value, "denied")
+            }
+            let .Some(hwnd) = eng.window_map.lookup(window.value) else {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            let frame = window_capture_isolated(hwnd)
+            if frame.protected_denied { return err_response_json(call.id.value, "denied") }
+            if !frame.ok { return err_response_json(call.id.value, "unavailable") }
+            let png = encode_bgra_to_png(frame.bgra, frame.width, frame.height)
+            let sha = sha256_hex_win(png)
+            eng.art_seq += 1
+            let art_id = "wcap_${eng.session.serial}_${eng.art_seq}"
+            if !session_store_artifact(mut eng.session, art_id.clone(), "capture", "image/png", "receive", png, sha, now_ns, 60, true) {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "window.capture", "ok")
+            return ok_response_json(call.id.value, "{\"artifact\":\"$art_id\",\"width\":${frame.width},\"height\":${frame.height},\"mime\":\"image/png\"}")
+        }
+        .TreeRead { session, window } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            if eng.synthetic_mode && window.value == "sample" {
+                return ok_response_json(call.id.value, "{\"revision\":${eng.tree_revision},\"elements\":[{\"element\":\"submit\",\"role\":\"button\",\"name\":\"Submit\"}]}")
+            }
+            if !eng.session.allowed_windows.contains(window.value) {
+                return err_response_json(call.id.value, "denied")
+            }
+            let .Some(hwnd) = eng.window_map.lookup(window.value) else {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            let buf = alloc_zero_bytes(32768)
+            let n = WinShim.uia_read_tree(hwnd, mut buf)
+            if n <= 0 { return err_response_json(call.id.value, "unavailable") }
+            let elems_json = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => "[]" }
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "tree.read", "ok")
+            return ok_response_json(call.id.value, "{\"revision\":${eng.tree_revision},\"elements\":$elems_json}")
+        }
+        .ControlAct { session, window, element, action, revision } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            if revision != eng.tree_revision { return err_response_json(call.id.value, "stale") }
+            if eng.synthetic_mode && window.value == "sample" && element.value == "submit" && action == .Invoke {
+                return ok_response_json(call.id.value, "{\"simulated\":true}")
+            }
+            if !eng.session.allowed_windows.contains(window.value) {
+                return err_response_json(call.id.value, "denied")
+            }
+            let .Some(hwnd) = eng.window_map.lookup(window.value) else {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            let kind: i32 = match action { .Invoke => 1, .Toggle => 2, .Select => 3 }
+            let rc = WinShim.uia_act_background(hwnd, element.value, kind)
+            if rc == 0 {
+                audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "control.act", "ok")
+                return ok_response_json(call.id.value, "{}")
+            } else if rc == -11 {
+                return err_response_json(call.id.value, "unsupported")
+            } else if rc == -12 {
+                return err_response_json(call.id.value, "denied")
+            } else {
+                return err_response_json(call.id.value, "unavailable")
+            }
+        }
+        .PointerSend { session, monitor, revision, x, y, button } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            let button_name = match button { .Move => "move", .Left => "left", .Right => "right" }
+            engine_refresh_monitors(mut eng)
+            if revision != eng.mon_revision { return err_response_json(call.id.value, "stale") }
+            if eng.yield_local_ms > 0 && local_input_age_ms() < eng.yield_local_ms {
+                return err_response_json(call.id.value, "denied") // Yield to active local human input!
+            }
+            let .Some(mon) = find_monitor_by_id(eng.monitors, monitor.value) else {
+                return err_response_json(call.id.value, "unavailable")
+            }
+            if eng.synthetic_mode {
+                if x >= mon.width.to_i64() || y >= mon.height.to_i64() {
+                    return err_response_json(call.id.value, "invalid_request")
+                }
+                return ok_response_json(call.id.value, "{}")
+            }
+            let err = send_scoped_pointer(mon, x.to_i32(), y.to_i32(), button_name)
+            if !err.is_empty() { return err_response_json(call.id.value, err) }
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "pointer.send", "ok")
+            return ok_response_json(call.id.value, "{}")
+        }
+        .KeySend { session, scan, edge } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            if eng.yield_local_ms > 0 && local_input_age_ms() < eng.yield_local_ms {
+                return err_response_json(call.id.value, "denied")
+            }
+            let is_down = edge == .Down
+            if is_restricted_combo(eng.input, scan.to_u32(), is_down) {
+                audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "deny", "key.send", "restricted_combo")
+                return err_response_json(call.id.value, "denied")
+            }
+            if eng.synthetic_mode {
+                let idx = (scan & 0xFF).to_u64()
+                eng.input.held_scans[idx] = if is_down { 1 } else { 0 }
+                return ok_response_json(call.id.value, "{}")
+            }
+            let err = send_scoped_key(mut eng.input, scan.to_u32(), is_down)
+            if !err.is_empty() { return err_response_json(call.id.value, err) }
+            audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "key.send", "ok")
+            return ok_response_json(call.id.value, "{}")
+        }
+        .ClipboardOffer { session, artifact, direction } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            return offer_response(mut eng, call.id.value, method, artifact, direction)
+        }
+        .FileOffer { session, artifact, direction } => {
+            if !session_matches(eng.session, session) { return err_response_json(call.id.value, "closed") }
+            return offer_response(mut eng, call.id.value, method, artifact, direction)
+        }
+    }
+}
+
+priv fn offer_response(mut eng: HostEngine, id: str, method: str, artifact: Token, direction: Direction) -> str needs { std.sys.Fs } {
+    let direction_name = match direction { .Send => "send", .Receive => "receive" }
+    if !is_safe_transfer_name(artifact.value) {
+        return err_response_json(id, "invalid_request")
+    }
+    eng.offer_seq += 1
+    let oid = "offer_${eng.session.serial}_${eng.offer_seq}"
+    // Pending separate direction-specific local acceptance (never auto-executes or writes path!)
+    audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "offer_pending", method, direction_name)
+    return ok_response_json(id, "{\"offer\":\"$oid\",\"pendingConsent\":true,\"direction\":\"${direction_name}\"}")
+}
+
+// Parse a wrapped control call {"method":"...","params":{...}} and dispatch via HostEngine.
+pub fn engine_dispatch_envelope(mut eng: HostEngine, line: [u8]) -> str needs { WinDll, WinShim, std.sys.Fs } {
+    if line.len() == 0 || line.len() > MAX_CONTROL_LINE_BYTES {
+        return err_response_json("", "invalid_request")
+    }
+    let received_ns = std.perf.now_ns()
+    let cur = std.json.Cursor.new(line)
+    let mf = cur.field("method") catch { std.json.Bad { .. } => return err_response_json("", "invalid_request") }
+    let method = mf.as_str() catch { std.json.Bad { .. } => return err_response_json("", "invalid_request") }
+    let pf = cur.field("params") catch { std.json.Bad { .. } => return err_response_json("", "invalid_request") }
+    let p_start = pf.offset()
+    // Extract exact slice of params JSON object by balancing braces
+    let p_end = find_json_obj_end(line, p_start)
+    if p_end <= p_start { return err_response_json("", "invalid_request") }
+    engine_dispatch(mut eng, method, line[p_start..p_end], received_ns)
+}
+
+pub fn find_json_obj_end(src: [u8], start: u64) -> u64 {
+    if start >= src.len() || src[start] != 123 { return 0 } // '{'
+    let depth: i64 = 0
+    let in_str = false
+    let esc = false
+    for i in start..src.len() {
+        let c = src[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92 { esc = true }
+            else if c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            else if c == 123 { depth += 1 }
+            else if c == 125 {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+        }
+    }
+    0
+}
+
+test "only mesh traffic is exempt and attended visibility is checked every frame" {
+    assert visible_for(.MeshOnly, true, { _ => true })
+    assert !visible_for(.MeshOnly, false, { _ => false })
+    assert !visible_for(.Attended { handle: 0 }, true, { _ => false })
+    assert visible_for(.Attended { handle: 12 }, false, { h => h != 12 })
+    assert !visible_for(.Attended { handle: 12 }, false, { _ => true })
+}
+
+test "failed banner denies session.open and CUA before local auto-open" {
+    provide { std.sys.MemFs } {
+        provide { WinDll } {
+            provide { WinShim } {
+                let eng = host_engine_new("demo", "fp", "tester", "/audit", true)
+                eng.banner = .Attended { handle: 0 }
+                eng.fg_lease_window = "shared"
+                session_grant_scopes(mut eng.session, ["connect", "view"])
+                let params = r#"{"version":"1","id":"a1","ttlMs":5000,"args":{"device":"demo"}}"#
+                assert engine_dispatch(mut eng, "session.open", params, std.perf.now_ns()) == err_response_json("a1", "denied")
+                assert eng.session.revoked && !eng.session.active && eng.fg_lease_window.is_empty()
+                assert (std.sys.Fs.read_text("/audit") ?? "").contains("host_banner_unavailable")
+                let cua = host_engine_new("demo", "fp", "tester", "", true)
+                cua.banner = .Attended { handle: 0 }
+                session_grant_scopes(mut cua.session, ["connect"])
+                assert cua_check_banner_and_session(mut cua, "") == "denied"
+                assert cua.session.revoked && !cua.session.active
+            }
+        }
+    }
+}

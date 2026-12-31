@@ -1,0 +1,120 @@
+// Haemo Remote — Pure-Blood One-Click Owner Enrollment Launcher for Raider (24h Scoped Mesh Test)
+// - Strictly locates Raider's ALREADY-DEPLOYED signed 0.1.0-alpha.9 binary (haemo-seq-8.exe)
+// - Verifies its exact FIPS BCrypt SHA-256 before launching (refuses unverified binaries!)
+// - Opens ONLY the visible owner consent dialog (`mesh-enroll --gui`) for an innocuous synthetic test app
+// - NEVER creates mesh_policy.json, NEVER auto-approves, NEVER elevates, NEVER widens live grants!
+
+namespace haemo_enroll_raider;
+
+pub const EXPECTED_ALPHA9_SHA256: str = "1c7beb3b4fc9be443d511cf151da558afeff175881fd88ad22d1ee4dd4830f3d"
+pub const ZEROREQUIEM_SPKI_PIN: str = "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc"
+
+extern service WinApi {
+    fn bcrypt_open_alg(mut out_h: u64, @ptr alg_id: [u16], impl_ptr: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    fn bcrypt_close_alg(h: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+    fn bcrypt_create_hash(alg: u64, mut out_h: u64, obj: u64, obj_len: u32, sec: u64, sec_len: u32, flags: u32) -> i32 = "BCryptCreateHash";
+    fn bcrypt_destroy_hash(h: u64) -> i32 = "BCryptDestroyHash";
+    fn bcrypt_hash_data(h: u64, @ptr data: [u8], len: u32, flags: u32) -> i32 = "BCryptHashData";
+    fn bcrypt_finish_hash(h: u64, @ptr mut out: [u8], len: u32, flags: u32) -> i32 = "BCryptFinishHash";
+    fn message_box_w(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], kind: u32) -> i32 = "MessageBoxW";
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push_byte(digits[(b >> 4) & 15])
+        out.push_byte(digits[b & 15])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn sha256_file_hex(path: str) -> str needs { std.sys.Fs, WinApi } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    if data.is_empty() { return "" }
+    let alg: u64 = 0
+    if WinApi.bcrypt_open_alg(mut alg, std.sys.utf8_to_utf16_nul("SHA256"), 0, 0) < 0 { return "" }
+    let h: u64 = 0
+    if WinApi.bcrypt_create_hash(alg, mut h, 0, 0, 0, 0, 0) < 0 {
+        let _ = WinApi.bcrypt_close_alg(alg, 0)
+        return ""
+    }
+    let st = WinApi.bcrypt_hash_data(h, data, data.len().to_u32(), 0)
+    let out = Vec.with_capacity<u8>(32)
+    for _ in 0..32 { out.push(0) }
+    if st >= 0 { st = WinApi.bcrypt_finish_hash(h, mut out, 32, 0) }
+    let _ = WinApi.bcrypt_destroy_hash(h)
+    let _ = WinApi.bcrypt_close_alg(alg, 0)
+    if st < 0 { return "" }
+    hex_encode(out)
+}
+
+priv fn show_err(msg: str) needs { WinApi } {
+    let _ = WinApi.message_box_w(0, std.sys.utf8_to_utf16_nul(msg), std.sys.utf8_to_utf16_nul("Haemo Raider Enrollment Launcher"), 0x10)
+}
+
+priv fn find_verified_alpha9() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinApi } {
+    let candidates = Vec.new<str>()
+    let self_p = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    if !self_p.is_empty() {
+        let norm = self_p.replace("\\", "/")
+        let par = std.path.parent(norm) ?? ""
+        if !par.is_empty() {
+            let par_w = par.replace("/", "\\")
+            candidates.push("$par_w\\runner-state\\releases\\haemo-seq-8.exe")
+            candidates.push("$par_w\\haemo-seq-8.exe")
+            candidates.push("$par_w\\haemo.exe")
+        }
+    }
+    let home = std.sys.Env.var("USERPROFILE") ?? ""
+    if !home.is_empty() {
+        candidates.push("$home\\Downloads\\runner-state\\releases\\haemo-seq-8.exe")
+        candidates.push("$home\\Desktop\\runner-state\\releases\\haemo-seq-8.exe")
+    }
+    candidates.push("C:\\HaemoTest\\runner-state\\releases\\haemo-seq-8.exe")
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if !local.is_empty() {
+        candidates.push("$local\\HaemoRemote\\bin\\haemo.exe")
+        candidates.push("$local\\HaemoRunner\\releases\\haemo-seq-8.exe")
+    }
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ex { continue }
+        if sha256_file_hex(p) == EXPECTED_ALPHA9_SHA256 {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { WinApi } {
+            let .Some(bin_path) = find_verified_alpha9() else {
+                show_err("Could not locate SHA-256-verified Haemo 0.1.0-alpha.9 (haemo-seq-8.exe).\n\nExpected SHA-256:\n1c7beb3b4fc9be443d511cf151da558a...\n\nPlace this launcher next to your haemo-runner folder and double-click again.")
+                return 1
+            }
+            let cmd = std.sys.command(bin_path)
+            cmd.args = [
+                "mesh-enroll",
+                "--gui",
+                "--machine", "raider",
+                "--lead-actor", "zerorequiem",
+                "--lead-fp", ZEROREQUIEM_SPKI_PIN,
+                "--fs-root", "C:\\HaemoMeshTest",
+                "--cua-window", "window:Haemo Synthetic Target",
+                "--ttl-hours", "24",
+                "--max-depth", "2"
+            ]
+            let r = try std.sys.Process.run_status(cmd)
+            if r is .Ok(out) && out.status == .Code(0) { 0 } else { 1 }
+        }
+    }
+}
+
+test "pinned alpha.9 hash and ZeroRequiem SPKI length are valid 64-hex" {
+    assert(EXPECTED_ALPHA9_SHA256.len() == 64)
+    assert(ZEROREQUIEM_SPKI_PIN.len() == 64)
+}

@@ -6,3 +6,8 @@ dist/
 .env*
 *.pfx
 *.key
+.blood/
+native/.blood/
+*.exe
+*.pdb
+*.obj

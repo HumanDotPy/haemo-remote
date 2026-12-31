@@ -1,0 +1,35 @@
+Package {
+    toolchain: "0.0.26"
+    name: "haemosetup"
+    version: "0.2.0-alpha.4"
+    entry: "haemosetup.main"
+    windows: Windows {
+        icon: "assets/haemo.ico"
+        product: "Haemo Remote Installer"
+        description: "Generic Standalone Windows Installer for Haemo Remote"
+        company: "HumanDotPy"
+    }
+    caps: [.Env, .Fs, .Process, .Stdio, .Clock, .Random]
+    ffi: Ffi {
+        symbols: [
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCloseAlgorithmProvider",
+            "BCryptHash",
+            "BCryptImportKeyPair",
+            "BCryptVerifySignature",
+            "BCryptDestroyKey",
+            "MessageBoxW",
+            "MoveFileExW",
+            "DeleteFileW",
+            "GetTickCount",
+            "RegCreateKeyExW",
+            "RegSetValueExW",
+            "RegDeleteTreeW",
+            "RegCloseKey"
+        ]
+        windows: Link {
+            libs: ["bcrypt", "user32", "advapi32", "kernel32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

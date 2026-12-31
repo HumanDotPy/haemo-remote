@@ -1,0 +1,102 @@
+namespace haemo;
+
+// One route per authenticated connection. The socket handle never goes on the wire.
+@derive(std.Json)
+pub struct RouteView {
+    pub service: str
+    pub actors: Vec<str>
+}
+
+pub struct LiveRoute {
+    pub socket: u64
+    pub fp: str
+    pub root: str
+    pub generation: u64
+    pub until: u64
+    pub view: RouteView
+}
+
+pub struct Topology {
+    pub leases: u64
+    pub cpu: u64
+    pub ram: u64
+    pub disk: u64
+    pub routes: Option<Vec<RouteView>>
+}
+
+pub fn forget_route(mut rt: MeshRuntime, socket: u64) {
+    for i in 0..rt.routes.len() {
+        if rt.routes[i].socket == socket {
+            let _ = rt.routes.remove(i) catch { NotFound => return }
+            return
+        }
+    }
+}
+
+pub fn desktop_route(mut rt: MeshRuntime, socket: u64, fp: str, session: SessionState, service: str) {
+    forget_route(mut rt, socket)
+    if session.active && !session.revoked {
+        rt.routes.push(LiveRoute {
+            socket, fp: fp.clone(), root: "", generation: 0, until: std.u64.MAX,
+            view: RouteView { service: service.clone(), actors: [] }
+        })
+    }
+}
+
+// Called only after the complete chain has passed mesh authorization.
+pub fn mesh_route(mut rt: MeshRuntime, socket: u64, req: MeshRequest, policy: OwnerPolicy) {
+    forget_route(mut rt, socket)
+    let actors = Vec.new<str>()
+    let until: u64 = 0
+    for grant in policy.root_grants {
+        if grant.grant_id == req.root_grant_id {
+            until = grant.expires_unix_s
+            actors.push(grant.subject_actor.clone())
+            break
+        }
+    }
+    for link in req.chain {
+        if link.expires_unix_s < until { until = link.expires_unix_s }
+        actors.push(link.subject_actor.clone())
+    }
+    rt.routes.push(LiveRoute {
+        socket, fp: req.presenter_fp.clone(), root: req.root_grant_id.clone(),
+        generation: policy.policy_generation, until,
+        view: RouteView { service: req.service.clone(), actors: move actors }
+    })
+}
+
+pub fn visible_routes(rt: MeshRuntime, socket: u64, fp: str, root: str, generation: u64, now: u64) -> Vec<RouteView> {
+    let out = Vec.new<RouteView>()
+    for route in rt.routes {
+        if route.socket == socket || route.until <= now { continue }
+        if route.root.is_empty() {
+            if route.fp != fp { continue }
+        } else if route.root != root || route.generation != generation { continue }
+        out.push(route.view.clone())
+    }
+    out
+}
+
+priv fn read_routes(dc: std.json.Cursor) -> Option<Vec<RouteView>> {
+    let .Some(field) = (dc.get_field("sessions") catch { std.json.Bad { .. } => .None }) else { return .None }
+    let raw = field.raw() catch { std.json.Bad { .. } => return .None }
+    if raw.len() > 32768 { return .None }
+    let txt = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .None }
+    let rows = std.json.decode<Vec<RouteView>>(txt) catch { std.json.Bad { .. } => return .None }
+    if rows.len() > 16 { return .None }
+    for row in rows {
+        if row.actors.len() > 5 || row.service.len() > 32 { return .None }
+    }
+    .Some(move rows)
+}
+
+pub fn read_topology(dc: std.json.Cursor) -> Option<Topology> {
+    let .Some(res) = (dc.get_field("reserved") catch { std.json.Bad { .. } => .None }) else { return .None }
+    let leases = p_u64(dc, "activeLeases", std.u64.MAX)
+    let cpu = p_u64(res, "cpu", std.u64.MAX)
+    let ram = p_u64(res, "ramMiB", std.u64.MAX)
+    let disk = p_u64(res, "diskMiB", std.u64.MAX)
+    if leases == std.u64.MAX || cpu == std.u64.MAX || ram == std.u64.MAX || disk == std.u64.MAX { return .None }
+    .Some(Topology { leases, cpu, ram, disk, routes: read_routes(dc) })
+}

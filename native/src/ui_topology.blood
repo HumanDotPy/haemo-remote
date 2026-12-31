@@ -1,0 +1,178 @@
+namespace haemo;
+
+priv fn vein(mut v: ui.View<UiMsg>, key: str, ink: ui.Color, last: bool, origin: bool) {
+    v.canvas(key, ui.Size { w: 100.0, h: 52.0 }, { mut c, _ =>
+        let line = ui.canvas.StrokeStyle { width: 1.6, ink }
+        let root = ui.canvas.Pt { x: 18.0, y: 26.0 }
+        let tip = ui.canvas.Pt { x: 86.0, y: 26.0 }
+        if !origin { c.line(ui.canvas.Pt { x: 18.0, y: 0.0 }, root, line) }
+        if !last { c.line(root, ui.canvas.Pt { x: 18.0, y: 52.0 }, line) }
+        c.line(root, tip, line)
+        let point = if origin { root } else { tip }
+        c.ring(point, 10.0, 0.0, 6.283, 1.0, ui.canvas.StrokeStyle { width: 8.0, ink: ink.with_alpha(0.13) })
+        c.ring(point, 7.0, 0.0, 6.283, 1.0, line)
+        c.ring(point, 2.0, 0.0, 6.283, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink })
+    })
+}
+
+pub fn draw_topology(s: UiAppState, mut v: ui.View<UiMsg>) {
+    let t = if s.dark_theme { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let cyan = ui.Color.from_rgb(if s.dark_theme { 0x38BDF8 } else { 0x0369A1 }, 1.0)
+    let fg = ui.Color.from_rgb(if s.dark_theme { 0xF8FAFC } else { 0x0F172A }, 1.0)
+    let muted = ui.Color.from_rgb(if s.dark_theme { 0x94A3B8 } else { 0x475569 }, 1.0)
+    let border = ui.Color.from_rgb(if s.dark_theme { 0x243045 } else { 0xCBD5E1 }, 1.0)
+    let card = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if s.dark_theme { 0x131926 } else { 0xFFFFFF }, 1.0)),
+        pad: ui.Insets.all(16.0), radius: 12.0, border_w: 1.0, border: .Some(border)
+    })
+    let title = v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let label = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let metric = v.style(ui.Style { color: .Some(cyan), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let peers = s.book.peers
+    let chosen: u64 = 0
+    for i in 0..peers.len() {
+        if peers[i].name == s.selected_node { chosen = i }
+    }
+    if !s.preview {
+        v.col("map", ui.Box { style: card, w: .Fill }) { mut v =>
+            v.row("root", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                vein(mut v, "source", cyan, peers.is_empty(), true)
+                v.text("local", s.local_device.clone(), title)
+                ui.kit.badge(mut v, "here", "LOCAL", .Link, t)
+                v.spacer("gap", .Fill, .Hug)
+                if !peers.is_empty() {
+                    ui.kit.button(mut v, "auto", if s.watch { "Pause refresh" } else { "Live refresh  ·  5s" },
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ToggleWatch)
+                }
+            }
+            if peers.is_empty() {
+                v.text("empty", "Save a computer in Fleet & Connect to see it here.", label)
+            }
+            for i in 0..peers.len() {
+                let p = peers[i]
+                let entry = s.peer_telemetry.lookup(p.name)
+                let sampled = if entry is .Some(e) { e.ok } else { false }
+                v.row("peer_$i", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    vein(mut v, "edge_$i", if sampled { cyan } else { muted }, i + 1 == peers.len(), false)
+                    v.on_click(UiMsg.InspectNode { name: p.name.clone() })
+                    ui.kit.button(mut v, "pick_$i", p.name.clone(),
+                        ui.kit.ButtonStyle { kind: if chosen == i { .Secondary } else { .Ghost } }, t,
+                        UiMsg.InspectNode { name: p.name.clone() })
+                    if s.pending.contains(p.name) {
+                        ui.kit.badge(mut v, "busy_$i", "PROBING", .Link, t)
+                    } else if entry is .Some(e) {
+                        if e.ok {
+                            v.text("link_$i", "mTLS 1.3   /   ${e.sample.rtt} ms", metric)
+                        } else { ui.kit.badge(mut v, "fail_$i", "FAILED", .Warn, t) }
+                    } else { v.text("idle_$i", "Unsampled", label) }
+                    v.spacer("space_$i", .Fill, .Hug)
+                    ui.kit.button(mut v, "check_$i", "Probe", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ProbePeer { idx: i })
+                }
+            }
+        }
+    }
+    if peers.is_empty() { return }
+    let p = peers[chosen]
+    v.col("inspect", ui.Box { style: card, w: .Fill, gap: 14.0 }) { mut v =>
+        v.row("who", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            v.text("node", p.name.clone(), title)
+            v.text("fp", "SPKI  ${short_fp_str(p.pin)}", label)
+            v.spacer("gap", .Fill, .Hug)
+            ui.kit.button(mut v, "preview", if s.preview { "Back to capacity" } else { "Window preview" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.Preview)
+            ui.kit.button(mut v, "viewer", "Open viewer", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.QuickConnectPeer { idx: chosen })
+        }
+        if s.preview {
+            v.row("target", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.col("input", ui.Box { w: .Fill }) { mut v =>
+                    ui.kit.field(mut v, "window", "Granted window title", s.sight_target, t) { move ch => UiMsg.SightChanged { ch } }
+                }
+                ui.kit.button(mut v, "observe", if s.sight_ticket == 0 { "Capture window" } else { "Requesting…" },
+                    ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.ObserveWindow { idx: chosen })
+            }
+            v.text("hint", "Read-only snapshot of the granted window and its accessibility tree.", label)
+            if s.sight_w > 0 && !s.sight_image.is_none() {
+                v.row("hud", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                    ui.kit.button(mut v, "overlay", if s.overlay { "Hide Agent Sight" } else { "Show Agent Sight" },
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ToggleSight)
+                    v.text("resolution", "${s.sight_w} × ${s.sight_h}   /   ${s.sight_boxes.len()} controls", metric)
+                }
+                sight_view(s, mut v)
+            }
+        } else if s.peer_telemetry.lookup(p.name) is .Some(e) {
+            v.text("status", e.summary.clone(), label)
+            if e.ok {
+                let pt = e.sample
+                v.row("stats", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                    for k in 0..3 {
+                        v.col("stat_$k", ui.Box { gap: 6.0, w: .Hug }) { mut v =>
+                            let name = if k == 0 { "Free CPU slots" } else if k == 1 { "Available RAM" } else { "Round trip" }
+                            let value = if k == 0 { "${pt.slots} / ${pt.cores}" } else if k == 1 { "${pt.ram / 1024} / ${pt.total / 1024} GiB" } else { "${pt.rtt} ms" }
+                            v.text("name_$k", name, label)
+                            v.text("value_$k", value, metric)
+                            fleet_plot(mut v, "chart_$k", e, k, cyan, border)
+                        }
+                    }
+                }
+                if e.topology is .Some(info) {
+                    v.text("leases", "Resource leases   /   ${info.leases} active", title)
+                    v.text("reserved", "Reserved   ${info.cpu} CPU   ·   ${info.ram} MiB RAM   ·   ${info.disk} MiB disk", metric)
+                    if info.routes is .Some(routes) {
+                        v.text("routes", "Sessions at last sample   /   ${routes.len()}", title)
+                        for j in 0..routes.len() {
+                            let route = routes[j]
+                            v.row("route_$j", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                ui.kit.badge(mut v, "svc", route.service.clone(), .Link, t)
+                                if route.actors.is_empty() { v.text("direct", "Direct session", label) }
+                                for hop in 0..route.actors.len() {
+                                    if hop > 0 { v.text("next_$hop", "→", metric) }
+                                    v.text("actor_$hop", route.actors[hop].clone(), label)
+                                }
+                            }
+                        }
+                    } else { v.text("unknown", "Sessions and delegation chains weren’t reported by this host.", label) }
+                } else { v.text("legacy", "Lease and session data unavailable.", label) }
+            }
+        } else { v.text("hint", "Probe this peer to inspect capacity, sessions and leases.", label) }
+    }
+}
+
+pub fn clear_sight(mut s: UiAppState) {
+    s.preview = false
+    s.sight_ticket = 0
+    s.sight_boxes = []
+    s.sight_w = 0
+    s.sight_h = 0
+}
+
+priv fn sight_view(s: UiAppState, mut v: ui.View<UiMsg>) {
+    let sx = 560.0 / s.sight_w.to_f32()
+    let sy = 340.0 / s.sight_h.to_f32()
+    let fit = if sx < sy { sx } else { sy }
+    let scale = if fit > 1.0 { 1.0 } else { fit }
+    let size = ui.Size { w: s.sight_w.to_f32() * scale, h: s.sight_h.to_f32() * scale }
+    v.stack("embedded", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        v.image("preview_image", size, s.sight_image)
+        if s.overlay {
+            v.canvas("sight", size, { mut c, _ =>
+                for box in s.sight_boxes {
+                    let x = box.left.to_f32() * scale
+                    let y = box.top.to_f32() * scale
+                    let r = box.right.to_f32() * scale
+                    let b = box.bottom.to_f32() * scale
+                    let pen = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.from_rgb(if box.focused { 0x10B981 } else { 0x38BDF8 }, 1.0) }
+                    let dx = if r - x < 16.0 { (r - x) * 0.4 } else { 7.0 }
+                    let dy = if b - y < 16.0 { (b - y) * 0.4 } else { 7.0 }
+                    for corner in 0..4 {
+                        let left = corner % 2 == 0
+                        let top = corner < 2
+                        let px = if left { x } else { r }
+                        let py = if top { y } else { b }
+                        let origin = ui.canvas.Pt { x: px, y: py }
+                        c.line(origin, ui.canvas.Pt { x: if left { px + dx } else { px - dx }, y: py }, pen)
+                        c.line(origin, ui.canvas.Pt { x: px, y: if top { py + dy } else { py - dy } }, pen)
+                    }
+                }
+            })
+        }
+    }
+}

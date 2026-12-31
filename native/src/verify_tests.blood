@@ -1,0 +1,133 @@
+// Haemo Remote — Exhaustive Finite State-Space Security Model Check (Pure Blood)
+// Explores every reachable state of Haemo's v1 session/consent/scope/dedup/TTL/revocation state machine
+// via BFS and asserts 6 mandatory security invariants at every state and transition.
+
+namespace haemo;
+
+@derive(Copy, Eq)
+priv struct SecState {
+    pub phase: u8         // 0=unopened, 1=active, 2=closed, 3=revoked
+    pub grant: u8         // 0=none, 1=view_only (connect,view), 2=full (connect,view,input,semantic,clipboard,file)
+    pub banner_ok: bool   // visible host status UI alive
+    pub rev_current: bool // monitor/tree revision matches current topology
+    pub id_seen: bool     // request ID already seen in session
+    pub ttl_ok: bool      // monotonic elapsed < ttlMs
+    pub privileged_ops_ok: u8 // bitmask of operations ever allowed in this trace
+}
+
+priv fn pack_state(s: SecState) -> u32 {
+    let b0 = s.phase.to_u32()
+    let b1 = s.grant.to_u32() << 2
+    let b2: u32 = if s.banner_ok { 16 } else { 0 }
+    let b3: u32 = if s.rev_current { 32 } else { 0 }
+    let b4: u32 = if s.id_seen { 64 } else { 0 }
+    let b5: u32 = if s.ttl_ok { 128 } else { 0 }
+    let b6 = s.privileged_ops_ok.to_u32() << 8
+    b0 | b1 | b2 | b3 | b4 | b5 | b6
+}
+
+// Actions:
+// 0=open, 1=close, 2=revoke, 3=lose_banner, 4=view_call, 5=input_call, 6=semantic_call, 7=transfer_call, 8=expire_ttl, 9=stale_rev
+priv fn step_model(s: SecState, act: u8) -> (SecState, bool) {
+    let next = s
+    if act == 2 {
+        next.phase = 3
+        next.grant = 0
+        return (next, true)
+    }
+    if act == 3 {
+        next.banner_ok = false
+        if next.phase == 1 { next.phase = 3; next.grant = 0 }
+        return (next, true)
+    }
+    if act == 8 { next.ttl_ok = false; return (next, true) }
+    if act == 9 { next.rev_current = false; return (next, true) }
+
+    // Every protocol method enforces: not revoked, banner alive, TTL valid, not duplicate ID
+    if s.phase == 3 || !s.banner_ok || !s.ttl_ok || s.id_seen {
+        return (next, false)
+    }
+    if act == 0 {
+        if s.phase != 0 || s.grant == 0 { return (next, false) }
+        next.phase = 1
+        next.id_seen = true
+        return (next, true)
+    }
+    if s.phase != 1 { return (next, false) }
+    if act == 1 {
+        next.phase = 2
+        next.id_seen = true
+        return (next, true)
+    }
+    if act == 4 { // view (requires grant >= 1 and fresh revision)
+        if s.grant < 1 || !s.rev_current { return (next, false) }
+        next.id_seen = true
+        next.privileged_ops_ok = next.privileged_ops_ok | 1
+        return (next, true)
+    }
+    if act == 5 || act == 6 || act == 7 { // input / semantic / transfer (requires grant == 2 and fresh revision for input/semantic)
+        if s.grant < 2 { return (next, false) }
+        if (act == 5 || act == 6) && !s.rev_current { return (next, false) }
+        next.id_seen = true
+        next.privileged_ops_ok = next.privileged_ops_ok | 2
+        return (next, true)
+    }
+    (next, false)
+}
+
+test "exhaustive BFS model check: session consent, scope isolation, revocation, dedup, TTL and revision invariants" {
+    let visited = Set.new<u32>()
+    let queue = Vec.new<SecState>()
+    // Seed all initial grant profiles (none, view-only attended default, full enrolled)
+    for g in 0..3 {
+        let s0 = SecState {
+            phase: 0, grant: g.to_u8(), banner_ok: true, rev_current: true,
+            id_seen: false, ttl_ok: true, privileged_ops_ok: 0
+        }
+        let k = pack_state(s0)
+        if visited.insert(k) { queue.push(s0) }
+    }
+
+    let head: u64 = 0
+    let transitions: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+
+        // State invariants:
+        // Inv 1: Revoked state must hold ZERO grants
+        assert(!(cur.phase == 3 && cur.grant != 0))
+        // Inv 2: View-only (grant==1) or no-grant (grant==0) traces NEVER execute input/semantic/transfer (bit 2)
+        if cur.grant < 2 && cur.phase != 3 {
+            assert((cur.privileged_ops_ok & 2) == 0)
+        }
+        // Inv 3: Unopened sessions NEVER have executed any privileged op
+        if cur.phase == 0 {
+            assert(cur.privileged_ops_ok == 0)
+        }
+
+        for a in 0..10 {
+            let act = a.to_u8()
+            let (nxt, allowed) = step_model(cur, act)
+            transitions += 1
+            // Transition invariants:
+            // Inv 4: Duplicate ID, expired TTL, lost banner, or revoked session NEVER allows any RPC call
+            if act == 0 || act == 1 || act == 4 || act == 5 || act == 6 || act == 7 {
+                if cur.phase == 3 || !cur.banner_ok || !cur.ttl_ok || cur.id_seen {
+                    assert(!allowed)
+                }
+            }
+            // Inv 5: Stale revision NEVER allows view/input/semantic
+            if (act == 4 || act == 5 || act == 6) && !cur.rev_current {
+                assert(!allowed)
+            }
+            // Inv 6: Closed/unopened session NEVER allows view/input/semantic/transfer
+            if (act == 4 || act == 5 || act == 6 || act == 7) && cur.phase != 1 {
+                assert(!allowed)
+            }
+            let nk = pack_state(nxt)
+            if visited.insert(nk) { queue.push(nxt) }
+        }
+    }
+    assert(visited.len() > 20 && transitions > 200)
+}

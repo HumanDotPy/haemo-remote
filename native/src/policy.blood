@@ -1,0 +1,283 @@
+// Haemo Remote — Pure Blood Trust, Consent, Scope, Session, Dedup, Artifact & Audit Engine
+// - User-owned enrolled machines: explicit revocable peer-fingerprint trust with target/scope/deadline binding.
+// - Other peers: mandatory per-session local attended consent defaulting to view-only.
+// - Instant revocation: invalidates active session, clears resume state, deletes ephemeral artifacts, logs audit event.
+// - Monotonic TTL check on receipt and dispatch; strict per-session request-ID dedup (never replays input).
+// - Scoped immutable artifacts with SHA-256 verification, byte cap, expiry, and path-traversal rejection.
+// - Restricted local audit log: NEVER logs pixels, file paths, clipboard text, keystrokes, or secrets.
+
+namespace haemo;
+
+pub const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_DEDUP_IDS_PER_SESSION: u64 = 8192
+
+@derive(std.Json)
+pub struct EnrolledPeer {
+    pub peer_fp: str
+    pub actor: str
+    pub scopes: Vec<str>
+    pub targets: Vec<str>
+    pub expires_unix_s: u64
+    pub revoked: bool
+}
+
+@derive(std.Json)
+pub struct TrustStore {
+    pub peers: Vec<EnrolledPeer>
+}
+
+pub fn trust_store_empty() -> TrustStore {
+    TrustStore { peers: [] }
+}
+
+pub fn trust_store_load(path: str) -> TrustStore needs { std.sys.Fs } {
+    if path.is_empty() { return trust_store_empty() }
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return trust_store_empty() }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return trust_store_empty(),
+        std.Malformed { .. } => return trust_store_empty()
+    }
+    std.json.decode<TrustStore>(txt) catch { std.json.Bad { .. } => trust_store_empty() }
+}
+
+pub fn trust_store_save(path: str, store: TrustStore) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let txt = std.json.encode(store)
+    let _ = try std.sys.write_text(path, txt)
+    true
+}
+
+pub fn trust_enroll(mut store: TrustStore, peer_fp: str, actor: str, scopes: Vec<str>, targets: Vec<str>, expires_unix_s: u64) {
+    // Replace any existing entry for this peer_fp
+    let next = Vec.new<EnrolledPeer>()
+    for i in 0..store.peers.len() {
+        if store.peers[i].peer_fp != peer_fp {
+            next.push(EnrolledPeer {
+                peer_fp: store.peers[i].peer_fp.clone(),
+                actor: store.peers[i].actor.clone(),
+                scopes: store.peers[i].scopes.clone(),
+                targets: store.peers[i].targets.clone(),
+                expires_unix_s: store.peers[i].expires_unix_s,
+                revoked: store.peers[i].revoked
+            })
+        }
+    }
+    next.push(EnrolledPeer {
+        peer_fp: peer_fp.clone(), actor: actor.clone(), scopes: scopes.clone(),
+        targets: targets.clone(), expires_unix_s, revoked: false
+    })
+    store.peers = next
+}
+
+pub fn trust_revoke_peer(mut store: TrustStore, peer_fp: str) -> bool {
+    let found = false
+    for i in 0..store.peers.len() {
+        if store.peers[i].peer_fp == peer_fp {
+            store.peers[i].revoked = true
+            found = true
+        }
+    }
+    found
+}
+
+pub fn trust_lookup_active(store: TrustStore, peer_fp: str, now_unix_s: u64) -> Option<EnrolledPeer> {
+    for i in 0..store.peers.len() {
+        let p = store.peers[i]
+        if p.peer_fp == peer_fp && !p.revoked && (p.expires_unix_s == 0 || now_unix_s < p.expires_unix_s) {
+            return .Some(EnrolledPeer {
+                peer_fp: p.peer_fp.clone(),
+                actor: p.actor.clone(),
+                scopes: p.scopes.clone(),
+                targets: p.targets.clone(),
+                expires_unix_s: p.expires_unix_s,
+                revoked: false
+            })
+        }
+    }
+    .None
+}
+
+// Scoped immutable artifact blob (screenshot PNG, clipboard payload, staged file blob)
+pub struct ScopedArtifact {
+    pub id: str
+    pub session_id: str
+    pub mime: str
+    pub sha256: str
+    pub bytes: Vec<u8>
+    pub created_ns: u64
+    pub expires_ns: u64
+    pub kind: str // "capture", "clipboard", "file"
+    pub direction: str
+    pub consented: bool
+}
+
+// Reject any remote path traversal, absolute paths, drive letters, NUL bytes, or symlinks
+pub fn is_safe_transfer_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > 128 { return false }
+    if name.contains("..") || name.contains("/") || name.contains("\\") || name.contains(":") {
+        return false
+    }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+// Session state bound to authenticated peer fingerprint, actor, granted scopes, targets, and monotonic clock
+pub struct SessionState {
+    pub active: bool
+    pub revoked: bool
+    pub session_id: str
+    pub peer_fp: str
+    pub actor: str
+    pub device_name: str
+    pub scopes: Set<str>
+    pub allowed_windows: Set<str>
+    pub seen_ids: Set<str>
+    pub cancelled_ids: Set<str>
+    pub serial: u64
+    pub started_ns: u64
+    pub expires_ns: u64
+    pub artifacts: Vec<ScopedArtifact>
+    pub audit_log_path: str
+}
+
+pub fn session_state_new(device_name: str, peer_fp: str, actor: str, audit_log_path: str) -> SessionState {
+    SessionState {
+        active: false,
+        revoked: false,
+        session_id: "",
+        peer_fp: peer_fp.clone(),
+        actor: actor.clone(),
+        device_name: device_name.clone(),
+        scopes: Set.new<str>(),
+        allowed_windows: Set.new<str>(),
+        seen_ids: Set.new<str>(),
+        cancelled_ids: Set.new<str>(),
+        serial: 0,
+        started_ns: 0,
+        expires_ns: 0,
+        artifacts: [],
+        audit_log_path: audit_log_path.clone()
+    }
+}
+
+pub fn session_grant_scopes(mut st: SessionState, scopes: [str]) {
+    for i in 0..scopes.len() {
+        let _ = st.scopes.insert(scopes[i].clone())
+    }
+}
+
+pub fn session_allow_window(mut st: SessionState, win_id: str) {
+    let _ = st.allowed_windows.insert(win_id.clone())
+}
+
+pub fn session_revoke_window(mut st: SessionState, win_id: str) {
+    let _ = st.allowed_windows.remove(win_id)
+}
+
+pub fn session_has_scope(st: SessionState, scope: str) -> bool {
+    !st.revoked && st.scopes.contains(scope)
+}
+
+// Immediate revocation: closes session, invalidates resume, wipes artifacts, logs event
+pub fn session_revoke(mut st: SessionState, reason: str) needs { std.sys.Fs } {
+    st.revoked = true
+    st.active = false
+    st.session_id = ""
+    st.scopes.clear()
+    st.artifacts.clear()
+    audit_record(st.audit_log_path, st.peer_fp, st.actor, "revoke", "session", reason)
+}
+
+// Check TTL (monotonic) and per-session request-ID deduplication
+priv fn session_check_and_record_call(mut st: SessionState, call: ValidatedCall, received_ns: u64, now_ns: u64) -> str {
+    if st.revoked { return "denied" }
+    if !st.scopes.contains(call.scope) { return "denied" }
+    if st.cancelled_ids.contains(call.id.value) { return "cancelled" }
+
+    // Monotonic TTL enforcement: elapsed >= ttlMs -> expired
+    let elapsed_ms = if now_ns >= received_ns { (now_ns - received_ns) / 1000000 } else { 0 }
+    if elapsed_ms.to_i64() >= call.ttl_ms { return "expired" }
+
+    // Rotate session before evicting deduplication state
+    if st.seen_ids.len() >= MAX_DEDUP_IDS_PER_SESSION {
+        st.active = false
+        return "closed"
+    }
+    if !st.seen_ids.insert(call.id.value.clone()) {
+        return "duplicate"
+    }
+    ""
+}
+
+pub fn session_store_artifact(mut st: SessionState, art_id: str, kind: str, mime: str, direction: str, data: Vec<u8>, sha256: str, now_ns: u64, ttl_s: u64, consented: bool) -> bool {
+    if data.len() > MAX_ARTIFACT_BYTES || sha256.len() != 64 { return false }
+    // Bound in-memory artifact cache to 16 entries (evict oldest)
+    if st.artifacts.len() >= 16 {
+        let kept = Vec.new<ScopedArtifact>()
+        for i in 1..st.artifacts.len() {
+            let a = st.artifacts[i]
+            kept.push(ScopedArtifact {
+                id: a.id.clone(), session_id: a.session_id.clone(), mime: a.mime.clone(),
+                sha256: a.sha256.clone(), bytes: a.bytes.clone(), created_ns: a.created_ns,
+                expires_ns: a.expires_ns, kind: a.kind.clone(), direction: a.direction.clone(),
+                consented: a.consented
+            })
+        }
+        st.artifacts = kept
+    }
+    st.artifacts.push(ScopedArtifact {
+        id: art_id.clone(), session_id: st.session_id.clone(), mime: mime.clone(),
+        sha256: sha256.clone(), bytes: data.clone(),
+        created_ns: now_ns, expires_ns: now_ns + ttl_s * 1000000000,
+        kind: kind.clone(), direction: direction.clone(), consented
+    })
+    true
+}
+
+pub fn session_verify_artifact(st: SessionState, art_id: str, now_ns: u64) -> Option<(u64, str)> needs { WinDll } {
+    for i in 0..st.artifacts.len() {
+        let a = st.artifacts[i]
+        if a.id == art_id && a.session_id == st.session_id {
+            if now_ns > a.expires_ns { return .None }
+            let actual = sha256_hex_win(a.bytes)
+            if actual != a.sha256 { return .None }
+            return .Some((a.bytes.len(), actual))
+        }
+    }
+    .None
+}
+
+// Fetch verified immutable artifact bytes + SHA-256 (checks session binding, expiry, and SHA-256 integrity)
+pub fn session_fetch_artifact(st: SessionState, art_id: str, now_ns: u64) -> Option<(str, Vec<u8>)> needs { WinDll } {
+    for i in 0..st.artifacts.len() {
+        let a = st.artifacts[i]
+        if a.id == art_id && a.session_id == st.session_id {
+            if now_ns > a.expires_ns { return .None }
+            let actual = sha256_hex_win(a.bytes)
+            if actual != a.sha256 { return .None }
+            return .Some((actual, a.bytes.clone()))
+        }
+    }
+    .None
+}
+
+// Restricted local audit log — records ONLY peer_fp prefix, actor, decision, action class, timestamp, outcome.
+// NEVER logs pixels, file paths, text, keystrokes, or secrets!
+pub fn audit_record(log_path: str, peer_fp: str, actor: str, decision: str, action_class: str, outcome: str) needs { std.sys.Fs } {
+    if log_path.is_empty() { return }
+    let fp_short = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
+    let ts = std.perf.now_ns()
+    let line = "{\"ts_ns\":$ts,\"peer\":\"${json_escape_str(fp_short)}\",\"actor\":\"${json_escape_str(actor)}\",\"decision\":\"${json_escape_str(decision)}\",\"action\":\"${json_escape_str(action_class)}\",\"outcome\":\"${json_escape_str(outcome)}\"}\n"
+    let ex = std.sys.Fs.exists(log_path) ?? return
+    let existing = if ex {
+        std.sys.Fs.read_text(log_path) ?? return
+    } else { "" }
+    // Retention bound: keep at most ~128 KiB
+    let next = if existing.len() > 131072 { line } else { "$existing$line" }
+    let _ = try std.sys.write_text(log_path, next)
+}

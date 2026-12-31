@@ -1,0 +1,1934 @@
+// Haemo Remote — Unified Pure-Blood Native Desktop Application (`pkg/ui` + `pkg/ui/app`)
+// Design system: "Clinical Precision / Bioluminescent Mesh" (Obsidian Dark + Arterial Crimson + Telemetry Cyan,
+// with live Light/Dark theme switcher, persistent left navigation rail, live mTLS 1.3 peer fleet telemetry,
+// pairing code studio, owner mesh presets + kill switch, and one-click Start Menu install & signed self-update).
+
+namespace haemo;
+
+pub const HAEMO_UI_VERSION: str = "v0.2.0-alpha.4"
+
+@derive(Copy)
+pub struct FleetPoint {
+    pub slots: u64
+    pub cores: u64
+    pub ram: u64
+    pub total: u64
+    pub rtt: i64
+    pub at: u64 = 0
+}
+
+pub struct PeerTelemetryEntry {
+    pub ok: bool
+    pub summary: str
+    pub sample: FleetPoint
+    pub history: Vec<FleetPoint>
+    pub topology: Option<Topology> = .None
+    pub frame: Option<SightFrame> = .None
+}
+
+pub struct FleetJob {
+    pub ticket: u64
+    pub peer: SavedPeer
+    pub window: str = ""
+}
+
+pub fn probe_error(reason: str) -> PeerTelemetryEntry {
+    PeerTelemetryEntry {
+        ok: false, summary: reason.clone(), history: [],
+        sample: FleetPoint { slots: 0, cores: 0, ram: 0, total: 0, rtt: -1 }
+    }
+}
+
+pub struct UiAppState {
+    // Persistent storage paths (injectable for headless unit tests!)
+    pub peers_path: str
+    pub trust_path: str
+    pub audit_path: str
+    pub mesh_policy_path: str
+    pub mesh_audit_path: str
+    pub update_state_path: str
+    pub update_audit_path: str
+    pub update_releases_dir: str
+    pub install_bin_path: str
+    pub config_dir: str
+    pub headless_mode: bool
+
+    // Local identity, theme & lifecycle
+    pub local_device: str
+    pub local_fp: str
+    pub pairing_code: str
+    pub is_installed: bool
+    pub dark_theme: bool
+
+    // Navigation & status feedback
+    pub active_tab: u64 // 0=Fleet & Connect, 1=Host & Invite, 2=Agent Mesh, 3=Trust, Updates & Audit
+    pub status_msg: str
+    pub status_tone: ui.kit.BadgeTone
+
+    // Managed local host child process (owned ONLY by this UI session)
+    pub host_child_h: u64
+    pub host_child_pid: u32
+    pub host_ip: ui.TextField
+    pub host_port: ui.TextField
+    pub host_name: ui.TextField
+
+    // Fleet & Connect / Viewer state
+    pub invite_input: ui.TextField
+    pub peer_name: ui.TextField
+    pub peer_ip: ui.TextField
+    pub peer_port: ui.TextField
+    pub peer_pin: ui.TextField
+    pub codec_idx: u64 // 0=auto, 1=h264, 2=hrm1
+    pub allow_input: bool
+    pub stream_audio: bool
+    pub last_ping_msg: str
+    pub ticket: u64 = 0
+    pub jobs: Vec<FleetJob> = []
+    pub pending: Map<str, u64> = Map.new<str, u64>()
+    pub watch: bool = false
+    pub selected_node: str = ""
+    pub sight_target: ui.TextField
+    pub sight_ticket: u64 = 0
+    pub sight_image: ui.ImageId = ui.ImageId.none()
+    pub sight_w: u64 = 0
+    pub sight_h: u64 = 0
+    pub sight_boxes: Vec<SightBox> = []
+    pub overlay: bool = true
+    pub preview: bool = false
+    pub busy: bool = false
+    pub peer_telemetry: Map<str, PeerTelemetryEntry>
+
+    // Loaded stores
+    pub book: AddressBook
+    pub trust: TrustStore
+    pub mesh_pol: OwnerPolicy
+    pub recent_audit: Vec<str>
+
+    // Agent Mesh — Built-in Owner Enrollment Studio
+    pub mesh_machine: ui.TextField
+    pub mesh_lead_actor: ui.TextField
+    pub mesh_lead_fp: ui.TextField
+    pub mesh_fs_root: ui.TextField
+    pub mesh_cua_win: ui.TextField
+    pub mesh_ttl_hours: ui.TextField
+    pub mesh_max_depth: ui.TextField
+    pub mesh_en_fs: bool
+    pub mesh_en_res: bool
+    pub mesh_en_cmp: bool
+    pub mesh_en_agt: bool
+    pub mesh_en_cua: bool
+    pub mesh_en_jea: bool
+
+    // Attended Trust quick-enroll form
+    pub trust_actor: ui.TextField
+    pub trust_fp: ui.TextField
+    pub trust_scopes: ui.TextField
+
+    // In-App Signed Self-Update & Rollback
+    pub upd_state: UpdateState
+    pub upd_manifest_field: ui.TextField
+    pub upd_pub_fp_field: ui.TextField
+    pub upd_preview_msg: str
+
+    // Cross-Network Transport & One-Time Remote Support Invite (Link + Short Code)
+    pub settings_path: str = ""
+    pub support_store_path: str = ""
+    pub transport_cfg: TransportSettings = TransportSettings {}
+    pub support_code: str = ""
+    pub support_link: str = ""
+    pub support_expires: u64 = 0
+    pub active_support_input: str = ""
+    pub active_support_code: str = ""
+    pub active_support_expires: u64 = 0
+}
+
+pub enum UiMsg {
+    SetTab { idx: u64 }
+    ToggleTheme
+    // Header & lifecycle
+    CopyInvite
+    CopyLocalFp
+    InstallApp
+    UninstallShortcut
+    // Host controls
+    HostIpChanged { ch: ui.FieldChange }
+    HostPortChanged { ch: ui.FieldChange }
+    HostNameChanged { ch: ui.FieldChange }
+    ToggleHosting
+    // Fleet & Connect controls
+    InviteInputChanged { ch: ui.FieldChange }
+    ApplyInvite
+    SelectSavedPeer { idx: u64 }
+    QuickConnectPeer { idx: u64 }
+    ProbePeer { idx: u64 }
+    ProbeAllPeers
+    InspectNode { name: str }
+    Preview
+    SightChanged { ch: ui.FieldChange }
+    ObserveWindow { idx: u64 }
+    ToggleSight
+    ToggleWatch
+    Heartbeat
+    Reap
+    PeerNameChanged { ch: ui.FieldChange }
+    PeerIpChanged { ch: ui.FieldChange }
+    PeerPortChanged { ch: ui.FieldChange }
+    PeerPinChanged { ch: ui.FieldChange }
+    SetCodec { idx: u64 }
+    ToggleAllowInput
+    ToggleStreamAudio
+    TestPeerPing
+    ConnectViewer
+    SavePeer
+    RemoveSavedPeer { name: str }
+    // Agent Mesh controls
+    ToggleMeshKillSwitch
+    SetMeshAttendedOnly
+    BumpMeshGeneration
+    ReloadMeshPolicy
+    RevokeMeshGrant { grant_id: str }
+    PrefillMeshFromPeer { idx: u64 }
+    ApplyMeshPreset { preset: u64 } // 0=Dev Sandbox 24h, 1=Telemetry Only 7d, 2=CUA Sandbox 4h
+    MeshMachineChanged { ch: ui.FieldChange }
+    MeshLeadActorChanged { ch: ui.FieldChange }
+    MeshLeadFpChanged { ch: ui.FieldChange }
+    MeshFsRootChanged { ch: ui.FieldChange }
+    MeshCuaWinChanged { ch: ui.FieldChange }
+    MeshTtlChanged { ch: ui.FieldChange }
+    MeshDepthChanged { ch: ui.FieldChange }
+    ToggleMeshFs
+    ToggleMeshRes
+    ToggleMeshCmp
+    ToggleMeshAgt
+    ToggleMeshCua
+    ToggleMeshJea
+    ApproveMeshPolicy
+    // Attended Trust & Audit
+    TrustActorChanged { ch: ui.FieldChange }
+    TrustFpChanged { ch: ui.FieldChange }
+    TrustScopesChanged { ch: ui.FieldChange }
+    EnrollAttendedPeer
+    RevokeAttendedPeer { fp: str }
+    RefreshLogs
+    // Signed Self-Update
+    UpdManifestChanged { ch: ui.FieldChange }
+    UpdPubFpChanged { ch: ui.FieldChange }
+    CheckSignedUpdate
+    ApplySignedUpdate
+    RollbackSignedUpdate
+    // Transport Provider & One-Time Support Invite
+    SetTransportMode { idx: u64 }
+    GenerateSupportInvite
+    CopySupportCode
+    CopySupportLink
+}
+
+priv fn mk_field(val: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(val)
+    f
+}
+
+priv fn codec_from_idx(idx: u64) -> str {
+    if idx == 1 { "h264" } else if idx == 2 { "hrm1" } else { "auto" }
+}
+
+priv fn codec_to_idx(c: str) -> u64 {
+    if c == "h264" { 1 } else if c == "hrm1" { 2 } else { 0 }
+}
+
+priv fn short_fp_str(fp: str) -> str {
+    if fp.len() > 16 { "${fp[0..16]}..." } else if fp.is_empty() { "(none)" } else { fp.clone() }
+}
+
+priv fn parse_u16_or(s: str, def: u16) -> u16 {
+    let v = std.num.parse_u64(s.trim()) catch { std.Malformed { .. } => def.to_u64(), std.Overflow { .. } => def.to_u64() }
+    if v == 0 || v > 65535 { def } else { v.to_u16() }
+}
+
+priv fn load_recent_audit_lines(audit_p: str, mesh_audit_p: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let paths = [mesh_audit_p.clone(), audit_p.clone()]
+    for pi in 0..paths.len() {
+        let p = paths[pi]
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ex { continue }
+        let txt = std.sys.Fs.read_text(p) ?? continue
+        let lines = txt.lines()
+        let start = if lines.len() > 8 { lines.len() - 8 } else { 0 }
+        let tag = if pi == 0 { "[MESH] " } else { "[SESS] " }
+        let idx = lines.len()
+        while idx > start {
+            idx -= 1
+            let ln = lines[idx].trim()
+            if !ln.is_empty() {
+                let clipped = if ln.len() > 108 { "${ln[0..108]}..." } else { ln }
+                out.push("$tag$clipped")
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("No security or mesh audit events recorded yet.")
+    }
+    out
+}
+
+priv fn service_short_tag(svc: str) -> str {
+    if svc == "fs" { "FS" }
+    else if svc == "resource" { "RES" }
+    else if svc == "compute" { "CMP" }
+    else if svc == "agent" { "AGT" }
+    else if svc == "cua" { "CUA" }
+    else if svc == "admin_jea" { "JEA" }
+    else { svc.clone() }
+}
+
+pub fn ui_state_init(
+    peers_path: str, trust_path: str, audit_path: str, mesh_policy_path: str, mesh_audit_path: str,
+    update_state_path: str, update_audit_path: str, update_releases_dir: str, install_bin_path: str,
+    default_upd_manifest: str,
+    config_dir: str, local_device: str, local_fp: str, preferred_ip: str, is_installed: bool, headless_mode: bool
+) -> UiAppState needs { std.sys.Fs } {
+    let book = address_book_load(peers_path)
+    let trust = trust_store_load(trust_path)
+    let mesh_pol = mesh_policy_load(mesh_policy_path, local_device)
+    let recent_audit = load_recent_audit_lines(audit_path, mesh_audit_path)
+    let def_pub = if local_fp.len() == 64 { local_fp.clone() } else { "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc" }
+    let upd_state = update_state_load(update_state_path, def_pub, default_upd_manifest)
+
+    let st_settings_p = "$config_dir\\settings.json"
+    let t_cfg = transport_settings_load(st_settings_p)
+    let def_peer_name = "raider"
+    let def_peer_ip = "127.0.0.1"
+    let def_peer_port = "7443"
+    let def_peer_pin = ""
+    let def_codec: u64 = 0
+    let def_input = false
+    if !book.peers.is_empty() {
+        let p0 = book.peers[0]
+        def_peer_name = p0.name.clone()
+        def_peer_ip = p0.ip.clone()
+        def_peer_port = "${p0.port}"
+        def_peer_pin = p0.pin.clone()
+        def_codec = codec_to_idx(p0.codec)
+        def_input = p0.allow_input
+    }
+
+    let def_lead_actor = if !book.peers.is_empty() { book.peers[0].name.clone() } else { "zerorequiem" }
+    let def_lead_fp = if !book.peers.is_empty() { book.peers[0].pin.clone() } else { "" }
+    if !mesh_pol.root_grants.is_empty() {
+        let g0 = mesh_pol.root_grants[0]
+        def_lead_actor = g0.subject_actor.clone()
+        def_lead_fp = g0.subject_fp.clone()
+    }
+
+    UiAppState {
+        peers_path: peers_path.clone(),
+        trust_path: trust_path.clone(),
+        audit_path: audit_path.clone(),
+        mesh_policy_path: mesh_policy_path.clone(),
+        mesh_audit_path: mesh_audit_path.clone(),
+        update_state_path: update_state_path.clone(),
+        update_audit_path: update_audit_path.clone(),
+        update_releases_dir: update_releases_dir.clone(),
+        install_bin_path: install_bin_path.clone(),
+        config_dir: config_dir.clone(),
+        headless_mode,
+        local_device: local_device.clone(),
+        local_fp: local_fp.clone(),
+        pairing_code: pairing_code_from_fp(local_fp),
+        is_installed,
+        dark_theme: true,
+        active_tab: 0,
+        status_msg: "Fleet ready. Click Probe Live on any peer to inspect mTLS 1.3 telemetry or Open Viewer to connect.",
+        status_tone: .Neutral,
+        host_child_h: 0,
+        host_child_pid: 0,
+        host_ip: mk_field(preferred_ip),
+        host_port: mk_field("7443"),
+        host_name: mk_field(local_device.clone()),
+        invite_input: mk_field(""),
+        sight_target: mk_field("Haemo Synthetic Target"),
+        peer_name: mk_field(def_peer_name),
+        peer_ip: mk_field(def_peer_ip),
+        peer_port: mk_field(def_peer_port),
+        peer_pin: mk_field(def_peer_pin),
+        codec_idx: def_codec,
+        allow_input: def_input,
+        stream_audio: false,
+        last_ping_msg: "",
+        peer_telemetry: Map.new<str, PeerTelemetryEntry>(),
+        book,
+        trust,
+        mesh_pol,
+        recent_audit,
+        mesh_machine: mk_field(local_device),
+        mesh_lead_actor: mk_field(def_lead_actor),
+        mesh_lead_fp: mk_field(def_lead_fp),
+        mesh_fs_root: mk_field("C:/HaemoMeshTest"),
+        mesh_cua_win: mk_field("window:Haemo Synthetic Target"),
+        mesh_ttl_hours: mk_field("24"),
+        mesh_max_depth: mk_field("2"),
+        mesh_en_fs: true,
+        mesh_en_res: true,
+        mesh_en_cmp: true,
+        mesh_en_agt: true,
+        mesh_en_cua: true,
+        mesh_en_jea: false,
+        trust_actor: mk_field(""),
+        trust_fp: mk_field(""),
+        trust_scopes: mk_field("connect,view,input,window,inspect,semantic,clipboard,file,audio"),
+        upd_manifest_field: mk_field(if upd_state.manifest_path.is_empty() { default_upd_manifest.clone() } else { upd_state.manifest_path.clone() }),
+        upd_pub_fp_field: mk_field(upd_state.pinned_publisher_fp.clone()),
+        upd_preview_msg: "",
+        upd_state,
+        settings_path: st_settings_p,
+        support_store_path: "$config_dir\\support-invites.json",
+        transport_cfg: t_cfg
+    }
+}
+
+priv fn ui_host_is_running(s: UiAppState) -> bool {
+    s.host_child_h != 0
+}
+
+priv fn ui_current_invite(s: UiAppState) -> str {
+    let port = parse_u16_or(s.host_port.value, 7443)
+    format_invite_link(s.host_name.value, s.host_ip.value.trim(), port, s.local_fp)
+}
+
+priv fn ui_set_status(mut s: UiAppState, msg: str, tone: ui.kit.BadgeTone) {
+    s.status_msg = msg.clone()
+    s.status_tone = tone
+}
+
+// ---------- Pure-Blood Declarative View ("Clinical Precision / Bioluminescent Mesh") ----------
+
+pub fn ui_draw_app(s: UiAppState, mut v: ui.View<UiMsg>) {
+    let t = if s.dark_theme { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+
+    // Semantic palette tokens (Obsidian + Arterial Crimson + Bioluminescent Cyan vs Crisp Clinical Light)
+    let bg_canvas  = if s.dark_theme { ui.Color.from_rgb(0x090C12, 1.0) } else { ui.Color.from_rgb(0xF4F6FA, 1.0) }
+    let bg_rail    = if s.dark_theme { ui.Color.from_rgb(0x0E131D, 1.0) } else { ui.Color.from_rgb(0xE9EEF6, 1.0) }
+    let bg_surface = if s.dark_theme { ui.Color.from_rgb(0x131926, 1.0) } else { ui.Color.from_rgb(0xFFFFFF, 1.0) }
+    let bg_chip    = if s.dark_theme { ui.Color.from_rgb(0x1A2233, 1.0) } else { ui.Color.from_rgb(0xF1F5F9, 1.0) }
+    let border_sub = if s.dark_theme { ui.Color.from_rgb(0x243045, 1.0) } else { ui.Color.from_rgb(0xCBD5E1, 1.0) }
+    let fg_main    = if s.dark_theme { ui.Color.from_rgb(0xF8FAFC, 1.0) } else { ui.Color.from_rgb(0x0F172A, 1.0) }
+    let fg_muted   = if s.dark_theme { ui.Color.from_rgb(0x94A3B8, 1.0) } else { ui.Color.from_rgb(0x475569, 1.0) }
+    let fg_cyan    = if s.dark_theme { ui.Color.from_rgb(0x38BDF8, 1.0) } else { ui.Color.from_rgb(0x0284C7, 1.0) }
+    let fg_crimson = if s.dark_theme { ui.Color.from_rgb(0xFB7185, 1.0) } else { ui.Color.from_rgb(0xBE123C, 1.0) }
+    let fg_white   = ui.Color.from_rgb(0xFFFFFF, 1.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(bg_canvas) })
+    let rail_st = v.style(ui.Style {
+        bg: .Some(bg_rail), pad: ui.Insets.all(14.0),
+        border_w: 1.0, border: .Some(border_sub)
+    })
+    let brand_banner_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 12.0), radius: 10.0,
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.from_rgb(0xE11D48, 1.0),
+            to: ui.Color.from_rgb(0x881337, 1.0),
+            vertical: false,
+            rim_alpha: 0.25
+        })
+    })
+    let hero_pairing_st = v.style(ui.Style {
+        pad: ui.Insets.xy(18.0, 16.0), radius: 12.0,
+        border_w: 1.0, border: .Some(border_sub),
+        gradient: .Some(ui.Gradient {
+            from: if s.dark_theme { ui.Color.from_rgb(0x1B1325, 1.0) } else { ui.Color.from_rgb(0xFFF1F2, 1.0) },
+            to: if s.dark_theme { ui.Color.from_rgb(0x0F1C2E, 1.0) } else { ui.Color.from_rgb(0xF0F9FF, 1.0) },
+            vertical: false,
+            rim_alpha: 0.15
+        })
+    })
+    let stage_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    let surface_st = v.style(ui.Style {
+        bg: .Some(bg_surface), pad: ui.Insets.xy(14.0, 12.0), radius: 10.0,
+        border_w: 1.0, border: .Some(border_sub)
+    })
+    let peer_card_st = v.style(ui.Style {
+        bg: .Some(bg_chip), pad: ui.Insets.xy(12.0, 10.0), radius: 9.0,
+        border_w: 1.0, border: .Some(border_sub)
+    })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(bg_surface), pad: ui.Insets.xy(12.0, 8.0), radius: 8.0,
+        border_w: 1.0, border: .Some(border_sub)
+    })
+
+    let brand_t_st = v.style(ui.Style {
+        color: .Some(fg_white),
+        font: ui.Font { size_pt: 16.5, face: ui.FACE_BOLD, explicit_face: true }
+    })
+    let brand_sub_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFFE4E6, 0.9)),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_MONO, explicit_face: true }
+    })
+    let h1_st = v.style(ui.Style {
+        color: .Some(fg_main),
+        font: ui.Font { size_pt: 18.0, face: ui.FACE_BOLD, explicit_face: true }
+    })
+    let h2_st = v.style(ui.Style {
+        color: .Some(fg_main),
+        font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(fg_main),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_REGULAR, explicit_face: true }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(fg_muted),
+        font: ui.Font { size_pt: 11.2, face: ui.FACE_REGULAR, explicit_face: true }
+    })
+    let mono_st = v.style(ui.Style {
+        color: .Some(fg_cyan),
+        font: ui.Font { size_pt: 11.2, face: ui.FACE_MONO, explicit_face: true }
+    })
+    let pairing_hero_st = v.style(ui.Style {
+        color: .Some(fg_crimson),
+        font: ui.Font { size_pt: 34.0, face: ui.FACE_TABULAR_MONO, explicit_face: true, letter_spacing: 2.0 }
+    })
+
+    let hosting = ui_host_is_running(s)
+    let mesh_on = s.mesh_pol.mode == PRODUCT_MODE_OWNER_MESH && !s.mesh_pol.kill_switch
+
+    v.row("shell", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        // ================= LEFT NAVIGATION RAIL =================
+        v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 228.0 }, h: .Fill, gap: 12.0, justify: .SpaceBetween }) { mut v =>
+            v.col("rail_top", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                // Brand card (arterial crimson gradient)
+                v.col("brand_box", ui.Box { style: brand_banner_st, w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("b_name", "HAEMO REMOTE", brand_t_st)
+                    v.text("b_ver", "$HAEMO_UI_VERSION  |  mTLS 1.3", brand_sub_st)
+                }
+
+                // Local node live posture pill box
+                v.col("rail_posture", ui.Box { style: peer_card_st, w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("rp_dev", "Node: ${s.local_device}", h2_st)
+                    v.text("rp_code", "Code: ${s.pairing_code}", mono_st)
+                    v.row("rp_badges", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                        ui.kit.badge(mut v, "rb_h", if hosting { "HOSTING" } else { "STANDBY" }, if hosting { .Ok } else { .Neutral }, t)
+                        ui.kit.badge(mut v, "rb_m",
+                            if s.mesh_pol.kill_switch { "KILLED" } else if mesh_on { "MESH ON" } else { "ATTENDED" },
+                            if s.mesh_pol.kill_switch { .Danger } else if mesh_on { .Accent } else { .Neutral }, t)
+                    }
+                    if hosting {
+                        ui.kit.button(mut v, "rail_stop_h", "Stop Hosting",
+                            ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, t, UiMsg.ToggleHosting)
+                    } else {
+                        ui.kit.button(mut v, "rail_start_h", "Start Host :${parse_u16_or(s.host_port.value, 7443)}",
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, t, UiMsg.ToggleHosting)
+                    }
+                }
+
+                // Primary Navigation
+                v.col("rail_nav", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("nav_lbl", "WORKSPACES", muted_st)
+                    ui.kit.button(mut v, "nav_0", "Fleet & Connect (${s.book.peers.len()})",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 0 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 0 })
+                    ui.kit.button(mut v, "nav_map", "Mesh topology",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 4 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 4 })
+                    ui.kit.button(mut v, "nav_1", "Host & Invite",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 1 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 1 })
+                    ui.kit.button(mut v, "nav_2", "Agent Mesh (gen #${s.mesh_pol.policy_generation})",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 2 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 2 })
+                    ui.kit.button(mut v, "nav_3", "Trust, Updates & Audit",
+                        ui.kit.ButtonStyle { kind: if s.active_tab == 3 { .Primary } else { .Ghost }, fill: true }, t, UiMsg.SetTab { idx: 3 })
+                }
+            }
+
+            // Rail Bottom Utility Controls
+            v.col("rail_bot", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                if s.mesh_pol.kill_switch {
+                    ui.kit.button(mut v, "rail_ks", "Resume Mesh",
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, t, UiMsg.ToggleMeshKillSwitch)
+                } else if mesh_on {
+                    ui.kit.button(mut v, "rail_ks", "Kill Switch (Pause Mesh)",
+                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, t, UiMsg.ToggleMeshKillSwitch)
+                }
+                v.row("rail_util_r", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    ui.kit.button(mut v, "btn_theme", if s.dark_theme { "Light" } else { "Dark" },
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, t, UiMsg.ToggleTheme)
+                    if !s.is_installed {
+                        ui.kit.button(mut v, "btn_r_inst", "Install",
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, t, UiMsg.InstallApp)
+                    } else {
+                        ui.kit.badge(mut v, "b_r_inst", "INSTALLED", .Ok, t)
+                    }
+                }
+            }
+        }
+
+        // ================= MAIN STAGE =================
+        v.col("stage", ui.Box { style: stage_st, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            // Top Stage Header Bar
+            v.row("stage_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("sh_titles", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("sh_h1",
+                        if s.active_tab == 0 { "Fleet & Remote Viewer" }
+                        else if s.active_tab == 4 { "Mesh topology" }
+                        else if s.active_tab == 1 { "Host & Pairing Studio" }
+                        else if s.active_tab == 2 { "Owner Agent Mesh Policy" }
+                        else { "Trust, Signed Updates & Audit" }, h1_st)
+                    v.text("sh_sub",
+                        if s.active_tab == 0 { "Pinned mTLS 1.3   /   View-only by default" }
+                        else if s.active_tab == 4 { "Select a peer to inspect its last pinned sample." }
+                        else if s.active_tab == 1 { "Share this screen safely with explicit view-only consent and visual pairing verification." }
+                        else if s.active_tab == 2 { "Non-amplifying owner capabilities, one-click safety presets, and instant emergency kill switch." }
+                        else { "Manage attended peer trust, Start Menu app lifecycle, signed updates, and security audit logs." }, muted_st)
+                }
+                v.row("sh_actions", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if (s.active_tab == 0 || s.active_tab == 4) && !s.book.peers.is_empty() {
+                        ui.kit.button(mut v, "btn_probe_all", "Probe Fleet Telemetry",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ProbeAllPeers)
+                    }
+                    ui.kit.button(mut v, "btn_top_inv", "Copy Invite",
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopyInvite)
+                }
+            }
+
+            // Scrollable Workspace Body
+            v.scroll("stage_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                if s.active_tab == 4 {
+                    draw_topology(s, mut v)
+                } else if s.active_tab == 0 {
+                    // ===== VIEW 0: FLEET & CONNECT =====
+                    // Quick Invite Paste Strip
+                    v.col("inv_strip", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                        v.row("inv_paste_r", ui.Box { w: .Fill, gap: 8.0, align: .End }) { mut v =>
+                            v.col("inv_inp_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_inv_quick", "Quick Connect via Invite Link (haemo://...) or Short Code (XXX-XXX-XXX)", s.invite_input, t) { move ch => UiMsg.InviteInputChanged { ch } }
+                            }
+                            ui.kit.button(mut v, "btn_inv_apply", "Apply Invite",
+                                ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ApplyInvite)
+                        }
+                    }
+
+                    // Live Peer Fleet Cards
+                    v.col("fleet_sec", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("fl_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("fl_t", "Saved computers (${s.book.peers.len()})", h2_st)
+                            if !s.book.peers.is_empty() {
+                                ui.kit.button(mut v, "watch", if s.watch { "Pause live refresh" } else { "Live refresh  ·  5s" },
+                                    ui.kit.ButtonStyle { kind: if s.watch { .Primary } else { .Secondary }, size: .Sm }, t, UiMsg.ToggleWatch)
+                            }
+                        }
+                        if s.book.peers.is_empty() {
+                            v.text("fl_empty", "No saved computers yet. Paste an invite link above or enter a target below to add your first peer.", muted_st)
+                        } else {
+                            for i in 0..s.book.peers.len() {
+                                let p = s.book.peers[i]
+                                let telem_opt = s.peer_telemetry.lookup(p.name)
+                                v.col("fc_$i", ui.Box { style: peer_card_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                    v.row("fc_top_$i", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.row("fc_id_$i", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("fc_n_$i", p.name.clone(), h2_st)
+                                            ui.kit.badge(mut v, "fc_addr_$i", "${p.ip}:${p.port}", .Neutral, t)
+                                            if s.pending.contains(p.name) {
+                                                ui.kit.badge(mut v, "fc_st_$i", "PROBING", .Link, t)
+                                            } else if telem_opt is .Some(te) {
+                                                ui.kit.badge(mut v, "fc_st_$i",
+                                                    if te.ok { "SAMPLED" } else { "FAILED" },
+                                                    if te.ok { .Ok } else { .Warn }, t)
+                                            }
+                                        }
+                                        v.row("fc_acts_$i", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                                            ui.kit.button(mut v, "fc_open_$i", "Open Viewer",
+                                                ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.QuickConnectPeer { idx: i })
+                                            ui.kit.button(mut v, "fc_prb_$i", "Probe Live",
+                                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ProbePeer { idx: i })
+                                            ui.kit.button(mut v, "fc_sel_$i", "Edit",
+                                                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.SelectSavedPeer { idx: i })
+                                            ui.kit.button(mut v, "fc_rm_$i", "Remove",
+                                                ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RemoveSavedPeer { name: p.name.clone() })
+                                        }
+                                    }
+                                    v.text("fc_pin_$i", "SPKI  ${short_fp_str(p.pin)}   /   ${p.codec}   /   ${if p.allow_input { "Input requested" } else { "View only" }}", muted_st)
+                                    if telem_opt is .Some(te) {
+                                        if te.ok {
+                                            let pt = te.sample
+                                            v.row("metrics_$i", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                                                for k in 0..3 {
+                                                    v.col("meter_${i}_$k", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                                                        let label = if k == 0 { "Free CPU   ${pt.slots}/${pt.cores}" }
+                                                            else if k == 1 { "Free RAM   ${pt.ram / 1024}/${pt.total / 1024} GiB" }
+                                                            else { "Round trip   ${pt.rtt} ms" }
+                                                        v.text("value_${i}_$k", label, mono_st)
+                                                        fleet_plot(mut v, "trend_${i}_$k", te, k, fg_cyan, border_sub)
+                                                    }
+                                                }
+                                            }
+                                            v.text("fc_det_$i", "Last sample   /   ${te.summary}   /   60s history", muted_st)
+                                        } else { v.text("fc_err_$i", te.summary.clone(), body_st) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Custom Session Composer / Connection Settings
+                    v.col("composer_sec", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.text("comp_t", "Session Launcher & Peer Composer", h2_st)
+                        v.row("comp_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("cp_n", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_pname", "Peer Name", s.peer_name, t) { move ch => UiMsg.PeerNameChanged { ch } }
+                            }
+                            v.col("cp_ip", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_pip", "Target IP (Tailscale / LAN)", s.peer_ip, t) { move ch => UiMsg.PeerIpChanged { ch } }
+                            }
+                            v.col("cp_pt", ui.Box { w: .Fixed { pt: 92.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_pport", "Port", s.peer_port, t) { move ch => UiMsg.PeerPortChanged { ch } }
+                            }
+                        }
+                        ui.kit.field(mut v, "f_ppin", "Pinned Peer SPKI SHA-256 (64-hex)", s.peer_pin, t) { move ch => UiMsg.PeerPinChanged { ch } }
+                        v.row("comp_opt", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            ui.kit.segments(mut v, "codec_seg", ["Auto", "H.264", "HRM1"], s.codec_idx, 228.0, t) { idx => UiMsg.SetCodec { idx } }
+                            v.row("comp_sws", ui.Box { w: .Hug, gap: 14.0 }) { mut v =>
+                                v.col("input_opt", ui.Box { w: .Fixed { pt: 174.0 } }) { mut v =>
+                                    ui.kit.switch(mut v, "sw_in", "Allow input", s.allow_input, UiMsg.ToggleAllowInput, t)
+                                }
+                                v.col("audio_opt", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v =>
+                                    ui.kit.switch(mut v, "sw_aud", "Audio", s.stream_audio, UiMsg.ToggleStreamAudio, t)
+                                }
+                            }
+                        }
+                        if !s.last_ping_msg.is_empty() {
+                            v.text("ping_line", s.last_ping_msg, mono_st)
+                        }
+                        v.row("comp_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            ui.kit.button(mut v, "btn_conn_v", "Connect & Open Viewer",
+                                ui.kit.ButtonStyle { kind: .Primary, fill: true }, t, UiMsg.ConnectViewer)
+                            ui.kit.button(mut v, "btn_ping_v", "TCP Ping",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.TestPeerPing)
+                            ui.kit.button(mut v, "btn_save_v", "Save to Fleet",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.SavePeer)
+                        }
+                    }
+                } else if s.active_tab == 1 {
+                    // ===== VIEW 1: HOST & PAIRING STUDIO =====
+                    v.col("hero_pair", ui.Box { style: hero_pairing_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("hp_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("hp_l", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("hp_lbl", "VISUAL PAIRING VERIFICATION CODE", muted_st)
+                                v.text("hp_code", s.pairing_code, pairing_hero_st)
+                            }
+                            v.col("hp_r", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+                                ui.kit.badge(mut v, "hp_st",
+                                    if hosting { "HOSTING LIVE (PID ${s.host_child_pid})" } else { "HOST STANDBY" },
+                                    if hosting { .Ok } else { .Neutral }, t)
+                                ui.kit.button(mut v, "hp_cp_inv", "Copy Full Invite Link",
+                                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.CopyInvite)
+                                ui.kit.button(mut v, "hp_cp_fp", "Copy 64-Hex SPKI",
+                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopyLocalFp)
+                            }
+                        }
+                        v.text("hp_inv", ui_current_invite(s), mono_st)
+                    }
+
+                    v.col("host_cfg", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.text("hc_t", "Host Listener Configuration (16-Way Concurrent mTLS 1.3)", h2_st)
+                        v.row("hc_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("hc_ip", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_host_ip", "Bind IP (Tailscale / Private LAN / Loopback)", s.host_ip, t) { move ch => UiMsg.HostIpChanged { ch } }
+                            }
+                            v.col("hc_pt", ui.Box { w: .Fixed { pt: 104.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_host_port", "Port", s.host_port, t) { move ch => UiMsg.HostPortChanged { ch } }
+                            }
+                            v.col("hc_nm", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_host_name", "Device Name", s.host_name, t) { move ch => UiMsg.HostNameChanged { ch } }
+                            }
+                        }
+                        v.row("hc_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            if hosting {
+                                ui.kit.button(mut v, "hc_stop", "Stop Hosting",
+                                    ui.kit.ButtonStyle { kind: .Danger, fill: true }, t, UiMsg.ToggleHosting)
+                            } else {
+                                ui.kit.button(mut v, "hc_start", "Start Hosting (Ask Every Time)",
+                                    ui.kit.ButtonStyle { kind: .Primary, fill: true }, t, UiMsg.ToggleHosting)
+                            }
+                        }
+                        v.text("hc_sec1", "Attended guarantee: new peers prompt explicitly for view-only access; press Ctrl+Alt+Shift+End or STOP banner anytime.", muted_st)
+                        v.text("hc_sec2", "Safe bind guard: public 0.0.0.0 wildcard listeners are refused; secure desktop & password boxes fail closed.", muted_st)
+                    }
+
+                    // One-Time Remote Support (Shareable Clickable Link + Short Code) & Transport Provider
+                    v.col("sup_card", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("sup_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("sup_t", "One-Time Remote Support (Link & Short Code)", h2_st)
+                            ui.kit.badge(mut v, "sup_b", "ATTENDED VIEW-ONLY • NO MESH", .Warn, t)
+                        }
+                        v.row("sup_r1", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("sup_code", if s.support_code.is_empty() { "No active support code" } else { "Code: ${s.support_code}  (5 min, single-use)" }, mono_st)
+                            v.row("sup_btns", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                                ui.kit.button(mut v, "btn_sup_gen", "Generate Code & Link",
+                                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.GenerateSupportInvite)
+                                if !s.support_code.is_empty() {
+                                    ui.kit.button(mut v, "btn_sup_cc", "Copy Code",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopySupportCode)
+                                    ui.kit.button(mut v, "btn_sup_cl", "Copy Link",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CopySupportLink)
+                                }
+                            }
+                        }
+                        if !s.support_link.is_empty() {
+                            v.text("sup_lnk", s.support_link, mono_st)
+                        }
+                        v.text("sup_note", "Code alone never authorizes control; visible host approval is required. Never enrolls Remote Veins or grants mesh, filesystem, agent, compute, or admin access.", muted_st)
+                        v.row("tr_mode_r", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("tr_lbl", "Transport Provider", body_st)
+                            let tm_idx: u64 = if s.transport_cfg.transport_mode == "direct_first" { 1 }
+                                else if s.transport_cfg.transport_mode == "relay_only" { 2 }
+                                else { 0 }
+                            ui.kit.segments(mut v, "tr_seg", ["Tailscale Default", "Direct-First + Relay", "Relay Only"], tm_idx, 390.0, t) { idx => UiMsg.SetTransportMode { idx } }
+                        }
+                    }
+                } else if s.active_tab == 2 {
+                    // ===== VIEW 2: OWNER AGENT MESH =====
+                    v.col("mesh_hdr_c", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("mh_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("mh_l", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("mh_t", "Local Owner Policy Posture", h2_st)
+                                v.text("mh_m", "Machine: ${s.mesh_pol.machine_id}   |   Mode: ${s.mesh_pol.mode}   |   Generation: #${s.mesh_pol.policy_generation}", mono_st)
+                            }
+                            ui.kit.badge(mut v, "mh_b",
+                                if s.mesh_pol.kill_switch { "KILL SWITCH ENGAGED" } else if mesh_on { "OWNER MESH ACTIVE" } else { "ATTENDED ONLY" },
+                                if s.mesh_pol.kill_switch { .Danger } else if mesh_on { .Ok } else { .Warn }, t)
+                        }
+                        v.row("mh_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            if s.mesh_pol.kill_switch {
+                                ui.kit.button(mut v, "m_ks_off", "Resume Agent Mesh",
+                                    ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ToggleMeshKillSwitch)
+                            } else {
+                                ui.kit.button(mut v, "m_ks_on", "KILL SWITCH: Pause All Mesh",
+                                    ui.kit.ButtonStyle { kind: .Danger }, t, UiMsg.ToggleMeshKillSwitch)
+                            }
+                            ui.kit.button(mut v, "m_att", "Attended-Only",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.SetMeshAttendedOnly)
+                            ui.kit.button(mut v, "m_gen", "Bump Gen (Invalidate Subagents)",
+                                ui.kit.ButtonStyle { kind: .Secondary }, t, UiMsg.BumpMeshGeneration)
+                            ui.kit.button(mut v, "m_rel", "Reload",
+                                ui.kit.ButtonStyle { kind: .Ghost }, t, UiMsg.ReloadMeshPolicy)
+                        }
+                    }
+
+                    // Active Root Grants with per-service pill chips
+                    v.col("grants_c", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("gr_h", "Authorized Owner Root Grants (${s.mesh_pol.root_grants.len()})", h2_st)
+                        if s.mesh_pol.root_grants.is_empty() {
+                            v.text("gr_e", "No active mesh grants on this machine. Use a safety preset below to enroll a lead peer.", muted_st)
+                        } else {
+                            for i in 0..s.mesh_pol.root_grants.len() {
+                                let g = s.mesh_pol.root_grants[i]
+                                let is_rev = g.revoked || s.mesh_pol.revoked_grant_ids.contains(g.grant_id)
+                                v.col("gc_$i", ui.Box { style: peer_card_st, w: .Fill, gap: 6.0 }) { mut v =>
+                                    v.row("gc_top_$i", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("gc_id_$i", "${g.grant_id}   ->   lead '${g.subject_actor}' (${short_fp_str(g.subject_fp)})   |   max_depth=${g.max_depth}", body_st)
+                                        v.row("gc_r_$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                            ui.kit.badge(mut v, "gc_b_$i", if is_rev { "REVOKED" } else { "ACTIVE" }, if is_rev { .Danger } else { .Ok }, t)
+                                            if !is_rev {
+                                                ui.kit.button(mut v, "gc_rv_$i", "Revoke",
+                                                    ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t,
+                                                    UiMsg.RevokeMeshGrant { grant_id: g.grant_id.clone() })
+                                            }
+                                        }
+                                    }
+                                    v.row("gc_sc_$i", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                                        for si in 0..g.scopes.len() {
+                                            let sname = g.scopes[si].service
+                                            ui.kit.badge(mut v, "gc_s_${i}_$si", service_short_tag(sname),
+                                                if sname == "admin_jea" { .Warn } else { .Accent }, t)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Owner Enrollment Studio + One-Click Safety Presets
+                    v.col("enroll_c", ui.Box { style: surface_st, w: .Fill, gap: 10.0 }) { mut v =>
+                        v.text("enr_t", "Owner Enrollment Studio", h2_st)
+                        v.row("enr_pres", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("pr_l", "Safety Presets:", muted_st)
+                            ui.kit.button(mut v, "pr_0", "Dev Sandbox (24h)",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ApplyMeshPreset { preset: 0 })
+                            ui.kit.button(mut v, "pr_1", "Telemetry Only (7d)",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ApplyMeshPreset { preset: 1 })
+                            ui.kit.button(mut v, "pr_2", "CUA Window Test (4h)",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.ApplyMeshPreset { preset: 2 })
+                        }
+                        if !s.book.peers.is_empty() {
+                            v.row("enr_pf", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                v.text("pf_l", "Prefill Lead from Fleet:", muted_st)
+                                let mq = if s.book.peers.len() > 4 { 4 } else { s.book.peers.len() }
+                                for i in 0..mq {
+                                    ui.kit.button(mut v, "mq_$i", s.book.peers[i].name.clone(),
+                                        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.PrefillMeshFromPeer { idx: i })
+                                }
+                            }
+                        }
+                        v.row("enr_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("em_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mmach", "This Machine ID", s.mesh_machine, t) { move ch => UiMsg.MeshMachineChanged { ch } }
+                            }
+                            v.col("el_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mlead", "Authorized Lead Actor", s.mesh_lead_actor, t) { move ch => UiMsg.MeshLeadActorChanged { ch } }
+                            }
+                            v.col("et_c", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_mttl", "TTL (hrs)", s.mesh_ttl_hours, t) { move ch => UiMsg.MeshTtlChanged { ch } }
+                            }
+                            v.col("ed_c", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
+                                ui.kit.field(mut v, "f_mdep", "Max Depth", s.mesh_max_depth, t) { move ch => UiMsg.MeshDepthChanged { ch } }
+                            }
+                        }
+                        ui.kit.field(mut v, "f_mfp", "Lead Peer SPKI SHA-256 (64-hex)", s.mesh_lead_fp, t) { move ch => UiMsg.MeshLeadFpChanged { ch } }
+                        v.row("enr_r2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.col("ef_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mfs", "Confined FS & Compute Root", s.mesh_fs_root, t) { move ch => UiMsg.MeshFsRootChanged { ch } }
+                            }
+                            v.col("ec_c", ui.Box { w: .Fill }) { mut v =>
+                                ui.kit.field(mut v, "f_mcua", "Permitted CUA Window Title", s.mesh_cua_win, t) { move ch => UiMsg.MeshCuaWinChanged { ch } }
+                            }
+                        }
+                        v.row("enr_sw1", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                            ui.kit.switch(mut v, "sw_mfs", "Filesystem (Confined)", s.mesh_en_fs, UiMsg.ToggleMeshFs, t)
+                            ui.kit.switch(mut v, "sw_mres", "Resource Telemetry", s.mesh_en_res, UiMsg.ToggleMeshRes, t)
+                            ui.kit.switch(mut v, "sw_mcmp", "Compute Profiles", s.mesh_en_cmp, UiMsg.ToggleMeshCmp, t)
+                        }
+                        v.row("enr_sw2", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                            ui.kit.switch(mut v, "sw_magt", "Agent Harness", s.mesh_en_agt, UiMsg.ToggleMeshAgt, t)
+                            ui.kit.switch(mut v, "sw_mcua", "Desktop CUA Window", s.mesh_en_cua, UiMsg.ToggleMeshCua, t)
+                            ui.kit.switch(mut v, "sw_mjea", "Scoped Maintenance (JEA)", s.mesh_en_jea, UiMsg.ToggleMeshJea, t)
+                        }
+                        ui.kit.button(mut v, "btn_approve_mesh", "Approve & Save Local Owner Mesh Policy",
+                            ui.kit.ButtonStyle { kind: .Primary }, t, UiMsg.ApproveMeshPolicy)
+                    }
+                } else {
+                    // ===== VIEW 3: TRUST, UPDATES & AUDIT =====
+                    v.row("t3_cols", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                        // Left: Install + Signed Self-Update
+                        v.col("t3_l", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                            v.col("c_inst", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                v.text("i_h", "Desktop Installation & Data Folder", h2_st)
+                                v.text("i_d", "Config Dir: ${s.config_dir}", mono_st)
+                                v.row("i_b", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                    ui.kit.button(mut v, "btn_do_inst",
+                                        if s.is_installed { "Reinstall / Update Start Menu App" } else { "Install to Start Menu" },
+                                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.InstallApp)
+                                    ui.kit.button(mut v, "btn_do_uninst", "Remove Shortcut",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.UninstallShortcut)
+                                }
+                            }
+                            v.col("c_upd", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                v.text("u_h", "Signed Self-Update & Rollback", h2_st)
+                                v.text("u_m",
+                                    "Active: ${s.upd_state.active_version} (#${s.upd_state.active_seq})  |  Last-Good: ${if s.upd_state.last_good_version.is_empty() { "none" } else { s.upd_state.last_good_version.clone() }} (#${s.upd_state.last_good_seq})",
+                                    mono_st)
+                                ui.kit.field(mut v, "f_uman", "Signed Update Manifest (.json)", s.upd_manifest_field, t) { move ch => UiMsg.UpdManifestChanged { ch } }
+                                ui.kit.field(mut v, "f_upub", "Pinned Publisher SPKI (64-hex)", s.upd_pub_fp_field, t) { move ch => UiMsg.UpdPubFpChanged { ch } }
+                                if !s.upd_preview_msg.is_empty() {
+                                    v.text("u_p", s.upd_preview_msg, mono_st)
+                                }
+                                v.row("u_b", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    ui.kit.button(mut v, "btn_uchk", "Check Update",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.CheckSignedUpdate)
+                                    ui.kit.button(mut v, "btn_uapp", "Verify & Apply",
+                                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, t, UiMsg.ApplySignedUpdate)
+                                    ui.kit.button(mut v, "btn_urb", "Rollback",
+                                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RollbackSignedUpdate)
+                                }
+                            }
+                        }
+
+                        // Right: Enrolled Attended Trust
+                        v.col("t3_r", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                            v.col("c_tr", ui.Box { style: surface_st, w: .Fill, gap: 8.0 }) { mut v =>
+                                v.text("tr_h", "Enrolled Attended Peers (${s.trust.peers.len()})", h2_st)
+                                if s.trust.peers.is_empty() {
+                                    v.text("tr_e", "No enrolled attended peers; incoming human sessions will prompt interactively.", muted_st)
+                                } else {
+                                    for i in 0..s.trust.peers.len() {
+                                        let tp = s.trust.peers[i]
+                                        v.row("tr_$i", ui.Box { style: peer_card_st, w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                            v.col("tr_i_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                                v.text("tr_n_$i", "${tp.actor} (${short_fp_str(tp.peer_fp)})", body_st)
+                                                v.text("tr_s_$i", "Scopes: ${std.text.join(tp.scopes.clone(), ",")}", muted_st)
+                                            }
+                                            v.row("tr_b_$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                ui.kit.badge(mut v, "tr_st_$i", if tp.revoked { "REVOKED" } else { "ACTIVE" }, if tp.revoked { .Danger } else { .Ok }, t)
+                                                if !tp.revoked {
+                                                    ui.kit.button(mut v, "tr_rv_$i", "Revoke",
+                                                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, t, UiMsg.RevokeAttendedPeer { fp: tp.peer_fp.clone() })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                v.row("tr_ar", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    v.col("ta_c", ui.Box { w: .Fixed { pt: 120.0 } }) { mut v =>
+                                        ui.kit.field(mut v, "f_tact", "Actor", s.trust_actor, t) { move ch => UiMsg.TrustActorChanged { ch } }
+                                    }
+                                    v.col("tf_c", ui.Box { w: .Fill }) { mut v =>
+                                        ui.kit.field(mut v, "f_tfp", "64-hex SPKI Pin", s.trust_fp, t) { move ch => UiMsg.TrustFpChanged { ch } }
+                                    }
+                                }
+                                ui.kit.field(mut v, "f_tsc", "Attended Scopes CSV", s.trust_scopes, t) { move ch => UiMsg.TrustScopesChanged { ch } }
+                                ui.kit.button(mut v, "btn_tr_add", "Enroll Attended Peer",
+                                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t, UiMsg.EnrollAttendedPeer)
+                            }
+                        }
+                    }
+
+                    // Audit Trail Card
+                    v.col("c_aud", ui.Box { style: surface_st, w: .Fill, gap: 6.0 }) { mut v =>
+                        v.row("aud_h_r", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("aud_h", "Live Security & Mesh Audit Trail", h2_st)
+                            ui.kit.button(mut v, "btn_aud_ref", "Refresh",
+                                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, t, UiMsg.RefreshLogs)
+                        }
+                        for i in 0..s.recent_audit.len() {
+                            v.text("aud_l_$i", s.recent_audit[i], mono_st)
+                        }
+                    }
+                }
+            }
+
+            // Bottom Persistent Status Footer
+            v.row("footer", ui.Box { style: footer_st, w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "st_badge",
+                    match s.status_tone {
+                        .Ok => "OK",
+                        .Warn => "NOTICE",
+                        .Danger => "ERROR",
+                        .Accent => "INFO",
+                        .Link => "INFO",
+                        _ => "READY"
+                    }, s.status_tone, t)
+                v.text("st_msg", s.status_msg, body_st)
+            }
+        }
+    }
+}
+
+// ---------- State Transitions & Real Side Effects ----------
+
+priv fn ui_launch_viewer_for(mut s: UiAppState, ip: str, port: u16, dev: str, pin: str, codec: str, allow_in: bool, want_aud: bool) needs { WinDll } {
+    if !is_valid_dial_ipv4(ip) {
+        ui_set_status(mut s, "Refused invalid target IP '$ip'.", .Danger)
+        return
+    }
+    let clean_pin = normalize_spki_pin(pin)
+    if clean_pin.is_empty() {
+        ui_set_status(mut s, "Refused unpinned connect: a valid 64-hex Host SPKI pin is required.", .Danger)
+        return
+    }
+    let eff_dev = if dev.is_empty() { ip.clone() } else { dev.clone() }
+    let in_flag = if allow_in { " --input" } else { "" }
+    let aud_flag = if want_aud { " --audio" } else { "" }
+    let pin_flag = " --pin $clean_pin"
+    if s.headless_mode {
+        ui_set_status(mut s, "Viewer launch queued for $eff_dev ($ip:$port, codec=$codec, pinned=true).", .Ok)
+        return
+    }
+    let args_s = "connect $ip $port --name \"${s.local_device}\" --device \"$eff_dev\"$pin_flag --view --codec $codec$in_flag$aud_flag"
+    let (vh, vpid) = win_spawn_self_child(args_s)
+    if vh == 0 {
+        ui_set_status(mut s, "Failed to launch Viewer window.", .Danger)
+    } else {
+        win_child_detach(vh)
+        ui_set_status(mut s, "Opened Viewer for '$eff_dev' ($ip:$port, PID $vpid, codec=$codec).", .Ok)
+    }
+}
+
+priv fn ui_launch_support_viewer(mut s: UiAppState, raw_support: str, code_disp: str, exp_s: u64, codec: str) needs { WinDll, std.sys.Clock } {
+    let p = parse_any_connect_input(raw_support)
+    if !p.ok || !p.is_v2_support {
+        ui_set_status(mut s, "Refused invalid support invite: ${p.error}", .Danger)
+        return
+    }
+    if is_parsed_support_expired(p, win_now_unix_s()) || (exp_s > 0 && exp_s <= win_now_unix_s()) {
+        ui_set_status(mut s, "Refused expired one-time support invite ($code_disp).", .Danger)
+        return
+    }
+    let has_direct = !p.direct_ip.is_empty() && p.direct_port > 0 && is_valid_spki_pin(p.host_fp)
+    let has_rv = (!p.rendezvous_host.is_empty() && p.rendezvous_port > 0) || (!s.transport_cfg.rendezvous_host.is_empty() && s.transport_cfg.rendezvous_port > 0)
+    if !has_direct && !has_rv {
+        ui_set_status(mut s, "Short code requires a configured Rendezvous server (or paste full haemo://support/... link).", .Danger)
+        return
+    }
+    if s.headless_mode {
+        ui_set_status(mut s, "Support viewer launch queued ($code_disp, mode=attended_support, pinned=true, codec=$codec).", .Ok)
+        return
+    }
+    let rv_flags = if !s.transport_cfg.rendezvous_host.is_empty() && s.transport_cfg.rendezvous_port > 0 {
+        " --rv-host \"${s.transport_cfg.rendezvous_host}\" --rv-port ${s.transport_cfg.rendezvous_port}"
+    } else { "" }
+    let args_s = "connect --support \"$raw_support\" --name \"${s.local_device}\"$rv_flags --view --codec $codec"
+    let (vh, vpid) = win_spawn_self_child(args_s)
+    if vh == 0 {
+        ui_set_status(mut s, "Failed to launch Support Viewer.", .Danger)
+    } else {
+        win_child_detach(vh)
+        ui_set_status(mut s, "Opened One-Time Support Viewer ($code_disp, PID $vpid, host approval required).", .Ok)
+    }
+}
+
+priv fn fleet_record(mut s: UiAppState, job: FleetJob, move entry: PeerTelemetryEntry, now: u64) {
+    let name = job.peer.name
+    if (s.pending.lookup(name) ?? 0) != job.ticket { return }
+    let _ = s.pending.remove(name)
+    entry.sample.at = now
+    if entry.ok {
+        if s.peer_telemetry.lookup(name) is .Some(prev) {
+            let start = if prev.history.len() > 60 { prev.history.len() - 60 } else { 0 }
+            for i in start..prev.history.len() {
+                let pt = prev.history[i]
+                if now >= pt.at && now - pt.at <= 60000000000 {
+                    entry.history.push(pt)
+                }
+            }
+        }
+        entry.history.push(entry.sample)
+    }
+    s.peer_telemetry.insert(name.clone(), move entry)
+}
+
+priv fn fleet_queue(mut s: UiAppState, idx: u64) {
+    if idx >= s.book.peers.len() { return }
+    let p = s.book.peers[idx]
+    if s.pending.contains(p.name) { return }
+    s.ticket += 1
+    let job = FleetJob { ticket: s.ticket, peer: p.clone() }
+    s.pending.insert(p.name.clone(), s.ticket)
+    if s.headless_mode {
+        fleet_record(mut s, job, PeerTelemetryEntry {
+            ok: true, summary: "278 GiB disk free   /   Policy #2", history: [],
+            sample: FleetPoint { slots: 17, cores: 20, ram: 28672, total: 39936, rtt: 4 }
+        }, std.perf.now_ns())
+    } else {
+        s.jobs.push(move job)
+    }
+}
+
+priv fn fleet_cancel(mut s: UiAppState) {
+    s.sight_ticket = 0
+    s.watch = false
+    s.jobs = []
+    s.pending = Map.new<str, u64>()
+}
+
+priv fn fleet_plot(mut v: ui.View<UiMsg>, key: str, te: PeerTelemetryEntry, metric: u64, ink: ui.Color, grid: ui.Color) {
+    v.canvas(key, ui.Size { w: 170.0, h: 32.0 }, { mut c, _ =>
+        let peak: i64 = 1
+        for pt in te.history { if pt.rtt > peak { peak = pt.rtt } }
+        c.line(ui.canvas.Pt { x: 0.0, y: 30.0 }, ui.canvas.Pt { x: 170.0, y: 30.0 }, ui.canvas.StrokeStyle { ink: grid })
+        let last = ui.canvas.Pt { x: 0.0, y: 0.0 }
+        let prev: u64 = 0
+        for pt in te.history {
+            let value = if metric == 0 { pt.slots.to_f32() / pt.cores.to_f32() }
+                else if metric == 1 { pt.ram.to_f32() / pt.total.to_f32() }
+                else { pt.rtt.to_f32() / peak.to_f32() }
+            let x = 167.0 - (te.sample.at - pt.at).to_f32() / 60000000000.0 * 164.0
+            let y = 29.0 - value * 26.0
+            let point = ui.canvas.Pt { x, y }
+            if prev != 0 && pt.at - prev <= 10000000000 {
+                c.line(last, point, ui.canvas.StrokeStyle { width: 1.7, ink })
+            }
+            c.line(ui.canvas.Pt { x: x - 1.5, y }, ui.canvas.Pt { x: x + 1.5, y }, ui.canvas.StrokeStyle { width: 3.0, ink })
+            last = point
+            prev = pt.at
+        }
+    })
+}
+
+pub fn ui_handle_msg(mut s: UiAppState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
+    if !s.headless_mode && s.host_child_h != 0 && !win_child_is_alive(s.host_child_h) {
+        win_child_detach(s.host_child_h)
+        s.host_child_h = 0
+        s.host_child_pid = 0
+    }
+
+    match msg {
+        .SetTab { idx } => {
+            if idx != 4 { clear_sight(mut s) }
+            if idx != 0 && idx != 4 { fleet_cancel(mut s) }
+            s.active_tab = idx
+            if idx == 2 {
+                s.mesh_pol = mesh_policy_load(s.mesh_policy_path, s.local_device)
+            } else if idx == 3 {
+                s.peer_telemetry = Map.new<str, PeerTelemetryEntry>()
+                s.book = address_book_load(s.peers_path)
+                s.trust = trust_store_load(s.trust_path)
+                s.recent_audit = load_recent_audit_lines(s.audit_path, s.mesh_audit_path)
+            }
+        }
+        .ToggleTheme => {
+            s.dark_theme = !s.dark_theme
+            ui_set_status(mut s, if s.dark_theme { "Switched to Obsidian Dark theme." } else { "Switched to Clinical Light theme." }, .Accent)
+        }
+        .CopyInvite => {
+            let link = ui_current_invite(s)
+            if !s.headless_mode { let _ = clipboard_write_text(link) }
+            ui_set_status(mut s, "Copied invite link to clipboard (pairing code ${s.pairing_code}).", .Ok)
+        }
+        .CopyLocalFp => {
+            if !s.headless_mode { let _ = clipboard_write_text(s.local_fp) }
+            ui_set_status(mut s, "Copied local 64-hex SPKI fingerprint to clipboard.", .Ok)
+        }
+        .InstallApp => {
+            if s.headless_mode {
+                s.is_installed = true
+                ui_set_status(mut s, "Headless install simulated.", .Ok)
+            } else {
+                let (ok, msg_s) = install_haemo_self()
+                s.is_installed = is_haemo_installed()
+                ui_set_status(mut s, msg_s, if ok { .Ok } else { .Danger })
+            }
+        }
+        .UninstallShortcut => {
+            if s.headless_mode {
+                s.is_installed = false
+                ui_set_status(mut s, "Headless uninstall simulated.", .Warn)
+            } else {
+                let (ok, msg_s) = uninstall_haemo_shortcut()
+                s.is_installed = is_haemo_installed()
+                ui_set_status(mut s, msg_s, if ok { .Warn } else { .Danger })
+            }
+        }
+        .HostIpChanged { ch } => { let _ = s.host_ip.apply_change(ch) }
+        .HostPortChanged { ch } => { let _ = s.host_port.apply_change(ch) }
+        .HostNameChanged { ch } => { let _ = s.host_name.apply_change(ch) }
+        .ToggleHosting => {
+            if s.host_child_h != 0 {
+                if !s.headless_mode { win_child_kill(s.host_child_h) }
+                s.host_child_h = 0
+                s.host_child_pid = 0
+                ui_set_status(mut s, "Stopped local Haemo Host.", .Warn)
+            } else {
+                let ip = s.host_ip.value.trim()
+                if !is_safe_bind_ipv4(ip) {
+                    ui_set_status(mut s, "Refused unsafe bind IP '$ip' (use Tailscale 100.x, private LAN, or 127.0.0.1).", .Danger)
+                } else {
+                    let port = parse_u16_or(s.host_port.value, 7443)
+                    let dev = s.host_name.value.trim()
+                    let eff_dev = if dev.is_empty() { s.local_device.clone() } else { dev }
+                    if s.headless_mode {
+                        s.host_child_h = 1
+                        s.host_child_pid = 4242
+                        ui_set_status(mut s, "Hosting active on $ip:$port (device=$eff_dev).", .Ok)
+                    } else {
+                        let args_s = "host --bind $ip --port $port --name \"$eff_dev\" --trust \"${s.trust_path}\" --audit \"${s.audit_path}\" --mesh-policy \"${s.mesh_policy_path}\" --support-store \"${s.support_store_path}\" --loop"
+                        let (h, pid) = win_spawn_self_child(args_s)
+                        if h == 0 {
+                            ui_set_status(mut s, "Failed to start local Haemo Host child process.", .Danger)
+                        } else {
+                            s.host_child_h = h
+                            s.host_child_pid = pid
+                            ui_set_status(mut s, "Hosting live on $ip:$port (PID $pid, 16-way concurrent mTLS 1.3).", .Ok)
+                        }
+                    }
+                }
+            }
+        }
+        .InviteInputChanged { ch } => { let _ = s.invite_input.apply_change(ch) }
+        .ApplyInvite => {
+            let raw_in = s.invite_input.value.trim()
+            let p = parse_any_connect_input(raw_in)
+            if !p.ok {
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
+                ui_set_status(mut s, "Invalid invite or code: ${p.error}", .Danger)
+            } else if p.is_v2_support && is_parsed_support_expired(p, win_now_unix_s()) {
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
+                s.peer_name.set("")
+                s.peer_ip.set("")
+                s.peer_port.set("")
+                s.peer_pin.set("")
+                ui_set_status(mut s, "Rejected expired support invite (${p.short_code}). Request a fresh code from the host.", .Danger)
+            } else if p.is_v2_support {
+                // Always clear stale peer fields so a bare short code never dials a previous target!
+                s.peer_name.set(p.host_name.clone())
+                s.peer_ip.set(p.direct_ip.clone())
+                s.peer_port.set(if p.direct_port > 0 { "${p.direct_port}" } else { "" })
+                s.peer_pin.set(p.host_fp.clone())
+                s.active_support_input = raw_in.clone()
+                s.active_support_code = p.short_code.clone()
+                s.active_support_expires = p.expires_unix_s
+                ui_set_status(mut s, "Loaded one-time support invite (${p.short_code}). Click Connect; host approval is still required.", .Ok)
+            } else {
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
+                if !p.host_name.is_empty() { s.peer_name.set(p.host_name.clone()) }
+                if !p.direct_ip.is_empty() { s.peer_ip.set(p.direct_ip.clone()) }
+                if p.direct_port > 0 { s.peer_port.set("${p.direct_port}") }
+                if !p.host_fp.is_empty() { s.peer_pin.set(p.host_fp.clone()) }
+                ui_set_status(mut s, "Loaded invite for '${p.host_name}' (${p.direct_ip}:${p.direct_port}, pinned ${short_fp_str(p.host_fp)}).", .Ok)
+            }
+        }
+        .SelectSavedPeer { idx } => {
+            if idx < s.book.peers.len() {
+                let p = s.book.peers[idx]
+                s.active_support_input = ""
+                s.active_support_code = ""
+                s.active_support_expires = 0
+                s.peer_name.set(p.name.clone())
+                s.peer_ip.set(p.ip.clone())
+                s.peer_port.set("${p.port}")
+                s.peer_pin.set(p.pin.clone())
+                s.codec_idx = codec_to_idx(p.codec)
+                s.allow_input = p.allow_input
+                s.active_tab = 0
+                s.last_ping_msg = ""
+                ui_set_status(mut s, "Loaded '${p.name}' into Session Composer.", .Accent)
+            }
+        }
+        .QuickConnectPeer { idx } => {
+            if idx < s.book.peers.len() {
+                let p = s.book.peers[idx]
+                ui_launch_viewer_for(mut s, p.ip, p.port, p.name, p.pin, p.codec, p.allow_input, s.stream_audio)
+            }
+        }
+        .Preview => {
+            if s.preview { clear_sight(mut s) } else { s.preview = true }
+        }
+        .SightChanged { ch } => {
+            let _ = s.sight_target.apply_change(ch)
+            clear_sight(mut s)
+            s.preview = true
+        }
+        .ToggleSight => { s.overlay = !s.overlay }
+        .ObserveWindow { idx } => {
+            let target = s.sight_target.value.trim()
+            if idx >= s.book.peers.len() || target.is_empty() || target.len() > 160 || !s.preview || s.active_tab != 4 {
+                ui_set_status(mut s, "Enter a window title covered by the peer’s CUA grant.", .Warn)
+            } else if s.sight_ticket == 0 {
+                s.ticket += 1
+                s.sight_ticket = s.ticket
+                s.jobs.push(FleetJob { ticket: s.ticket, peer: s.book.peers[idx].clone(), window: target.clone() })
+                ui_set_status(mut s, "Requesting a read-only window snapshot…", .Link)
+            }
+        }
+        .InspectNode { name } => {
+            clear_sight(mut s)
+            s.selected_node = name.clone()
+            ui_set_status(mut s, "Inspecting $name. Probe to refresh the snapshot.", .Link)
+        }
+        .ProbePeer { idx } => {
+            fleet_queue(mut s, idx)
+            ui_set_status(mut s, "Probe requested. Results appear on the peer card.", .Link)
+        }
+        .ProbeAllPeers => {
+            for i in 0..s.book.peers.len() { fleet_queue(mut s, i) }
+            ui_set_status(mut s, "Fleet probe requested over pinned mTLS 1.3.", .Link)
+        }
+        .ToggleWatch => {
+            if s.watch {
+                fleet_cancel(mut s)
+                ui_set_status(mut s, "Live refresh paused. Cards show the last sample.", .Link)
+            } else {
+                s.watch = true
+                for i in 0..s.book.peers.len() { fleet_queue(mut s, i) }
+                ui_set_status(mut s, "Refreshing every 5 seconds while Fleet is open.", .Link)
+            }
+        }
+        .Heartbeat => {
+            if s.watch && s.jobs.is_empty() {
+                for i in 0..s.book.peers.len() { fleet_queue(mut s, i) }
+            }
+        }
+        .Reap => {}
+        .PeerNameChanged { ch } => { let _ = s.peer_name.apply_change(ch) }
+        .PeerIpChanged { ch } => { let _ = s.peer_ip.apply_change(ch) }
+        .PeerPortChanged { ch } => { let _ = s.peer_port.apply_change(ch) }
+        .PeerPinChanged { ch } => { let _ = s.peer_pin.apply_change(ch) }
+        .SetCodec { idx } => { s.codec_idx = idx }
+        .ToggleAllowInput => { s.allow_input = !s.allow_input }
+        .ToggleStreamAudio => { s.stream_audio = !s.stream_audio }
+        .TestPeerPing => {
+            let ip = s.peer_ip.value.trim()
+            let port = parse_u16_or(s.peer_port.value, 7443)
+            if !is_safe_bind_ipv4(ip) {
+                ui_set_status(mut s, "Refused unsafe target IP '$ip'.", .Danger)
+            } else if s.headless_mode {
+                s.last_ping_msg = "Reachable: $ip:$port (1 ms)"
+                ui_set_status(mut s, s.last_ping_msg.clone(), .Ok)
+            } else {
+                let ms = tcp_probe_reachable_ms(ip, port)
+                if ms >= 0 {
+                    s.last_ping_msg = "Reachable: $ip:$port (${ms} ms TCP)"
+                    ui_set_status(mut s, s.last_ping_msg.clone(), .Ok)
+                } else {
+                    s.last_ping_msg = "Unreachable: $ip:$port (host not listening or blocked)"
+                    ui_set_status(mut s, s.last_ping_msg.clone(), .Warn)
+                }
+            }
+        }
+        .ConnectViewer => {
+            if !s.active_support_input.is_empty() {
+                let raw_sup = s.active_support_input.clone()
+                let scode = s.active_support_code.clone()
+                let sexp = s.active_support_expires
+                ui_launch_support_viewer(mut s, raw_sup, scode, sexp, codec_from_idx(s.codec_idx))
+            } else {
+                let ip = s.peer_ip.value.trim()
+                let port = parse_u16_or(s.peer_port.value, 7443)
+                let dev = s.peer_name.value.trim()
+                let pin = s.peer_pin.value.trim()
+                ui_launch_viewer_for(mut s, ip, port, dev, pin, codec_from_idx(s.codec_idx), s.allow_input, s.stream_audio)
+            }
+        }
+        .SavePeer => {
+            let name = s.peer_name.value.trim()
+            let ip = s.peer_ip.value.trim()
+            let port = parse_u16_or(s.peer_port.value, 7443)
+            let clean_pin = normalize_spki_pin(s.peer_pin.value)
+            if name.is_empty() || !is_safe_bind_ipv4(ip) || clean_pin.is_empty() {
+                ui_set_status(mut s, "Peer Name, safe IPv4, and a valid 64-hex SPKI pin are required to save.", .Danger)
+            } else {
+                let _ = s.pending.remove(name)
+                let _ = s.peer_telemetry.remove(name)
+                let _ = address_book_upsert(mut s.book, SavedPeer {
+                    name: name.clone(), ip: ip.clone(), port,
+                    pin: clean_pin, codec: codec_from_idx(s.codec_idx), allow_input: s.allow_input
+                })
+                let _ = address_book_save(s.peers_path, s.book)
+                ui_set_status(mut s, "Saved peer '$name' ($ip:$port) to fleet address book.", .Ok)
+            }
+        }
+        .RemoveSavedPeer { name } => {
+            if address_book_remove(mut s.book, name) {
+                let _ = s.pending.remove(name)
+                if s.book.peers.is_empty() { fleet_cancel(mut s) }
+                let _ = s.peer_telemetry.remove(name)
+                let _ = address_book_save(s.peers_path, s.book)
+                ui_set_status(mut s, "Removed saved peer '$name'.", .Warn)
+            }
+        }
+        // --- Agent Mesh Actions ---
+        .ToggleMeshKillSwitch => {
+            s.mesh_pol.kill_switch = !s.mesh_pol.kill_switch
+            let _ = mesh_policy_save(s.mesh_policy_path, s.mesh_pol)
+            if s.mesh_pol.kill_switch {
+                ui_set_status(mut s, "KILL SWITCH ENGAGED: all incoming agent mesh traffic is now blocked.", .Danger)
+            } else {
+                ui_set_status(mut s, "Kill switch cleared: owner agent mesh resumed.", .Ok)
+            }
+        }
+        .SetMeshAttendedOnly => {
+            s.mesh_pol.mode = PRODUCT_MODE_ATTENDED
+            let _ = mesh_policy_save(s.mesh_policy_path, s.mesh_pol)
+            ui_set_status(mut s, "Switched local mode to attended_support (owner mesh paused).", .Warn)
+        }
+        .BumpMeshGeneration => {
+            owner_policy_bump_generation(mut s.mesh_pol)
+            let _ = mesh_policy_save(s.mesh_policy_path, s.mesh_pol)
+            ui_set_status(mut s, "Bumped policy generation to #${s.mesh_pol.policy_generation} (prior delegated tokens invalidated).", .Warn)
+        }
+        .ReloadMeshPolicy => {
+            s.mesh_pol = mesh_policy_load(s.mesh_policy_path, s.local_device)
+            ui_set_status(mut s, "Reloaded mesh policy (gen=#${s.mesh_pol.policy_generation}).", .Accent)
+        }
+        .RevokeMeshGrant { grant_id } => {
+            owner_policy_revoke_grant(mut s.mesh_pol, grant_id)
+            let _ = mesh_policy_save(s.mesh_policy_path, s.mesh_pol)
+            ui_set_status(mut s, "Revoked mesh root grant '$grant_id' (gen=#${s.mesh_pol.policy_generation}).", .Warn)
+        }
+        .PrefillMeshFromPeer { idx } => {
+            if idx < s.book.peers.len() {
+                let p = s.book.peers[idx]
+                s.mesh_lead_actor.set(p.name.clone())
+                s.mesh_lead_fp.set(p.pin.clone())
+                ui_set_status(mut s, "Prefilled Mesh Lead from '${p.name}'. Review scopes and click Approve to save.", .Accent)
+            }
+        }
+        .ApplyMeshPreset { preset } => {
+            if preset == 0 {
+                s.mesh_ttl_hours.set("24"); s.mesh_max_depth.set("2")
+                s.mesh_en_fs = true; s.mesh_en_res = true; s.mesh_en_cmp = true
+                s.mesh_en_agt = true; s.mesh_en_cua = true; s.mesh_en_jea = false
+                ui_set_status(mut s, "Applied preset: Dev Sandbox (24h, depth 2, JEA off). Click Approve to save.", .Accent)
+            } else if preset == 1 {
+                s.mesh_ttl_hours.set("168"); s.mesh_max_depth.set("1")
+                s.mesh_en_fs = false; s.mesh_en_res = true; s.mesh_en_cmp = false
+                s.mesh_en_agt = false; s.mesh_en_cua = false; s.mesh_en_jea = false
+                ui_set_status(mut s, "Applied preset: Telemetry Only (7d, read-only resource health). Click Approve to save.", .Accent)
+            } else {
+                s.mesh_ttl_hours.set("4"); s.mesh_max_depth.set("1")
+                s.mesh_en_fs = false; s.mesh_en_res = true; s.mesh_en_cmp = false
+                s.mesh_en_agt = false; s.mesh_en_cua = true; s.mesh_en_jea = false
+                ui_set_status(mut s, "Applied preset: CUA Window Test (4h, synthetic window + resource). Click Approve to save.", .Accent)
+            }
+        }
+        .MeshMachineChanged { ch } => { let _ = s.mesh_machine.apply_change(ch) }
+        .MeshLeadActorChanged { ch } => { let _ = s.mesh_lead_actor.apply_change(ch) }
+        .MeshLeadFpChanged { ch } => { let _ = s.mesh_lead_fp.apply_change(ch) }
+        .MeshFsRootChanged { ch } => { let _ = s.mesh_fs_root.apply_change(ch) }
+        .MeshCuaWinChanged { ch } => { let _ = s.mesh_cua_win.apply_change(ch) }
+        .MeshTtlChanged { ch } => { let _ = s.mesh_ttl_hours.apply_change(ch) }
+        .MeshDepthChanged { ch } => { let _ = s.mesh_max_depth.apply_change(ch) }
+        .ToggleMeshFs => { s.mesh_en_fs = !s.mesh_en_fs }
+        .ToggleMeshRes => { s.mesh_en_res = !s.mesh_en_res }
+        .ToggleMeshCmp => { s.mesh_en_cmp = !s.mesh_en_cmp }
+        .ToggleMeshAgt => { s.mesh_en_agt = !s.mesh_en_agt }
+        .ToggleMeshCua => { s.mesh_en_cua = !s.mesh_en_cua }
+        .ToggleMeshJea => { s.mesh_en_jea = !s.mesh_en_jea }
+        .ApproveMeshPolicy => {
+            let mach = s.mesh_machine.value.trim()
+            let actor = s.mesh_lead_actor.value.trim()
+            let fp = s.mesh_lead_fp.value.trim()
+            let fs_root = s.mesh_fs_root.value.trim()
+            let cua_win = s.mesh_cua_win.value.trim()
+            if mach.is_empty() || actor.is_empty() {
+                ui_set_status(mut s, "Machine ID and Lead Actor are required.", .Danger)
+            } else if fp.len() != 64 {
+                ui_set_status(mut s, "Lead Peer SPKI must be exactly 64 hex characters.", .Danger)
+            } else {
+                let ttl_h = std.num.parse_u64(s.mesh_ttl_hours.value.trim()) catch { std.Malformed { .. } => 24, std.Overflow { .. } => 24 }
+                let eff_ttl = if ttl_h == 0 || ttl_h > 8760 { 24 } else { ttl_h }
+                let max_d = (std.num.parse_u64(s.mesh_max_depth.value.trim()) catch { std.Malformed { .. } => 2, std.Overflow { .. } => 2 }).to_u32()
+                let scopes = Vec.new<CapabilityScope>()
+                if s.mesh_en_fs && !fs_root.is_empty() {
+                    if !s.headless_mode { let _ = try std.sys.Fs.make_dir_all(fs_root.replace("/", "\\")) }
+                    scopes.push(CapabilityScope { machines: [mach.clone()], service: "fs", resources: [fs_root.clone()], actions: ["list", "stat", "read", "write", "patch", "digest"] })
+                }
+                if s.mesh_en_res {
+                    scopes.push(CapabilityScope { machines: [mach.clone()], service: "resource", resources: ["telemetry:capacity", "telemetry:winblood"], actions: ["sample", "quota", "health", "reserve", "release"] })
+                }
+                if s.mesh_en_cmp && !fs_root.is_empty() {
+                    scopes.push(CapabilityScope { machines: [mach.clone()], service: "compute", resources: [fs_root.clone()], actions: ["check", "test", "run_profile"] })
+                }
+                if s.mesh_en_agt {
+                    scopes.push(CapabilityScope { machines: [mach.clone()], service: "agent", resources: ["harness:native", "harness:codex", "harness:opencode"], actions: ["delegate", "status", "observe", "cancel"] })
+                }
+                if s.mesh_en_cua && !cua_win.is_empty() {
+                    let cw = if cua_win.starts_with("window:") { cua_win.clone() } else { "window:$cua_win" }
+                    scopes.push(CapabilityScope { machines: [mach.clone()], service: "cua", resources: [cw], actions: ["discover", "observe", "act", "verify", "lease"] })
+                }
+                if s.mesh_en_jea {
+                    scopes.push(CapabilityScope { machines: [mach.clone()], service: "admin_jea", resources: ["jea:winget.list", "jea:winget.upgrade"], actions: ["status", "invoke"] })
+                }
+                let next_gen = if s.mesh_pol.policy_generation > 0 { s.mesh_pol.policy_generation + 1 } else { 1 }
+                let now_u = win_now_unix_s()
+                let new_pol = OwnerPolicy {
+                    version: 1,
+                    machine_id: mach.clone(),
+                    mode: PRODUCT_MODE_OWNER_MESH,
+                    policy_generation: next_gen,
+                    kill_switch: false,
+                    owner_fp: s.local_fp.clone(),
+                    root_grants: [
+                        RootGrant {
+                            grant_id: "rg-owner-1",
+                            subject_actor: actor.clone(),
+                            subject_fp: fp.clone(),
+                            scopes,
+                            issued_unix_s: now_u,
+                            expires_unix_s: now_u + eff_ttl * 3600,
+                            max_depth: max_d,
+                            revoked: false
+                        }
+                    ],
+                    revoked_grant_ids: [],
+                    revoked_actors: []
+                }
+                if mesh_policy_save(s.mesh_policy_path, new_pol) {
+                    s.mesh_pol = mesh_policy_load(s.mesh_policy_path, mach)
+                    ui_set_status(mut s, "Approved & saved local owner_agent_mesh policy (gen=#$next_gen, lead='$actor', ttl=${eff_ttl}h).", .Ok)
+                } else {
+                    ui_set_status(mut s, "Failed to save mesh policy to ${s.mesh_policy_path}.", .Danger)
+                }
+            }
+        }
+        // --- Attended Trust & Audit ---
+        .TrustActorChanged { ch } => { let _ = s.trust_actor.apply_change(ch) }
+        .TrustFpChanged { ch } => { let _ = s.trust_fp.apply_change(ch) }
+        .TrustScopesChanged { ch } => { let _ = s.trust_scopes.apply_change(ch) }
+        .EnrollAttendedPeer => {
+            let act = s.trust_actor.value.trim()
+            let fp = s.trust_fp.value.trim()
+            let sc_csv = s.trust_scopes.value.trim()
+            if act.is_empty() || fp.len() != 64 {
+                ui_set_status(mut s, "Actor name and 64-hex SPKI fingerprint required to enroll.", .Danger)
+            } else {
+                let sc: Vec<str> = if sc_csv.is_empty() { ["connect", "view"] } else { sc_csv.split(",") }
+                trust_enroll(mut s.trust, fp.clone(), act.clone(), sc, ["*"], 0)
+                let _ = trust_store_save(s.trust_path, s.trust)
+                s.trust_actor.set("")
+                s.trust_fp.set("")
+                ui_set_status(mut s, "Enrolled attended peer '$act' (${short_fp_str(fp)}).", .Ok)
+            }
+        }
+        .RevokeAttendedPeer { fp } => {
+            if trust_revoke_peer(mut s.trust, fp) {
+                let _ = trust_store_save(s.trust_path, s.trust)
+                ui_set_status(mut s, "Revoked attended peer ${short_fp_str(fp)}.", .Warn)
+            }
+        }
+        .RefreshLogs => {
+            s.recent_audit = load_recent_audit_lines(s.audit_path, s.mesh_audit_path)
+            ui_set_status(mut s, "Refreshed security and mesh audit logs.", .Accent)
+        }
+        // --- Signed Self-Update ---
+        .UpdManifestChanged { ch } => { let _ = s.upd_manifest_field.apply_change(ch) }
+        .UpdPubFpChanged { ch } => { let _ = s.upd_pub_fp_field.apply_change(ch) }
+        .CheckSignedUpdate => {
+            let mp = s.upd_manifest_field.value.trim()
+            let pf = s.upd_pub_fp_field.value.trim()
+            let res = update_check_staged(mp, pf, s.upd_state.active_seq, win_now_unix_s())
+            if res.ok {
+                s.upd_preview_msg = "VERIFIED: ${res.version} (seq #${res.sequence}, channel=${res.channel}, sha=${short_fp_str(res.sha256)})"
+                ui_set_status(mut s, "Signed update verified: ${res.version} (seq #${res.sequence}). Ready to apply.", .Ok)
+            } else {
+                s.upd_preview_msg = "Rejected: ${res.error}"
+                ui_set_status(mut s, "Signed update check failed: ${res.error}", .Warn)
+            }
+        }
+        .ApplySignedUpdate => {
+            let mp = s.upd_manifest_field.value.trim()
+            let pf = s.upd_pub_fp_field.value.trim()
+            let (ok, msg_s, next_st) = update_apply_staged(
+                mp, pf, s.update_state_path, s.update_audit_path,
+                s.install_bin_path, s.update_releases_dir, !s.headless_mode
+            )
+            s.upd_state = next_st
+            s.upd_preview_msg = msg_s.clone()
+            ui_set_status(mut s, msg_s, if ok { .Ok } else { .Danger })
+        }
+        .RollbackSignedUpdate => {
+            let (ok, msg_s, next_st) = update_rollback_installed(
+                s.update_state_path, s.update_audit_path,
+                s.install_bin_path, !s.headless_mode
+            )
+            s.upd_state = next_st
+            s.upd_preview_msg = msg_s.clone()
+            ui_set_status(mut s, msg_s, if ok { .Warn } else { .Danger })
+        }
+        .SetTransportMode { idx } => {
+            let mode = if idx == 1 { "direct_first" } else if idx == 2 { "relay_only" } else { "tailscale_default" }
+            s.transport_cfg.transport_mode = mode.clone()
+            let _ = transport_settings_save(s.settings_path, s.transport_cfg)
+            ui_set_status(mut s, "Transport provider set to '$mode' (saved to settings.json).", .Ok)
+        }
+        .GenerateSupportInvite => {
+            let ip = s.host_ip.value.trim()
+            let port = parse_u16_or(s.host_port.value, 7443)
+            let inv = create_support_invite(
+                s.local_device, s.local_fp, ip, port,
+                s.transport_cfg.rendezvous_host, s.transport_cfg.rendezvous_port,
+                SUPPORT_INVITE_DEFAULT_TTL_S, win_now_unix_s()
+            )
+            // Persist invite to host's shared support-invites.json so live host accepts redemption!
+            let store = support_store_load(s.support_store_path, 20)
+            support_store_register(mut store, inv.clone())
+            let saved = support_store_save(s.support_store_path, store)
+            let rv_note = ""
+            if !s.headless_mode && !s.transport_cfg.rendezvous_host.is_empty() && s.transport_cfg.rendezvous_port > 0 {
+                let lid = WinShim.identity_create(std.bytes.of_str("haemo-local"), 1)
+                if lid != 0 {
+                    if build_signed_offer_for_invite(lid, inv.clone()) is .Some(so) {
+                        let (rok, rerr) = rdv_client_register(s.transport_cfg.rendezvous_host, s.transport_cfg.rendezvous_port, so)
+                        rv_note = if rok { " + registered with rendezvous" } else { " (rendezvous register failed: $rerr)" }
+                    }
+                    WinShim.identity_destroy(lid)
+                }
+            }
+            s.support_code = inv.short_code.clone()
+            s.support_link = format_support_invite_link(inv)
+            s.support_expires = inv.expires_unix_s
+            if saved {
+                ui_set_status(mut s, "Generated & registered 5-min single-use support code ${s.support_code}${rv_note} (host approval still required).", .Ok)
+            } else {
+                ui_set_status(mut s, "Failed to persist support invite store.", .Danger)
+            }
+        }
+        .CopySupportCode => {
+            if !s.headless_mode && !s.support_code.is_empty() { let _ = clipboard_write_text(s.support_code) }
+            ui_set_status(mut s, "Copied short support code ${s.support_code} to clipboard.", .Ok)
+        }
+        .CopySupportLink => {
+            if !s.headless_mode && !s.support_link.is_empty() { let _ = clipboard_write_text(s.support_link) }
+            ui_set_status(mut s, "Copied clickable haemo://support link to clipboard.", .Ok)
+        }
+    }
+    let _ = cmds
+}
+
+pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe, std.tasks.Tasks, ui.WindowHost } {
+    run_blood_desktop_ui_with_url("")
+}
+
+pub fn run_blood_desktop_ui_with_url(initial_url: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe, std.tasks.Tasks, ui.WindowHost } {
+    let dev = std.sys.Env.var("COMPUTERNAME") ?? "haemo-local"
+    let lid = WinShim.identity_create("haemo-local", 1)
+    let lfp = if lid != 0 { identity_fp_str(lid) } else { "" }
+    if lid != 0 { WinShim.identity_destroy(lid) }
+    let pref_ip = detect_preferred_bind_ipv4()
+    let cfg_dir = default_config_dir()
+    let st = ui_state_init(
+        default_peers_path(), default_trust_path(), default_audit_path(),
+        default_mesh_policy_path(), default_mesh_audit_path(),
+        default_update_state_path(), default_update_audit_path(),
+        default_update_releases_dir(), default_install_bin_path(),
+        default_update_staging_manifest_path(),
+        cfg_dir, dev, lfp, pref_ip, is_haemo_installed(), false
+    )
+    if !initial_url.is_empty() {
+        let raw_u = initial_url.trim()
+        st.invite_input.set(raw_u.clone())
+        let parsed = parse_any_connect_input(raw_u)
+        if !parsed.ok {
+            ui_set_status(mut st, "Opened link could not be parsed: ${parsed.error}", .Danger)
+        } else if parsed.is_v2_support && is_parsed_support_expired(parsed, win_now_unix_s()) {
+            st.peer_name.set(""); st.peer_ip.set(""); st.peer_port.set(""); st.peer_pin.set("")
+            ui_set_status(mut st, "Opened support link has expired (${parsed.short_code}). Request a new link from the host.", .Danger)
+        } else if parsed.is_v2_support {
+            st.peer_name.set(parsed.host_name.clone())
+            st.peer_ip.set(parsed.direct_ip.clone())
+            st.peer_port.set(if parsed.direct_port > 0 { "${parsed.direct_port}" } else { "" })
+            st.peer_pin.set(parsed.host_fp.clone())
+            st.active_support_input = raw_u.clone()
+            st.active_support_code = parsed.short_code.clone()
+            st.active_support_expires = parsed.expires_unix_s
+            ui_set_status(mut st, "Opened support invite (${parsed.short_code}). Click Connect; host approval is still required.", .Accent)
+        } else {
+            if !parsed.host_name.is_empty() { st.peer_name.set(parsed.host_name.clone()) }
+            if !parsed.direct_ip.is_empty() { st.peer_ip.set(parsed.direct_ip.clone()) }
+            if parsed.direct_port > 0 { st.peer_port.set("${parsed.direct_port}") }
+            if !parsed.host_fp.is_empty() { st.peer_pin.set(parsed.host_fp.clone()) }
+            ui_set_status(mut st, "Opened invite link for '${parsed.host_name}'. Click Connect to start pinned mTLS 1.3.", .Accent)
+        }
+    }
+    let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
+    defer r.close()
+    // Windows supplies uppercase COMPUTERNAME. Enrollment uses lowercase actor IDs.
+    let local = mesh_ascii_lower(st.local_device)
+    let requests = std.sync.Channel.new<FleetJob>(4)
+    scope(max_concurrency = 4) {
+        let active = Vec.new_linear<std.tasks.Task<Option<(FleetJob, PeerTelemetryEntry)>, std.tasks.NoError>>()
+        while r.next(mut st, { cur, mut sh =>
+            sh.window(ui.app.MAIN, "Haemo Remote — Fleet, Viewer & Agent Mesh", 1080.0, 740.0)
+            if cur.watch { sh.every("fleet", std.time.millis(5000), UiMsg.Heartbeat) }
+            if cur.busy || !cur.jobs.is_empty() { sh.every("results", std.time.millis(100), UiMsg.Reap) }
+        }, { _, cur, mut v =>
+            ui_draw_app(cur, mut v)
+        }, { mut cur, move m, mut cmds =>
+            ui_handle_msg(mut cur, move m, mut cmds)
+        }) {
+            if st.sight_w == 0 && !st.sight_image.is_none() {
+                let old = st.sight_image
+                let _ = r.with_window(ui.app.MAIN, { mut win => win.release_image(old) })
+                st.sight_image = ui.ImageId.none()
+            }
+            let still = Vec.new_linear<std.tasks.Task<Option<(FleetJob, PeerTelemetryEntry)>, std.tasks.NoError>>()
+            while active.len() > 0 {
+                let task = active.pop_linear() catch { NotFound => break }
+                if std.tasks.Task.is_finished(task) {
+                    let .Some((job, entry)) = std.tasks.Task.join_ok(move task) else { continue }
+                    if job.window.is_empty() {
+                        fleet_record(mut st, job, move entry, std.perf.now_ns())
+                    } else if st.sight_ticket == job.ticket {
+                        st.sight_ticket = 0
+                        let old = st.sight_image
+                        let image = ui.ImageId.none()
+                        if entry.frame is .Some(frame) {
+                            let _ = r.with_window(ui.app.MAIN, { mut win =>
+                                image = win.replace_image(old, frame.rgba, frame.w, frame.h)
+                            })
+                            st.sight_w = frame.w
+                            st.sight_h = frame.h
+                            st.sight_boxes = frame.boxes.clone()
+                            if image.is_none() { ui_set_status(mut st, "Window texture upload failed.", .Danger) }
+                            else { ui_set_status(mut st, "Window captured. Agent Sight shows accessible controls.", .Ok) }
+                        } else {
+                            if !old.is_none() { let _ = r.with_window(ui.app.MAIN, { mut win => win.release_image(old) }) }
+                            ui_set_status(mut st, entry.summary, .Warn)
+                        }
+                        st.sight_image = image
+                    }
+                    r.invalidate(ui.app.MAIN)
+                } else { still.push_linear(move task) }
+            }
+            while still.len() > 0 {
+                let task = still.pop_linear() catch { NotFound => break }
+                active.push_linear(move task)
+            }
+            still.drain_with { move task => let _ = std.tasks.Task.join_ok(move task) }
+            while active.len() < 4 && !st.jobs.is_empty() {
+                let job = st.jobs.pop() catch { NotFound => break }
+                if job.window.is_empty() {
+                    if (st.pending.lookup(job.peer.name) ?? 0) != job.ticket { continue }
+                } else if st.sight_ticket != job.ticket { continue }
+                // Each active task consumes exactly one item. The channel holds all four.
+                let _ = requests.try_send(move job)
+                let task = fork {
+                    let next = try requests.recv()
+                    if next is .Ok(item) {
+                        let reply = fleet_request(item, local)
+                        Option.Some((item.clone(), move reply))
+                    } else { Option<(FleetJob, PeerTelemetryEntry)>.None }
+                }
+                active.push_linear(move task)
+            }
+            st.busy = active.len() != 0
+        }
+        if st.host_child_h != 0 { win_child_kill(st.host_child_h) }
+        active.drain_with { move task => let _ = std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.release(move requests)
+    0
+}
+
+// ---------- Automated Headless Pure-Blood UI & Invite Link Tests ----------
+
+test "invite_link_format_and_parse_security" {
+    let fp = "a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45"
+    let link = format_invite_link("Raider Laptop", "100.74.187.46", 7443, fp)
+    assert(link == "haemo://Raider-Laptop@100.74.187.46:7443/$fp")
+    let p = parse_invite_link(link)
+    assert(p.ok)
+    assert(p.name == "Raider-Laptop")
+    assert(p.ip == "100.74.187.46")
+    assert(p.port == 7443)
+    assert(p.pin == fp)
+
+    let bad_pub = parse_invite_link("haemo://evil@8.8.8.8:7443/$fp")
+    assert(!bad_pub.ok)
+    let bad_fp = parse_invite_link("haemo://raider@100.74.187.46:7443/deadbeef")
+    assert(!bad_fp.ok)
+}
+
+test "headless_blood_desktop_ui_workflows" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { WinDll } {
+                provide { WinShim } {
+                provide { ui.WindowHost } {
+                    let tmp = std.r#test.TempDir.with_prefix("haemo_ui_test_") catch { std.sys.IoError { .. } => { assert(false); return } }
+                    let dir = tmp.path()
+                    let fp_local = "88b441cd0ed4dd34252a7787a88b82e22310f809fe63638a28d596040cecb3fc"
+                    let fp_peer  = "a89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45"
+                    let st = ui_state_init(
+                        "$dir/peers.json", "$dir/trust.json", "$dir/audit.jsonl",
+                        "$dir/mesh_policy.json", "$dir/mesh-audit.jsonl",
+                        "$dir/update-state.json", "$dir/update-audit.jsonl",
+                        "$dir/releases", "$dir/haemo.exe", "$dir/staging/haemo-update.json",
+                        dir, "zerorequiem", fp_local, "100.127.29.108", false, true
+                    )
+                    let r = ui.app.Runner.open_headless<ui.app.Main, UiMsg>()
+                    assert(r.next(mut st, { _, mut sh =>
+                        sh.window(ui.app.MAIN, "Haemo Remote Test", 1080.0, 740.0)
+                    }, { _, cur, mut v =>
+                        ui_draw_app(cur, mut v)
+                    }, { mut cur, move m, mut cmds =>
+                        ui_handle_msg(mut cur, move m, mut cmds)
+                    }))
+
+                    // 0. L2-01: ConnectViewer and SavePeer MUST fail closed on empty, short, or non-hex SPKI pin
+                    st.peer_pin.set("")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.book.peers.len() == 0)
+                    st.peer_pin.set("deadbeef")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+                    st.peer_pin.set("z89744797739ed4546862c5cce6b2b278053013528511c9209e16769e8ec5e45")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Refused unpinned connect"))
+
+                    // 1. Parse invite link, save peer, probe fleet telemetry & theme toggle
+                    st.invite_input.set("haemo://raider@100.74.187.46:7443/$fp_peer")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Ok && st.status_msg.contains("pinned=true"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SavePeer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.book.peers.len() == 1)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ProbeAllPeers, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.peer_telemetry.contains("raider"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ToggleTheme, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(!st.dark_theme)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ToggleWatch, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.watch)
+                    assert(r.next(mut st, { _, mut sh => sh.window(ui.app.MAIN, "Fleet", 900.0, 640.0) }, { _, cur, mut v => ui_draw_app(cur, mut v) }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    // Exercise the real queue without starting network workers.
+                    st.headless_mode = false
+                    fleet_queue(mut st, 0)
+                    fleet_queue(mut st, 0)
+                    assert(st.jobs.len() == 1)
+                    let late = st.jobs[0].clone()
+                    st.headless_mode = true
+
+                    // 2. Host & Invite studio view (including One-Time Support code/link & Transport Provider toggle)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(!st.watch && st.pending.is_empty() && st.jobs.is_empty())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.GenerateSupportInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(!st.support_code.is_empty() && st.support_link.starts_with("haemo://support/"))
+                    // L2-03: GenerateSupportInvite persisted the invite to support-invites.json on disk!
+                    let loaded_sup = support_store_load(st.support_store_path, 20)
+                    assert(loaded_sup.invites_by_id.len() == 1)
+                    // L2-03: Applying an expired haemo://support/... link is REJECTED
+                    let exp_link = "haemo://support/sup-expired1?fp=$fp_peer&c=234-567-89A&exp=1000&d=127.0.0.1:7443"
+                    st.invite_input.set(exp_link)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("expired") && st.active_support_input.is_empty())
+                    // L2-03: Applying a bare short code CLEARS stale peer fields and refuses Connect without rendezvous!
+                    st.peer_ip.set("100.74.187.46")
+                    st.peer_pin.set(fp_peer.clone())
+                    st.invite_input.set(st.support_code.clone())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.peer_ip.value.is_empty() && st.peer_pin.value.is_empty() && !st.active_support_input.is_empty())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Danger && st.status_msg.contains("Rendezvous"))
+                    // L2-03: Applying a fresh full support link routes ConnectViewer through support launch!
+                    st.invite_input.set(st.support_link.clone())
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyInvite, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ConnectViewer, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.status_tone == .Ok && st.status_msg.contains("Support viewer launch queued"))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTransportMode { idx: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.transport_cfg.transport_mode == "direct_first")
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTransportMode { idx: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.transport_cfg.transport_mode == "tailscale_default")
+                    fleet_record(mut st, late, probe_error("late failure"), 1)
+                    assert((st.peer_telemetry.lookup("raider") ?? probe_error("missing")).ok)
+                    assert(r.next(mut st, { _, mut sh => sh.window(ui.app.MAIN, "T", 1080.0, 740.0) }, { _, cur, mut v => ui_draw_app(cur, mut v) }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+
+                    // 3. Agent Mesh view: preset -> prefill -> approve -> kill switch -> revoke
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 2 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyMeshPreset { preset: 1 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(!st.mesh_en_fs && st.mesh_en_res)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApplyMeshPreset { preset: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.PrefillMeshFromPeer { idx: 0 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ApproveMeshPolicy, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.mesh_pol.mode == PRODUCT_MODE_OWNER_MESH && st.mesh_pol.root_grants.len() == 1)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.ToggleMeshKillSwitch, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.mesh_pol.kill_switch)
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.RevokeMeshGrant { grant_id: "rg-owner-1" }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.mesh_pol.revoked_grant_ids.contains("rg-owner-1"))
+
+                    // 4. Trust, Updates & Audit view
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.SetTab { idx: 3 }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(r.send(mut st, ui.app.MAIN, UiMsg.CheckSignedUpdate, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    assert(st.upd_preview_msg.contains("manifest_not_found"))
+                    assert(r.next(mut st, { _, mut sh => sh.window(ui.app.MAIN, "T", 1080.0, 740.0) }, { _, cur, mut v => ui_draw_app(cur, mut v) }, { mut cur, move m, mut cmds => ui_handle_msg(mut cur, move m, mut cmds) }))
+                    let _ = try tmp.close()
+                }
+                }
+            }
+        }
+    }
+}
+
+test "fleet capacity requires a matching successful sample" {
+    let body = """
+        {"requestId":"q","contractVersion":"$MESH_CONTRACT_VERSION","service":"resource","action":"sample","policyGeneration":7,"ok":true,"data":{"cpuCores":8,"cpuFreeSlots":3,"ramTotalMiB":8192,"ramAvailMiB":4096,"diskFreeMiB":3000}}
+        """
+    let entry = parse_capacity(body, "q", 13)
+    assert(entry.ok && entry.sample.rtt == 13 && entry.sample.slots == 3)
+    assert(!parse_capacity(body, "other", 13).ok)
+    assert(!parse_capacity(body.replace("4096", "9999"), "q", 13).ok)
+    assert(!parse_capacity(body.replace("true", "false"), "q", 13).ok)
+}

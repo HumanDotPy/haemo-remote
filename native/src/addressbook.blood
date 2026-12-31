@@ -1,0 +1,325 @@
+// Haemo Remote — Pure Blood Saved Address Book, Default Config Paths & Short Pairing Verification Code
+// Stores user-managed computers in %LOCALAPPDATA%\HaemoRemote\peers.json (standard-user, zero registry/admin).
+
+namespace haemo;
+
+@derive(std.Json)
+pub struct SavedPeer {
+    pub name: str
+    pub ip: str
+    pub port: u16
+    pub pin: str
+    pub codec: str
+    pub allow_input: bool
+}
+
+@derive(std.Json)
+pub struct AddressBook {
+    pub peers: Vec<SavedPeer>
+}
+
+pub fn address_book_empty() -> AddressBook {
+    AddressBook { peers: [] }
+}
+
+pub fn default_config_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    let dir = "$base\\HaemoRemote"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+pub fn default_peers_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\peers.json"
+}
+
+pub fn default_trust_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\trust.json"
+}
+
+pub fn default_audit_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\audit.jsonl"
+}
+
+pub fn normalize_spki_pin(raw: str) -> str {
+    let s = ab_lower_ascii(raw.trim())
+    if s.len() != 64 { return "" }
+    let bs: [u8] = s
+    for i in 0..64 {
+        let c = bs[i]
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return "" }
+    }
+    s
+}
+
+pub fn is_valid_spki_pin(raw: str) -> bool {
+    !normalize_spki_pin(raw).is_empty()
+}
+
+pub fn address_book_load(path: str) -> AddressBook needs { std.sys.Fs } {
+    if path.is_empty() { return address_book_empty() }
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return address_book_empty() }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return address_book_empty(),
+        std.Malformed { .. } => return address_book_empty()
+    }
+    let decoded = std.json.decode<AddressBook>(txt) catch { std.json.Bad { .. } => return address_book_empty() }
+    let clean = Vec.new<SavedPeer>()
+    for i in 0..decoded.peers.len() {
+        let p = decoded.peers[i]
+        let cpin = normalize_spki_pin(p.pin)
+        if !cpin.is_empty() {
+            clean.push(SavedPeer {
+                name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+                pin: cpin, codec: p.codec.clone(), allow_input: p.allow_input
+            })
+        }
+    }
+    AddressBook { peers: clean }
+}
+
+pub fn address_book_save(path: str, book: AddressBook) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let clean = Vec.new<SavedPeer>()
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        let cpin = normalize_spki_pin(p.pin)
+        if cpin.is_empty() { return false }
+        clean.push(SavedPeer {
+            name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+            pin: cpin, codec: p.codec.clone(), allow_input: p.allow_input
+        })
+    }
+    let txt = std.json.encode(AddressBook { peers: clean })
+    let _ = try std.sys.write_text(path, txt)
+    true
+}
+
+pub fn address_book_upsert(mut book: AddressBook, move entry: SavedPeer) -> bool {
+    let cpin = normalize_spki_pin(entry.pin)
+    if cpin.is_empty() { return false }
+    entry.pin = cpin
+    let next = Vec.new<SavedPeer>()
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        if p.name != entry.name {
+            next.push(SavedPeer {
+                name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+                pin: p.pin.clone(), codec: p.codec.clone(), allow_input: p.allow_input
+            })
+        }
+    }
+    next.push(move entry)
+    book.peers = next
+    true
+}
+
+pub fn address_book_remove(mut book: AddressBook, name: str) -> bool {
+    let next = Vec.new<SavedPeer>()
+    let removed = false
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        if p.name == name {
+            removed = true
+        } else {
+            next.push(SavedPeer {
+                name: p.name.clone(), ip: p.ip.clone(), port: p.port,
+                pin: p.pin.clone(), codec: p.codec.clone(), allow_input: p.allow_input
+            })
+        }
+    }
+    book.peers = next
+    removed
+}
+
+// Serialize address book into compact newline records for the Win32 GUI list:
+// "name|ip|port|pin|codec|allow_input\n"
+pub fn address_book_to_ui_lines(book: AddressBook) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        let ai = if p.allow_input { "1" } else { "0" }
+        b.push_str("${p.name}|${p.ip}|${p.port}|${p.pin}|${p.codec}|$ai\n")
+    }
+    b.to_str() ?? ""
+}
+
+// Serialize trust store into compact newline records for the Win32 Trust Manager:
+// "actor|fp|revoked|scopes_csv\n"
+pub fn trust_store_to_ui_lines(store: TrustStore) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..store.peers.len() {
+        let p = store.peers[i]
+        let rev = if p.revoked { "1" } else { "0" }
+        let sc = std.text.join(p.scopes.clone(), ",")
+        b.push_str("${p.actor}|${p.peer_fp}|$rev|$sc\n")
+    }
+    b.to_str() ?? ""
+}
+
+// Derive a human-friendly 6-digit visual pairing verification code ("XXX-YYY") from a 64-hex SPKI SHA-256
+@overflow(wrap)
+pub fn pairing_code_from_fp(fp: str) -> str {
+    let b: [u8] = fp
+    if b.len() < 8 { return "000-000" }
+    let h: u64 = 14695981039346656037
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211
+    }
+    let code = h % 1000000
+    let hi = code / 1000
+    let lo = code % 1000
+    let s_hi = if hi < 10 { "00$hi" } else if hi < 100 { "0$hi" } else { "$hi" }
+    let s_lo = if lo < 10 { "00$lo" } else if lo < 100 { "0$lo" } else { "$lo" }
+    "$s_hi-$s_lo"
+}
+
+// ---------- Human-Friendly Invite Links (haemo://[name@]ip:port/fingerprint) ----------
+
+pub struct ParsedInvite {
+    pub ok: bool
+    pub name: str
+    pub ip: str
+    pub port: u16
+    pub pin: str
+    pub error: str
+}
+
+priv fn is_hex_lower_or_upper(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+priv fn ab_lower_ascii(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn format_invite_link(name: str, ip: str, port: u16, fp: str) -> str {
+    let clean_name = name.trim().replace(" ", "-").replace("@", "").replace("/", "")
+    let clean_fp = ab_lower_ascii(fp.trim())
+    if clean_name.is_empty() {
+        "haemo://$ip:$port/$clean_fp"
+    } else {
+        "haemo://$clean_name@$ip:$port/$clean_fp"
+    }
+}
+
+pub fn parse_invite_link(raw: str) -> ParsedInvite {
+    let s = raw.trim()
+    if !s.starts_with("haemo://") {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "invite must start with haemo://" }
+    }
+    let body = s[8..s.len()].clone()
+    let slash_idx = body.find("/") catch { NotFound { .. } => {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "invite missing /<fingerprint>" }
+    } }
+    let authority = body[0..slash_idx].clone()
+    let pin_raw = normalize_spki_pin(body[(slash_idx + 1)..body.len()])
+    if pin_raw.is_empty() {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "fingerprint must be 64 hex chars" }
+    }
+    let name = ""
+    let hostport = authority.clone()
+    let at_pos: i64 = -1
+    let ab: [u8] = authority
+    for i in 0..ab.len() {
+        if ab[i] == 64 { at_pos = i.to_i64(); break }
+    }
+    if at_pos >= 0 {
+        name = authority[0..at_pos.to_u64()].trim()
+        hostport = authority[(at_pos.to_u64() + 1)..authority.len()].clone()
+    }
+    let colon_pos: i64 = -1
+    let hb: [u8] = hostport
+    for i in 0..hb.len() {
+        if hb[i] == 58 { colon_pos = i.to_i64(); break }
+    }
+    let ip = if colon_pos >= 0 { hostport[0..colon_pos.to_u64()].trim() } else { hostport.trim() }
+    let port_u: u64 = if colon_pos >= 0 {
+        std.num.parse_u64(hostport[(colon_pos.to_u64() + 1)..hostport.len()].trim()) catch {
+            std.Malformed { .. } => 0, std.Overflow { .. } => 0
+        }
+    } else { 7443 }
+    if port_u == 0 || port_u > 65535 {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "invalid port" }
+    }
+    if !is_safe_bind_ipv4(ip) {
+        return ParsedInvite { ok: false, name: "", ip: "", port: 7443, pin: "", error: "unsafe or invalid IPv4 address" }
+    }
+    let final_name = if name.is_empty() { ip.clone() } else { name }
+    ParsedInvite { ok: true, name: final_name, ip, port: port_u.to_u16(), pin: pin_raw, error: "" }
+}
+
+// ---------- Standard-User App Installation & Start Menu Shortcut (Zero Downloads Friction) ----------
+
+pub fn default_install_bin_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${default_config_dir()}\\bin"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    "$dir\\haemo.exe"
+}
+
+pub fn default_start_menu_lnk_path() -> str needs { std.sys.Env } {
+    let roaming = std.sys.Env.var("APPDATA") ?? "."
+    "$roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Haemo Remote.lnk"
+}
+
+pub fn is_haemo_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let bin_p = default_install_bin_path()
+    let lnk_p = default_start_menu_lnk_path()
+    let has_bin = std.sys.Fs.exists(bin_p) catch { std.sys.IoError { .. } => false }
+    let has_lnk = std.sys.Fs.exists(lnk_p) catch { std.sys.IoError { .. } => false }
+    has_bin && has_lnk
+}
+
+pub fn install_haemo_self() -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinDll } {
+    let src = win_current_exe_path()
+    if src.is_empty() { return (false, "could not locate current executable") }
+    let dst = default_install_bin_path()
+    let same = ab_lower_ascii(src.replace("/", "\\")) == ab_lower_ascii(dst.replace("/", "\\"))
+    if !same {
+        let bytes = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => return (false, "failed to read current executable")
+        }
+        let stage = "$dst.stage"
+        let ok_w = true
+        try { std.sys.Fs.write(stage, bytes)? } catch { std.sys.IoError { .. } => { ok_w = false } }
+        if !ok_w { return (false, "failed to write staged executable") }
+        if !win_move_replace(stage, dst) {
+            // Windows allows renaming a running .exe even while locked (zero-downtime update!).
+            // Use a tick-unique .old.<tick> name so repeated updates never collide with an older locked process.
+            let old_base = "$dst.old"
+            win_delete_file_quiet(old_base)
+            let tick = WinDll.get_tick_count()
+            let old = "$dst.old.$tick"
+            let moved_old = win_move_replace(dst, old)
+            if !moved_old || !win_move_replace(stage, dst) {
+                win_delete_file_quiet(stage)
+                return (false, "failed to replace installed executable (close running installed Haemo first)")
+            }
+        }
+    }
+    let lnk = default_start_menu_lnk_path()
+    let work_dir = default_config_dir()
+    let ps_cmd = "$$ws = New-Object -ComObject WScript.Shell; $$s = $$ws.CreateShortcut('$lnk'); $$s.TargetPath = '$dst'; $$s.WorkingDirectory = '$work_dir'; $$s.IconLocation = '$dst,0'; $$s.Description = 'Haemo Remote - Blood-Native Remote Desktop and Mesh Agent'; $$s.Save()"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd]
+    cmd.timeout_ns = 10000000000
+    let res = try std.sys.Process.run_status(cmd)
+    if res is .Ok(out) && out.status == .Code(0) {
+        return (true, "Installed to $dst and Start Menu ('Haemo Remote')")
+    }
+    (false, "binary installed to $dst, but Start Menu shortcut creation failed")
+}
+
+pub fn uninstall_haemo_shortcut() -> (bool, str) needs { std.sys.Env, std.sys.Fs, WinDll } {
+    let lnk = default_start_menu_lnk_path()
+    let ex = std.sys.Fs.exists(lnk) catch { std.sys.IoError { .. } => false }
+    if ex { win_delete_file_quiet(lnk) }
+    (true, "Removed Start Menu shortcut (kept config/trust in ${default_config_dir()})")
+}

@@ -1,0 +1,257 @@
+// Haemo Remote — Pure Blood Chunked Streaming File Transfer Engine
+// - Streams arbitrarily large files (up to 1 GiB) in 256 KiB chunks over CHAN_TRANSFER
+// - Constant < 512 KiB RAM via direct Win32 CreateFileW/ReadFile/WriteFile + streaming BCrypt SHA-256
+// - Enforces `file` scope, safe basename validation (zero path traversal), explicit local consent,
+//   quarantined `.part-<rand>` temp staging, full SHA-256 verification before atomic MoveFileExW,
+//   and automatic temp cleanup on abort, mismatch, or session revoke!
+
+namespace haemo;
+
+pub const FILE_CHUNK_BYTES: u64 = 262144 // 256 KiB
+pub const MAX_STREAM_FILE_BYTES: u64 = 1073741824 // 1 GiB
+
+pub struct FileRecvState {
+    pub active: bool
+    pub fh: u64
+    pub part_path: str
+    pub final_path: str
+    pub safe_name: str
+    pub expected_size: u64
+    pub received_bytes: u64
+    pub hasher: Sha256Stream
+}
+
+pub fn file_recv_state_empty() -> FileRecvState {
+    FileRecvState {
+        active: false,
+        fh: 0,
+        part_path: "",
+        final_path: "",
+        safe_name: "",
+        expected_size: 0,
+        received_bytes: 0,
+        hasher: Sha256Stream { alg: 0, hash: 0, ok: false }
+    }
+}
+
+pub fn file_recv_abort(mut st: FileRecvState) needs { WinDll } {
+    if st.fh != 0 && st.fh != std.u64.MAX {
+        let _ = WinDll.close_handle(st.fh)
+        st.fh = 0
+    }
+    sha256_stream_abort(mut st.hasher)
+    if !st.part_path.is_empty() {
+        let wp = std.sys.utf8_to_utf16_nul(st.part_path)
+        let _ = WinDll.delete_file_w(wp)
+    }
+    st.active = false
+    st.part_path = ""
+    st.final_path = ""
+    st.safe_name = ""
+    st.expected_size = 0
+    st.received_bytes = 0
+}
+
+// Host handles KIND_FILE_BEGIN: payload = "<size_u64>|<safe_name>"
+pub fn file_recv_begin(mut st: FileRecvState, payload: [u8], peer_fp: str, audit_path: str, has_scope: bool, auto_approve: bool) -> str needs { std.sys.Fs, WinDll } {
+    file_recv_abort(mut st)
+    if !has_scope { return "denied" }
+    let meta = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return "invalid_request" }
+    let parts = meta.split("|")
+    if parts.len() != 2 { return "invalid_request" }
+    let fsize = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return "invalid_request", std.Overflow { .. } => return "invalid_request" }
+    let fname = parts[1].clone()
+    if fsize > MAX_STREAM_FILE_BYTES || !is_safe_transfer_name(fname) {
+        return "invalid_request"
+    }
+    if !auto_approve {
+        if !prompt_transfer_consent(peer_fp, "Chunked File", "receive", fname, fsize) {
+            audit_record(audit_path, peer_fp, "peer", "deny_transfer", "file.stream", "user_denied")
+            return "denied"
+        }
+    }
+    let _ = try std.sys.Fs.make_dir_all("haemo-staging")
+    let rnd = random_hex_win(8)
+    let part_p = "haemo-staging/.part-$rnd"
+    let final_p = "haemo-staging/$fname"
+    let wp = std.sys.utf8_to_utf16_nul(part_p)
+    // GENERIC_WRITE (0x40000000), CREATE_ALWAYS (2), FILE_ATTRIBUTE_NORMAL (0x80)
+    let fh = WinDll.create_file_w(wp, 0x40000000, 0, 0, 2, 0x80, 0)
+    if fh == 0 || fh == std.u64.MAX {
+        return "io_error"
+    }
+    let h = sha256_stream_open()
+    if !h.ok {
+        let _ = WinDll.close_handle(fh)
+        let _ = WinDll.delete_file_w(wp)
+        return "io_error"
+    }
+    st.active = true
+    st.fh = fh
+    st.part_path = part_p
+    st.final_path = final_p
+    st.safe_name = fname
+    st.expected_size = fsize
+    st.received_bytes = 0
+    st.hasher = h
+    "ok"
+}
+
+// Host handles KIND_FILE_CHUNK: writes raw chunk directly to disk + updates streaming BCrypt SHA-256
+pub fn file_recv_chunk(mut st: FileRecvState, chunk: [u8]) -> bool needs { WinDll } {
+    if !st.active || st.fh == 0 || st.fh == std.u64.MAX { return false }
+    if st.received_bytes + chunk.len() > st.expected_size {
+        file_recv_abort(mut st)
+        return false
+    }
+    if chunk.len() > 0 {
+        let wrote: u32 = 0
+        if WinDll.write_file(st.fh, chunk, chunk.len().to_u32(), mut wrote, 0) == 0 || wrote.to_u64() != chunk.len() {
+            file_recv_abort(mut st)
+            return false
+        }
+        if !sha256_stream_update(mut st.hasher, chunk) {
+            file_recv_abort(mut st)
+            return false
+        }
+        st.received_bytes += chunk.len()
+    }
+    true
+}
+
+// Host handles KIND_FILE_END: verifies byte count + BCrypt SHA-256, then atomically commits .part -> final!
+pub fn file_recv_end(mut st: FileRecvState, payload: [u8], peer_fp: str, audit_path: str) -> str needs { std.sys.Fs, WinDll } {
+    if !st.active { return "invalid_request" }
+    let exp_sha = std.text.from_utf8_slice(payload) ?? ""
+    if st.fh != 0 && st.fh != std.u64.MAX {
+        let _ = WinDll.close_handle(st.fh)
+        st.fh = 0
+    }
+    let got_sha = sha256_stream_finish(mut st.hasher)
+    let ok_size = st.received_bytes == st.expected_size
+    let ok_sha = exp_sha.len() == 64 && got_sha == exp_sha
+    let part_p = st.part_path.clone()
+    let final_p = st.final_path.clone()
+    st.active = false
+    st.part_path = ""
+    st.final_path = ""
+    st.safe_name = ""
+    if !ok_size || !ok_sha {
+        let wp = std.sys.utf8_to_utf16_nul(part_p)
+        let _ = WinDll.delete_file_w(wp)
+        audit_record(audit_path, peer_fp, "peer", "deny_transfer", "file.stream", "hash_mismatch")
+        return "hash_mismatch"
+    }
+    let wp = std.sys.utf8_to_utf16_nul(part_p)
+    let wf = std.sys.utf8_to_utf16_nul(final_p)
+    // MOVEFILE_REPLACE_EXISTING (1) | MOVEFILE_WRITE_THROUGH (8)
+    if WinDll.move_file_ex_w(wp, wf, 9) == 0 {
+        let _ = WinDll.delete_file_w(wp)
+        return "io_error"
+    }
+    audit_record(audit_path, peer_fp, "peer", "allow_transfer", "file.stream", "verified")
+    "ok"
+}
+
+// Extract safe basename from a Windows/POSIX path (pure Blood)
+pub fn path_basename_safe(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let parts = norm.split("/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+// Client streams a local file over CHAN_TRANSFER in 256 KiB chunks with streaming BCrypt SHA-256!
+// Returns (ok, status_msg, total_bytes, sha256_hex)
+pub fn client_send_file_stream(tls: u64, local_path: str) -> (bool, str, u64, str) needs { WinDll, WinShim } {
+    let base = path_basename_safe(local_path)
+    if !is_safe_transfer_name(base) {
+        return (false, "invalid_filename", 0, "")
+    }
+    let wp = std.sys.utf8_to_utf16_nul(local_path)
+    // GENERIC_READ (0x80000000), FILE_SHARE_READ (1), OPEN_EXISTING (3)
+    let fh = WinDll.create_file_w(wp, 0x80000000, 1, 0, 3, 0x80, 0)
+    if fh == 0 || fh == std.u64.MAX {
+        return (false, "open_failed", 0, "")
+    }
+    let sz_i64: i64 = 0
+    if WinDll.get_file_size_ex(fh, mut sz_i64) == 0 || sz_i64 < 0 || sz_i64.to_u64() > MAX_STREAM_FILE_BYTES {
+        let _ = WinDll.close_handle(fh)
+        return (false, "invalid_size", 0, "")
+    }
+    let fsize = sz_i64.to_u64()
+    // 1. Send KIND_FILE_BEGIN and wait for host consent ACK before streaming bytes!
+    let begin_s = "$fsize|$base"
+    if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_BEGIN, begin_s) {
+        let _ = WinDll.close_handle(fh)
+        return (false, "send_failed", 0, "")
+    }
+    let ack1 = tls_recv_frame(tls)
+    let ack1_s = if ack1.ok { std.text.from_utf8(ack1.payload) ?? "" } else { "closed" }
+    if ack1_s != "ok" {
+        let _ = WinDll.close_handle(fh)
+        return (false, ack1_s, 0, "")
+    }
+
+    // 2. Stream chunks + compute BCrypt SHA-256 on the fly
+    let hasher = sha256_stream_open()
+    let buf = alloc_zero_bytes(FILE_CHUNK_BYTES)
+    let sent_total: u64 = 0
+    while sent_total < fsize {
+        let rem = fsize - sent_total
+        let want = if rem > FILE_CHUNK_BYTES { FILE_CHUNK_BYTES } else { rem }
+        let got: u32 = 0
+        if WinDll.read_file(fh, mut buf, want.to_u32(), mut got, 0) == 0 || got == 0 {
+            sha256_stream_abort(mut hasher)
+            let _ = WinDll.close_handle(fh)
+            return (false, "read_failed", sent_total, "")
+        }
+        let slice = buf[0..got.to_u64()]
+        let _ = sha256_stream_update(mut hasher, slice)
+        if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_CHUNK, slice) {
+            sha256_stream_abort(mut hasher)
+            let _ = WinDll.close_handle(fh)
+            return (false, "send_chunk_failed", sent_total, "")
+        }
+        sent_total += got.to_u64()
+    }
+    let _ = WinDll.close_handle(fh)
+    let sha = sha256_stream_finish(mut hasher)
+
+    // 3. Send KIND_FILE_END with 64-hex SHA-256 and wait for verified commit ACK!
+    if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_END, sha) {
+        return (false, "send_end_failed", sent_total, sha)
+    }
+    let ack2 = tls_recv_frame(tls)
+    let ack2_s = if ack2.ok { std.text.from_utf8(ack2.payload) ?? "" } else { "closed" }
+    (ack2_s == "ok", ack2_s, sent_total, sha)
+}
+
+// Compact 24-byte interactive pointer frame encoder/decoder (for drag/hold, middle click, scroll wheel, flush)
+pub fn encode_interactive_input(action: u8, mon_idx: i32, rev: i32, x: i32, y: i32, delta: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_byte(action)
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b.push_u32_le(mon_idx.to_u32())
+    b.push_u32_le(rev.to_u32())
+    b.push_u32_le(x.to_u32())
+    b.push_u32_le(y.to_u32())
+    b.push_u32_le(delta.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn u32_le_at(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+pub fn decode_interactive_input(b: [u8]) -> (bool, u8, i32, i32, i32, i32, i32) {
+    if b.len() != 24 { return (false, 0, 0, 0, 0, 0, 0) }
+    let action = b[0]
+    let mon_idx = u32_le_at(b, 4).to_i32()
+    let rev = u32_le_at(b, 8).to_i32()
+    let x = u32_le_at(b, 12).to_i32()
+    let y = u32_le_at(b, 16).to_i32()
+    let delta = u32_le_at(b, 20).to_i32()
+    (true, action, mon_idx, rev, x, y, delta)
+}

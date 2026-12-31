@@ -1,0 +1,698 @@
+// Haemo Remote + Remote Veins + WinBlood — Real Six-Service All-to-All Mesh Dispatcher (mesh-v1)
+//
+// Wires `mesh_auth.blood` directly into six real, executable, capability-scoped service surfaces:
+//   1. `fs`        : list, stat, read, write, patch, digest (canonical + reparse-safe confinement, atomic write, BCrypt SHA-256)
+//   2. `resource`  : sample, quota, health, reserve, release (live Win32 CPU/RAM/disk + optional WinBlood `zrq-gov` + bounded leases)
+//   3. `compute`   : check, test, build, run_profile, cancel (allowlisted non-shell profiles only: workspace-hash, veins-stats, blood-check/test)
+//   4. `agent`     : delegate, status, observe, cancel (native deterministic jobs + read-only codex/opencode version probes, zero credential forwarding)
+//   5. `cua`       : discover, observe, act, verify, lease (resident Blood UIA + isolated PrintWindow for policy-authorized windows, fail-closed on lock/protected/password)
+//   6. `admin_jea` : status, invoke (separately owner-installed scoped maintenance verbs; fails closed when elevated service/JEA is not installed)
+
+namespace haemo;
+
+pub const MESH_CONTRACT_VERSION: str = "mesh-v1"
+pub const MAX_MESH_FS_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(std.Json)
+pub struct MeshWireRequest {
+    pub contract_version: str
+    pub request_id: str
+    pub machine: str
+    pub service: str
+    pub resource: str
+    pub action: str
+    pub presenter_actor: str
+    pub root_grant_id: str
+    pub chain: Vec<DelegatedLink>
+    pub payload: str         // service-specific JSON object string (or "{}")
+}
+
+@derive(std.Json)
+pub struct ResourceLease {
+    pub lease_id: str
+    pub actor: str
+    pub cpu_slots: u64
+    pub ram_mib: u64
+    pub disk_mib: u64
+    pub expires_unix_s: u64
+}
+
+@derive(std.Json)
+pub struct AgentJobRecord {
+    pub job_id: str
+    pub harness: str
+    pub actor: str
+    pub status: str          // "completed" | "cancelled" | "failed"
+    pub output: str
+    pub digest: str
+    pub elapsed_ms: u64
+}
+
+pub struct MeshRuntime {
+    pub policy_path: str
+    pub audit_path: str
+    pub machine_id: str
+    pub leases: Vec<ResourceLease>
+    pub routes: Vec<LiveRoute> = []
+    pub jobs: Vec<AgentJobRecord>
+    pub lease_seq: u64
+    pub job_seq: u64
+}
+
+pub fn mesh_runtime_new(machine_id: str, policy_path: str, audit_path: str) -> MeshRuntime {
+    MeshRuntime {
+        policy_path: policy_path.clone(),
+        audit_path: audit_path.clone(),
+        machine_id: machine_id.clone(),
+        leases: [],
+        jobs: [],
+        lease_seq: 0,
+        job_seq: 0
+    }
+}
+
+priv fn mesh_ok_json(req_id: str, svc: str, act: str, gen: u64, depth: u32, data_json: str) -> str {
+    "{\"ok\":true,\"contractVersion\":\"$MESH_CONTRACT_VERSION\",\"requestId\":\"${json_escape_str(req_id)}\",\"service\":\"${json_escape_str(svc)}\",\"action\":\"${json_escape_str(act)}\",\"policyGeneration\":$gen,\"effectiveDepth\":$depth,\"data\":$data_json}"
+}
+
+priv fn mesh_err_json(req_id: str, code: str, detail: str, gen: u64) -> str {
+    "{\"ok\":false,\"contractVersion\":\"$MESH_CONTRACT_VERSION\",\"requestId\":\"${json_escape_str(req_id)}\",\"error\":\"${json_escape_str(code)}\",\"detail\":\"${json_escape_str(detail)}\",\"policyGeneration\":$gen}"
+}
+
+priv fn p_str(cur: std.json.Cursor, key: str, def: str) -> str {
+    let f = cur.get_field(key) catch { std.json.Bad { .. } => return def.clone() }
+    let .Some(v) = f else { return def.clone() }
+    v.as_str() catch { std.json.Bad { .. } => def.clone() }
+}
+
+priv fn p_u64(cur: std.json.Cursor, key: str, def: u64) -> u64 {
+    let f = cur.get_field(key) catch { std.json.Bad { .. } => return def }
+    let .Some(v) = f else { return def }
+    v.as_u64() catch { std.json.Bad { .. } => def }
+}
+
+priv fn p_bool(cur: std.json.Cursor, key: str, def: bool) -> bool {
+    let f = cur.get_field(key) catch { std.json.Bad { .. } => return def }
+    let .Some(v) = f else { return def }
+    v.as_bool() catch { std.json.Bad { .. } => def }
+}
+
+// Find the exact approved root resource prefix in `policy` (or leaf chain) confining `target_res`
+// so Windows reparse-point checks verify against the authoritative approved root!
+priv fn find_approved_fs_root(policy: OwnerPolicy, req: MeshRequest) -> Option<str> {
+    let active_scopes: Vec<CapabilityScope> = []
+    if req.chain.len() > 0 {
+        active_scopes = req.chain[req.chain.len() - 1].scopes.clone()
+    } else {
+        for i in 0..policy.root_grants.len() {
+            if policy.root_grants[i].grant_id == req.root_grant_id {
+                active_scopes = policy.root_grants[i].scopes.clone()
+                break
+            }
+        }
+    }
+    for i in 0..active_scopes.len() {
+        let sc = active_scopes[i]
+        if sc.service != req.service || !sc.machines.contains(req.machine) { continue }
+        for ri in 0..sc.resources.len() {
+            if resource_is_confined(req.service, sc.resources[ri], req.resource) {
+                return canonicalize_mesh_resource(req.service, sc.resources[ri])
+            }
+        }
+    }
+    .None
+}
+
+// ---------- Service 1: Capability-Scoped Beyond-UNC Filesystem (`fs`) ----------
+
+priv fn handle_mesh_fs(policy: OwnerPolicy, req: MeshRequest, payload_json: str, gen: u64, depth: u32) -> str needs { std.sys.Fs, WinDll } {
+    let .Some(canon_path) = canonicalize_mesh_resource("fs", req.resource) else {
+        return mesh_err_json(req.request_id, "invalid_resource", "path failed canonical check", gen)
+    }
+    let .Some(canon_root) = find_approved_fs_root(policy, req) else {
+        return mesh_err_json(req.request_id, "scope_denied", "no approved root prefix", gen)
+    }
+    // Reparse-point / symlink escape verification against approved root!
+    if !win_path_reparse_safe(canon_root, canon_path) {
+        return mesh_err_json(req.request_id, "reparse_escape_blocked", "path traverses symlink/junction outside approved root", gen)
+    }
+    let win_path = canon_path.replace("/", "\\")
+    let cur = std.json.Cursor.new(payload_json)
+
+    if req.action == "stat" {
+        let ex = std.sys.Fs.exists(win_path) catch { std.sys.IoError { .. } => false }
+        if !ex {
+            return mesh_ok_json(req.request_id, "fs", "stat", gen, depth, "{\"exists\":false,\"kind\":\"none\",\"size\":0}")
+        }
+        let st_res = try std.sys.Fs.stat(win_path)
+        if st_res is .Ok(st) {
+            let k = if st.kind == .Dir { "dir" } else if st.kind == .File { "file" } else { "other" }
+            return mesh_ok_json(req.request_id, "fs", "stat", gen, depth, "{\"exists\":true,\"kind\":\"$k\",\"size\":${st.len}}")
+        }
+        return mesh_err_json(req.request_id, "io_error", "stat failed", gen)
+    }
+
+    if req.action == "list" {
+        let entries = std.sys.Fs.list(win_path) catch {
+            std.sys.IoError { .. } => return mesh_err_json(req.request_id, "io_error", "directory list failed", gen)
+        }
+        let b = std.bytes.Bytes.with_capacity(1024)
+        b.push_str("{\"path\":\"${json_escape_str(canon_path)}\",\"entries\":[")
+        let emitted: u64 = 0
+        for i in 0..entries.len() {
+            if emitted >= 256 { break }
+            let e = entries[i]
+            if is_forbidden_secret_resource(e.name) { continue }
+            let k = if e.kind == .Dir { "dir" } else if e.kind == .File { "file" } else { "other" }
+            if emitted > 0 { b.push_byte(44) }
+            b.push_str("{\"name\":\"${json_escape_str(e.name)}\",\"kind\":\"$k\"}")
+            emitted += 1
+        }
+        b.push_str("],\"count\":$emitted}")
+        let out = b.to_str() catch { std.Malformed { .. } => "{\"entries\":[]}" }
+        return mesh_ok_json(req.request_id, "fs", "list", gen, depth, out)
+    }
+
+    if req.action == "digest" {
+        let bytes = std.sys.Fs.read(win_path) catch {
+            std.sys.IoError { .. } => return mesh_err_json(req.request_id, "io_error", "failed to read file for digest", gen)
+        }
+        if bytes.len() > MAX_MESH_FS_BYTES {
+            return mesh_err_json(req.request_id, "too_large", "file exceeds 4 MiB mesh cap", gen)
+        }
+        let sha = sha256_hex_win(bytes)
+        return mesh_ok_json(req.request_id, "fs", "digest", gen, depth, "{\"path\":\"${json_escape_str(canon_path)}\",\"bytes\":${bytes.len()},\"sha256\":\"$sha\"}")
+    }
+
+    if req.action == "read" {
+        let bytes = std.sys.Fs.read(win_path) catch {
+            std.sys.IoError { .. } => return mesh_err_json(req.request_id, "io_error", "failed to read file", gen)
+        }
+        if bytes.len() > MAX_MESH_FS_BYTES {
+            return mesh_err_json(req.request_id, "too_large", "file exceeds 4 MiB mesh cap", gen)
+        }
+        let sha = sha256_hex_win(bytes)
+        let want_b64 = p_bool(cur, "base64", false)
+        if want_b64 {
+            let b64 = base64_encode(bytes)
+            return mesh_ok_json(req.request_id, "fs", "read", gen, depth, "{\"path\":\"${json_escape_str(canon_path)}\",\"bytes\":${bytes.len()},\"sha256\":\"$sha\",\"encoding\":\"base64\",\"content\":\"$b64\"}")
+        }
+        let txt = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => {
+                let b64 = base64_encode(bytes)
+                return mesh_ok_json(req.request_id, "fs", "read", gen, depth, "{\"path\":\"${json_escape_str(canon_path)}\",\"bytes\":${bytes.len()},\"sha256\":\"$sha\",\"encoding\":\"base64\",\"content\":\"$b64\"}")
+            }
+        }
+        return mesh_ok_json(req.request_id, "fs", "read", gen, depth, "{\"path\":\"${json_escape_str(canon_path)}\",\"bytes\":${bytes.len()},\"sha256\":\"$sha\",\"encoding\":\"utf8\",\"content\":\"${json_escape_str(txt)}\"}")
+    }
+
+    if req.action == "write" {
+        let content = p_str(cur, "content", "")
+        let raw_bytes = std.bytes.of_str(content)
+        if raw_bytes.len() > MAX_MESH_FS_BYTES {
+            return mesh_err_json(req.request_id, "too_large", "write payload exceeds 4 MiB cap", gen)
+        }
+        // Ensure parent directory exists and is reparse-safe inside canon_root
+        let par_opt = try std.path.parent(canon_path)
+        if par_opt is .Ok(par) {
+            if !resource_is_confined("fs", canon_root, par) {
+                return mesh_err_json(req.request_id, "scope_denied", "parent outside approved root", gen)
+            }
+            let _ = try std.sys.Fs.make_dir_all(par.replace("/", "\\"))
+            if !win_path_reparse_safe(canon_root, par) {
+                return mesh_err_json(req.request_id, "reparse_escape_blocked", "parent directory is a reparse point", gen)
+            }
+        }
+        // Atomic sibling temp write + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)
+        let rnd = random_hex_win(6)
+        let tmp_p = "$win_path.haemo-$rnd.tmp"
+        let wr_ok = true
+        try { std.sys.Fs.write(tmp_p, raw_bytes.clone())? } catch { std.sys.IoError { .. } => { wr_ok = false } }
+        if !wr_ok { return mesh_err_json(req.request_id, "io_error", "atomic temp write failed", gen) }
+        let mv = WinDll.move_file_ex_w(std.sys.utf8_to_utf16_nul(tmp_p), std.sys.utf8_to_utf16_nul(win_path), 0x09)
+        if mv == 0 {
+            let _ = WinDll.delete_file_w(std.sys.utf8_to_utf16_nul(tmp_p))
+            return mesh_err_json(req.request_id, "io_error", "atomic replace failed", gen)
+        }
+        let sha = sha256_hex_win(raw_bytes)
+        return mesh_ok_json(req.request_id, "fs", "write", gen, depth, "{\"path\":\"${json_escape_str(canon_path)}\",\"bytes\":${raw_bytes.len()},\"sha256\":\"$sha\",\"atomic\":true}")
+    }
+
+    if req.action == "patch" {
+        let find_s = p_str(cur, "find", "")
+        let rep_s = p_str(cur, "replace", "")
+        if find_s.is_empty() { return mesh_err_json(req.request_id, "invalid_request", "patch requires non-empty find", gen) }
+        let orig = std.sys.Fs.read_text(win_path) catch {
+            std.sys.IoError { .. } => return mesh_err_json(req.request_id, "io_error", "patch read failed", gen),
+            std.Malformed { .. } => return mesh_err_json(req.request_id, "invalid_request", "file is not UTF-8", gen)
+        }
+        if !orig.contains(find_s) {
+            return mesh_err_json(req.request_id, "not_found", "find text not present", gen)
+        }
+        let updated = orig.replace(find_s, rep_s)
+        let raw_bytes = std.bytes.of_str(updated)
+        let rnd = random_hex_win(6)
+        let tmp_p = "$win_path.haemo-$rnd.tmp"
+        let wr_ok = true
+        try { std.sys.Fs.write(tmp_p, raw_bytes.clone())? } catch { std.sys.IoError { .. } => { wr_ok = false } }
+        if !wr_ok { return mesh_err_json(req.request_id, "io_error", "patch temp write failed", gen) }
+        let mv = WinDll.move_file_ex_w(std.sys.utf8_to_utf16_nul(tmp_p), std.sys.utf8_to_utf16_nul(win_path), 0x09)
+        if mv == 0 {
+            let _ = WinDll.delete_file_w(std.sys.utf8_to_utf16_nul(tmp_p))
+            return mesh_err_json(req.request_id, "io_error", "patch replace failed", gen)
+        }
+        let sha = sha256_hex_win(raw_bytes)
+        return mesh_ok_json(req.request_id, "fs", "patch", gen, depth, "{\"path\":\"${json_escape_str(canon_path)}\",\"bytes\":${raw_bytes.len()},\"sha256\":\"$sha\",\"patched\":true}")
+    }
+
+    mesh_err_json(req.request_id, "unsupported", "unsupported fs action", gen)
+}
+
+// ---------- Service 2: Live Resource Discovery, WinBlood Telemetry & Bounded Reservations (`resource`) ----------
+
+priv fn prune_expired_leases(mut rt: MeshRuntime, now_s: u64) {
+    let kept = Vec.new<ResourceLease>()
+    for i in 0..rt.leases.len() {
+        if rt.leases[i].expires_unix_s > now_s { kept.push(rt.leases[i].clone()) }
+    }
+    rt.leases = kept
+}
+
+priv fn sum_reserved(rt: MeshRuntime) -> (u64, u64, u64) {
+    let c: u64 = 0
+    let r: u64 = 0
+    let d: u64 = 0
+    for i in 0..rt.leases.len() {
+        c += rt.leases[i].cpu_slots
+        r += rt.leases[i].ram_mib
+        d += rt.leases[i].disk_mib
+    }
+    (c, r, d)
+}
+
+priv fn sample_win32_capacity(dir_path: str) -> (u64, u64, u64, u64, u64) needs { WinDll } {
+    let cores = WinDll.get_active_processor_count(65535).to_u64()
+    let i0: u64 = 0
+    let k0: u64 = 0
+    let u0: u64 = 0
+    let _ = WinDll.get_system_times(mut i0, mut k0, mut u0)
+    WinDll.sleep_ms(60)
+    let i1: u64 = 0
+    let k1: u64 = 0
+    let u1: u64 = 0
+    let _ = WinDll.get_system_times(mut i1, mut k1, mut u1)
+    let elap = if k1 >= k0 && u1 >= u0 { (k1 - k0) + (u1 - u0) } else { 0 }
+    let cpu_free = if elap > 0 && i1 >= i0 && (i1 - i0) <= elap { ((i1 - i0) * cores) / elap } else { cores }
+    let mem: Vec<u64> = [64, 0, 0, 0, 0, 0, 0, 0]
+    let _ = WinDll.global_memory_status_ex(mut mem)
+    let ram_total = mem[1] / 1048576
+    let ram_avail = mem[2] / 1048576
+    let free_b: u64 = 0
+    let tot_b: u64 = 0
+    let unused_b: u64 = 0
+    let dpath = if dir_path.is_empty() { "C:\\" } else { dir_path.replace("/", "\\") }
+    let _ = WinDll.get_disk_free_space_ex_w(std.sys.utf8_to_utf16_nul(dpath), mut free_b, mut tot_b, mut unused_b)
+    (cores, cpu_free, ram_total, ram_avail, free_b / 1048576)
+}
+
+priv fn try_winblood_zrq_gov() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("zrq-gov")
+    cmd.args = ["--json"]
+    cmd.timeout_ns = 2000000000
+    let res = try std.sys.Process.run_status(cmd)
+    if res is .Ok(out) && out.status == .Code(0) {
+        let trimmed = out.stdout.trim()
+        if trimmed.starts_with("{") && trimmed.ends_with("}") { return trimmed }
+    }
+    "null"
+}
+
+priv fn handle_mesh_resource(mut rt: MeshRuntime, socket: u64, req: MeshRequest, payload_json: str, now_s: u64, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process, WinDll } {
+    prune_expired_leases(mut rt, now_s)
+    let cur = std.json.Cursor.new(payload_json)
+    let (cores, cpu_free, ram_tot, ram_avail, disk_free) = sample_win32_capacity("C:\\")
+    let (res_cpu, res_ram, res_disk) = sum_reserved(rt)
+    let eff_cpu = if cpu_free > res_cpu { cpu_free - res_cpu } else { 0 }
+    let eff_ram = if ram_avail > res_ram { ram_avail - res_ram } else { 0 }
+    let eff_disk = if disk_free > res_disk { disk_free - res_disk } else { 0 }
+
+    if req.action == "sample" || req.action == "health" || req.action == "quota" {
+        let wb_json = if req.resource == "telemetry:winblood" || p_bool(cur, "includeWinBlood", false) {
+            try_winblood_zrq_gov()
+        } else { "null" }
+        let sessions = if req.chain.is_empty() && p_bool(cur, "includeSessions", false) {
+            std.json.encode(visible_routes(rt, socket, req.presenter_fp, req.root_grant_id, gen, now_s))
+        } else { "null" }
+        let data = "{\"sessions\":$sessions,\"machine\":\"${json_escape_str(rt.machine_id)}\",\"cpuCores\":$cores,\"cpuFreeSlots\":$eff_cpu,\"ramTotalMiB\":$ram_tot,\"ramAvailMiB\":$eff_ram,\"diskFreeMiB\":$eff_disk,\"activeLeases\":${rt.leases.len()},\"reserved\":{\"cpu\":$res_cpu,\"ramMiB\":$res_ram,\"diskMiB\":$res_disk},\"winbloodGov\":$wb_json}"
+        let out_data = if req.action == "health" && !rt.audit_path.is_empty() {
+            let ex = std.sys.Fs.exists(rt.audit_path) catch { std.sys.IoError { .. } => false }
+            if ex {
+                let txt = std.sys.Fs.read_text(rt.audit_path) ?? ""
+                let lines = txt.lines()
+                let total_l: u64 = 0
+                let cua_tail = Vec.new<str>()
+                for i in 0..lines.len() {
+                    let ln = lines[i].trim()
+                    if ln.is_empty() { continue }
+                    total_l += 1
+                    if ln.contains("cua") {
+                        cua_tail.push("\"${json_escape_str(ln)}\"")
+                    }
+                }
+                let start_t = if cua_tail.len() > 12 { cua_tail.len() - 12 } else { 0 }
+                let recent = Vec.new<str>()
+                for i in start_t..cua_tail.len() { recent.push(cua_tail[i].clone()) }
+                let joined = std.text.join(recent, ",")
+                let prefix = data[0..(data.len() - 1)].clone()
+                "$prefix,\"auditTotal\":$total_l,\"recentCuaAudit\":[$joined]}"
+            } else { data }
+        } else { data }
+        return mesh_ok_json(req.request_id, "resource", req.action, gen, depth, out_data)
+    }
+
+    if req.action == "reserve" {
+        let want_cpu = p_u64(cur, "cpuSlots", 1)
+        let want_ram = p_u64(cur, "ramMiB", 256)
+        let want_disk = p_u64(cur, "diskMiB", 64)
+        let ttl_s = p_u64(cur, "ttlS", 60)
+        if ttl_s < 5 || ttl_s > 600 { return mesh_err_json(req.request_id, "invalid_request", "ttlS must be 5..600", gen) }
+        if want_cpu > eff_cpu || want_ram > eff_ram || want_disk > eff_disk {
+            return mesh_err_json(req.request_id, "capacity_exhausted", "requested reservation exceeds available headroom", gen)
+        }
+        rt.lease_seq += 1
+        let lid = "res-${rt.machine_id}-${rt.lease_seq}"
+        let exp = now_s + ttl_s
+        rt.leases.push(ResourceLease {
+            lease_id: lid.clone(), actor: req.presenter_actor.clone(),
+            cpu_slots: want_cpu, ram_mib: want_ram, disk_mib: want_disk, expires_unix_s: exp
+        })
+        let data = "{\"leaseId\":\"$lid\",\"cpuSlots\":$want_cpu,\"ramMiB\":$want_ram,\"diskMiB\":$want_disk,\"expiresUnixS\":$exp}"
+        return mesh_ok_json(req.request_id, "resource", "reserve", gen, depth, data)
+    }
+
+    if req.action == "release" {
+        let lid = p_str(cur, "leaseId", "")
+        let found = false
+        let kept = Vec.new<ResourceLease>()
+        for i in 0..rt.leases.len() {
+            if rt.leases[i].lease_id == lid && rt.leases[i].actor == req.presenter_actor {
+                found = true
+            } else {
+                kept.push(rt.leases[i].clone())
+            }
+        }
+        rt.leases = kept
+        return mesh_ok_json(req.request_id, "resource", "release", gen, depth, "{\"leaseId\":\"${json_escape_str(lid)}\",\"released\":$found}")
+    }
+
+    mesh_err_json(req.request_id, "unsupported", "unsupported resource action", gen)
+}
+
+// ---------- Service 3: Non-Destructive Scoped Compute Profiles (`compute`) ----------
+
+priv fn handle_mesh_compute(policy: OwnerPolicy, req: MeshRequest, payload_json: str, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process, WinDll } {
+    let t0 = std.perf.now_ns()
+    let cur = std.json.Cursor.new(payload_json)
+    let profile = p_str(cur, "profile", "workspace-hash")
+
+    // Pure-Blood non-destructive stats/hash compute profile (works on any confined workspace or profile resource!)
+    if profile == "veins-stats" {
+        let text = p_str(cur, "text", "")
+        let b: [u8] = text
+        let words: u64 = 0
+        let in_w = false
+        for i in 0..b.len() {
+            let ws = b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13
+            if ws { in_w = false } else if !in_w { words += 1; in_w = true }
+        }
+        let sha = sha256_hex_win(b)
+        let elap_ms = (std.perf.now_ns() - t0) / 1000000
+        return mesh_ok_json(req.request_id, "compute", req.action, gen, depth, "{\"profile\":\"veins-stats\",\"bytes\":${b.len()},\"words\":$words,\"sha256\":\"$sha\",\"elapsedMs\":$elap_ms}")
+    }
+
+    // Confined workspace profiles require a real drive-rooted directory inside the approved root
+    let .Some(canon_dir) = canonicalize_mesh_resource("fs", req.resource) else {
+        return mesh_err_json(req.request_id, "invalid_resource", "compute workspace must be a canonical directory", gen)
+    }
+    let .Some(canon_root) = find_approved_fs_root(policy, req) else {
+        return mesh_err_json(req.request_id, "scope_denied", "workspace outside approved root", gen)
+    }
+    if !win_path_reparse_safe(canon_root, canon_dir) {
+        return mesh_err_json(req.request_id, "reparse_escape_blocked", "workspace contains reparse escape", gen)
+    }
+    let win_dir = canon_dir.replace("/", "\\")
+
+    if profile == "workspace-hash" || req.action == "check" && profile == "workspace-hash" {
+        let entries = std.sys.Fs.list(win_dir) catch {
+            std.sys.IoError { .. } => return mesh_err_json(req.request_id, "io_error", "workspace dir unreadable", gen)
+        }
+        let total_bytes: u64 = 0
+        let file_count: u64 = 0
+        let acc = std.bytes.Bytes.with_capacity(512)
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if e.kind != .File || is_forbidden_secret_resource(e.name) { continue }
+            let fp = "$win_dir\\${e.name}"
+            let data = std.sys.Fs.read(fp) catch { std.sys.IoError { .. } => continue }
+            total_bytes += data.len()
+            file_count += 1
+            acc.push_str("${e.name}:${sha256_hex_win(data)}\n")
+        }
+        let manifest_sha = sha256_hex_win(acc.view_of())
+        let elap_ms = (std.perf.now_ns() - t0) / 1000000
+        return mesh_ok_json(req.request_id, "compute", req.action, gen, depth, "{\"profile\":\"workspace-hash\",\"workspace\":\"${json_escape_str(canon_dir)}\",\"files\":$file_count,\"totalBytes\":$total_bytes,\"manifestSha256\":\"$manifest_sha\",\"elapsedMs\":$elap_ms}")
+    }
+
+    if (profile == "blood-check" || profile == "blood-test") && (req.action == "check" || req.action == "test") {
+        let sub = if profile == "blood-test" { "test" } else { "check" }
+        let cmd = std.sys.command("blood")
+        cmd.args = [sub.clone()]
+        cmd.cwd = win_dir
+        cmd.timeout_ns = 30000000000
+        let r = try std.sys.Process.run_status(cmd)
+        let elap_ms = (std.perf.now_ns() - t0) / 1000000
+        if r is .Ok(out) {
+            let exit_ok = out.status == .Code(0)
+            let sample_out = if out.stdout.len() > 512 { out.stdout[0..512].clone() } else { out.stdout.clone() }
+            return mesh_ok_json(req.request_id, "compute", req.action, gen, depth, "{\"profile\":\"$profile\",\"exitOk\":$exit_ok,\"stdout\":\"${json_escape_str(sample_out)}\",\"elapsedMs\":$elap_ms}")
+        }
+        return mesh_err_json(req.request_id, "unavailable", "blood compiler unavailable on target", gen)
+    }
+
+    mesh_err_json(req.request_id, "unsupported", "unknown compute profile '$profile' (shell execution forbidden)", gen)
+}
+
+// ---------- Service 4: Coordinated Agent / Harness Jobs (`agent`) ----------
+
+priv fn probe_local_harness(harness: str) -> (bool, str) needs { std.sys.Process } {
+    if harness == "harness:native" {
+        return (true, "haemo-mesh-v1 native deterministic harness ready")
+    }
+    if harness == "harness:codex" {
+        let cmd = std.sys.command("codex")
+        cmd.args = ["--version"]
+        cmd.timeout_ns = 5000000000
+        let r = try std.sys.Process.run_status(cmd)
+        if r is .Ok(out) && out.status == .Code(0) { return (true, out.stdout.trim()) }
+        return (false, "codex CLI not found on PATH")
+    }
+    if harness == "harness:opencode" {
+        let cmd = std.sys.command("opencode")
+        cmd.args = ["--version"]
+        cmd.timeout_ns = 5000000000
+        let r = try std.sys.Process.run_status(cmd)
+        if r is .Ok(out) && out.status == .Code(0) { return (true, out.stdout.trim()) }
+        return (false, "opencode CLI not found on PATH")
+    }
+    (false, "unsupported harness")
+}
+
+priv fn handle_mesh_agent(mut rt: MeshRuntime, req: MeshRequest, payload_json: str, gen: u64, depth: u32) -> str needs { std.sys.Process, WinDll } {
+    let t0 = std.perf.now_ns()
+    let cur = std.json.Cursor.new(payload_json)
+
+    if req.action == "observe" {
+        let (ok, ver) = probe_local_harness(req.resource)
+        let elap = (std.perf.now_ns() - t0) / 1000000
+        return mesh_ok_json(req.request_id, "agent", "observe", gen, depth, "{\"harness\":\"${json_escape_str(req.resource)}\",\"available\":$ok,\"version\":\"${json_escape_str(ver)}\",\"elapsedMs\":$elap}")
+    }
+
+    if req.action == "status" {
+        let jid = p_str(cur, "jobId", "")
+        for i in 0..rt.jobs.len() {
+            let j = rt.jobs[i]
+            if j.job_id == jid {
+                return mesh_ok_json(req.request_id, "agent", "status", gen, depth, std.json.encode(j))
+            }
+        }
+        return mesh_err_json(req.request_id, "not_found", "agent job not found", gen)
+    }
+
+    if req.action == "cancel" {
+        let jid = p_str(cur, "jobId", "")
+        for i in 0..rt.jobs.len() {
+            if rt.jobs[i].job_id == jid && rt.jobs[i].actor == req.presenter_actor {
+                rt.jobs[i].status = "cancelled"
+                return mesh_ok_json(req.request_id, "agent", "cancel", gen, depth, "{\"jobId\":\"${json_escape_str(jid)}\",\"status\":\"cancelled\"}")
+            }
+        }
+        return mesh_err_json(req.request_id, "not_found", "agent job not found", gen)
+    }
+
+    if req.action == "delegate" {
+        // Non-destructive bounded smoke/native job (zero credential forwarding, zero arbitrary shell!)
+        let prompt = p_str(cur, "prompt", "health")
+        rt.job_seq += 1
+        let jid = "job-${rt.machine_id}-${rt.job_seq}"
+        let (ok, info) = probe_local_harness(req.resource)
+        let out_txt = if req.resource == "harness:native" {
+            let d = sha256_hex_win(prompt)
+            "MESH_NATIVE_OK len=${prompt.len()} sha256=$d"
+        } else {
+            if ok { "HARNESS_READY $info (read-only probe; interactive model execution requires explicit Veins preview/dispatch)" }
+            else { "HARNESS_UNAVAILABLE $info" }
+        }
+        let dig = sha256_hex_win(out_txt)
+        let elap = (std.perf.now_ns() - t0) / 1000000
+        let rec = AgentJobRecord {
+            job_id: jid.clone(), harness: req.resource.clone(), actor: req.presenter_actor.clone(),
+            status: if ok { "completed" } else { "failed" }, output: out_txt, digest: dig, elapsed_ms: elap
+        }
+        if rt.jobs.len() >= 64 { rt.jobs.clear() }
+        rt.jobs.push(rec.clone())
+        return mesh_ok_json(req.request_id, "agent", "delegate", gen, depth, std.json.encode(rec))
+    }
+
+    mesh_err_json(req.request_id, "unsupported", "unsupported agent action", gen)
+}
+
+// ---------- Service 5: Policy-Authorized Desktop Interaction (`cua`) ----------
+
+priv fn handle_mesh_cua(mut eng: HostEngine, req: MeshRequest, payload_json: str, gen: u64, depth: u32) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    // Resource format: "window:<TitleSubstr>" (e.g. "window:Haemo Synthetic Target" or "window:Calculator")
+    if !req.resource.starts_with("window:") || req.resource.len() <= 7 {
+        return mesh_err_json(req.request_id, "invalid_resource", "cua resource must be window:<TitleSubstr>", gen)
+    }
+    let title_sub = req.resource[7..req.resource.len()].clone()
+    let (hwnd, wtitle) = find_window_by_title_substr(title_sub)
+    if hwnd == 0 {
+        return mesh_err_json(req.request_id, "window_not_found", "authorized window '$title_sub' is not currently open", gen)
+    }
+    // Fail-closed protected window check BEFORE registering in transient CUA dispatch!
+    let aff: u32 = 0
+    if WinDll.get_window_display_affinity(hwnd, mut aff) != 0 && (aff == 1 || aff == 0x11) {
+        return mesh_err_json(req.request_id, "protected_window", "target window has WDA_EXCLUDEFROMCAPTURE", gen)
+    }
+
+    // Temporarily bind ONLY this policy-authorized window handle and grant exact CUA scopes for this call!
+    let prev_scopes = eng.session.scopes.clone()
+    let wid = "mesh_win"
+    engine_register_window(mut eng, wid.clone(), hwnd)
+    session_grant_scopes(mut eng.session, ["connect", "view", "window", "inspect", "semantic", "input"])
+
+    // Inject `"window":"mesh_win"` into payload if omitted so callers just pass element/action/options
+    let raw_p = payload_json.trim()
+    let call_p = if raw_p.is_empty() || raw_p == "{}" {
+        "{\"window\":\"$wid\"}"
+    } else if raw_p.starts_with("{") && !raw_p.contains("\"window\"") {
+        "{\"window\":\"$wid\",${raw_p[1..raw_p.len()]}"
+    } else {
+        raw_p
+    }
+    let tool = "cua.${req.action}"
+    let cua_res = cua_dispatch(mut eng, tool, call_p)
+    engine_revoke_window(mut eng, wid)
+    eng.session.scopes = prev_scopes
+
+    // Wrap CUA response inside standard mesh-v1 envelope
+    if cua_res.contains("\"ok\":true") {
+        let data = "{\"matchedTitle\":\"${json_escape_str(wtitle)}\",\"cua\":$cua_res}"
+        return mesh_ok_json(req.request_id, "cua", req.action, gen, depth, data)
+    }
+    mesh_err_json(req.request_id, "cua_failed", cua_res, gen)
+}
+
+// ---------- Service 6: Separately Authorized Scoped Maintenance (`admin_jea`) ----------
+
+priv fn handle_mesh_admin_jea(req: MeshRequest, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process } {
+    // Check whether local owner has explicitly installed the elevated maintenance service / JEA marker
+    let maint_marker = "C:\\ProgramData\\HaemoRemote\\maint-jea-enrolled.json"
+    let installed = std.sys.Fs.exists(maint_marker) catch { std.sys.IoError { .. } => false }
+
+    if req.action == "status" {
+        let data = "{\"verb\":\"${json_escape_str(req.resource)}\",\"elevatedServiceInstalled\":$installed,\"pipe\":\"\\\\\\\\.\\\\pipe\\\\haemo-maint\",\"uacBypass\":false}"
+        return mesh_ok_json(req.request_id, "admin_jea", "status", gen, depth, data)
+    }
+
+    // Read-only non-elevated diagnostic verb (still requires explicit `admin_jea` grant in OwnerPolicy!)
+    if req.resource == "jea:winget.list" {
+        let cmd = std.sys.command("winget")
+        cmd.args = ["--version"]
+        cmd.timeout_ns = 5000000000
+        let r = try std.sys.Process.run_status(cmd)
+        if r is .Ok(out) && out.status == .Code(0) {
+            return mesh_ok_json(req.request_id, "admin_jea", "invoke", gen, depth, "{\"verb\":\"jea:winget.list\",\"wingetVersion\":\"${json_escape_str(out.stdout.trim())}\",\"elevated\":false}")
+        }
+        return mesh_err_json(req.request_id, "unavailable", "winget not available", gen)
+    }
+
+    // Privileged maintenance verbs FAIL CLOSED unless local owner separately installed the elevated JEA/service!
+    if !installed {
+        return mesh_err_json(req.request_id, "maintenance_not_enrolled", "privileged JEA/service not installed on this host; requires separate explicit local owner UAC installation", gen)
+    }
+    mesh_err_json(req.request_id, "pipe_offline", "local maintenance service pipe offline", gen)
+}
+
+// ---------- Authoritative Wire Entry Point (CHAN_MESH / KIND_MESH_REQ -> KIND_MESH_RESP) ----------
+
+pub fn mesh_dispatch_wire(mut rt: MeshRuntime, mut eng: HostEngine, socket: u64, peer_fp: str, raw_wire: [u8]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim } {
+    let txt = std.text.from_utf8_slice(raw_wire) catch {
+        std.Malformed { .. } => return mesh_err_json("", "invalid_request", "non-UTF8 mesh frame", 0)
+    }
+    let wreq = std.json.decode<MeshWireRequest>(txt) catch {
+        std.json.Bad { .. } => return mesh_err_json("", "invalid_request", "malformed mesh-v1 envelope", 0)
+    }
+    if wreq.contract_version != MESH_CONTRACT_VERSION {
+        return mesh_err_json(wreq.request_id, "version_mismatch", "expected contract_version mesh-v1", 0)
+    }
+
+    // Reload local OwnerPolicy per request so instant local revocation / kill-switch takes effect immediately!
+    let policy = mesh_policy_load(rt.policy_path, rt.machine_id)
+    let now_s = win_now_unix_s()
+    let dstat = if eng.synthetic_mode { 1 } else { WinShim.desktop_status() }
+    let locked = (dstat & 1) == 0
+
+    // Presenter fingerprint ALWAYS comes from the authenticated mTLS 1.3 socket, NEVER client claims!
+    let req = MeshRequest {
+        request_id: wreq.request_id.clone(),
+        machine: wreq.machine.clone(),
+        service: wreq.service.clone(),
+        resource: wreq.resource.clone(),
+        action: wreq.action.clone(),
+        presenter_actor: wreq.presenter_actor.clone(),
+        presenter_fp: peer_fp.clone(),
+        root_grant_id: wreq.root_grant_id.clone(),
+        chain: wreq.chain.clone(),
+        desktop_locked: locked,
+        protected_window: false
+    }
+
+    let dec = authorize_mesh_request(policy, req.clone(), now_s, true)
+    let audit_line = mesh_audit_entry_json(policy, req.clone(), dec, now_s)
+    mesh_audit_append(rt.audit_path, audit_line)
+
+    match dec {
+        .Deny { code, detail, generation } => mesh_err_json(req.request_id, deny_wire(code), detail, generation)
+        .Allow { service, depth, generation } => {
+            mesh_route(mut rt, socket, req, policy)
+            match service {
+                .Fs => handle_mesh_fs(policy, req, wreq.payload, generation, depth)
+                .Resource => handle_mesh_resource(mut rt, socket, req, wreq.payload, now_s, generation, depth)
+                .Compute => handle_mesh_compute(policy, req, wreq.payload, generation, depth)
+                .Agent => handle_mesh_agent(mut rt, req, wreq.payload, generation, depth)
+                .Cua => handle_mesh_cua(mut eng, req, wreq.payload, generation, depth)
+                .AdminJea => handle_mesh_admin_jea(req, generation, depth)
+            }
+        }
+    }
+}

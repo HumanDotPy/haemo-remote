@@ -1,0 +1,504 @@
+// Haemo Remote — Pure Blood Native Stdio MCP Server (JSON-RPC 2.0, protocolVersion 2025-06-18)
+// Exposes the exact 12 protocol/v1.json tools to AI agents over stdin/stdout without Node.js.
+
+namespace haemo;
+
+priv fn read_stdin_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    loop () {
+        // Check if buf already contains '\n'
+        let v = buf.view_of()
+        let nl: i64 = -1
+        for i in 0..v.len() {
+            if v[i] == 10 { nl = i.to_i64(); break }
+        }
+        if nl >= 0 {
+            let end_idx = nl.to_u64()
+            let trim_end = if end_idx > 0 && v[end_idx - 1] == 13 { end_idx - 1 } else { end_idx }
+            line.push_bytes(v[0..trim_end])
+            let rest = std.bytes.Bytes.new()
+            if end_idx + 1 < v.len() {
+                rest.push_bytes(v[(end_idx + 1)..v.len()])
+            }
+            buf = rest
+            let s = line.to_str() ?? ""
+            return .Some(s)
+        }
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 {
+            if buf.is_empty() { return .None }
+            let s = buf.to_str() ?? ""
+            buf.clear()
+            return .Some(s)
+        }
+    }
+}
+
+priv fn mcp_write_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn mcp_extract_id_raw(src: [u8]) -> (bool, str) {
+    let cur = std.json.Cursor.new(src)
+    let f = cur.get_field("id") catch { std.json.Bad { .. } => return (false, "null") }
+    let .Some(v) = f else { return (false, "null") }
+    let k = v.kind() catch { std.json.Bad { .. } => return (false, "null") }
+    if k == std.json.Kind.Number {
+        let n = v.as_i64() catch { std.json.Bad { .. } => return (true, "null") }
+        return (true, "$n")
+    }
+    if k == std.json.Kind.Str {
+        let s = v.as_str() catch { std.json.Bad { .. } => return (true, "null") }
+        return (true, "\"${json_escape_str(s)}\"")
+    }
+    (true, "null")
+}
+
+pub fn mcp_tools_list_json() -> str {
+    let methods = all_v1_methods()
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("{\"tools\":[")
+    for i in 0..methods.len() {
+        let m = methods[i]
+        let sc = method_scope(m) ?? "connect"
+        if i > 0 { b.push_byte(44) }
+        b.push_str("{\"name\":\"$m\",\"description\":\"Haemo Remote v1 native tool. Scope: $sc\",\"inputSchema\":{\"type\":\"object\"}}")
+    }
+    b.push_byte(44)
+    b.push_str(cua_mcp_tools_json_fragment())
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{\"tools\":[]}" }
+}
+
+// Emit MCP tools/call result; if CUA observe returned an inline PNG base64, project it as a native MCP image block too!
+priv fn mcp_write_tool_result(id_raw: str, res_json: str) needs { std.sys.Stdio } {
+    let is_err = res_json.contains("\"error\":")
+    let err_flag = if is_err { "true" } else { "false" }
+    let img_b64 = ""
+    let clean_text = res_json.clone()
+    let cur = std.json.Cursor.new(res_json)
+    let sc_opt = cur.get_field("screenshot") catch { std.json.Bad { .. } => .None }
+    if sc_opt is .Some(sc) {
+        let b64_opt = sc.get_field("base64") catch { std.json.Bad { .. } => .None }
+        if b64_opt is .Some(bv) {
+            img_b64 = bv.as_str() ?? ""
+        }
+    }
+    if !img_b64.is_empty() {
+        clean_text = res_json.replace(",\"base64\":\"$img_b64\"", "")
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(clean_text)}\"},{\"type\":\"image\",\"data\":\"$img_b64\",\"mimeType\":\"image/png\"}],\"isError\":$err_flag}}")
+    } else {
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(clean_text)}\"}],\"isError\":$err_flag}}")
+    }
+}
+
+pub struct RemotePeerPool {
+    pub peers_path: str
+    pub client_name: str
+    pub delegation_file: str
+    pub id_handle: u64
+    pub conns: Map<str, u64>
+}
+
+pub fn peer_pool_new(peers_path: str, client_name: str) -> RemotePeerPool {
+    RemotePeerPool {
+        peers_path: peers_path.clone(),
+        client_name: client_name.clone(),
+        delegation_file: "",
+        id_handle: 0,
+        conns: Map.new<str, u64>()
+    }
+}
+
+pub fn peer_pool_close_one(mut pool: RemotePeerPool, machine: str) needs { WinShim } {
+    if pool.conns.remove(machine) is .Some(tls) {
+        if tls != 0 {
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "mcp_close")
+            WinShim.tls_close(tls)
+        }
+    }
+}
+
+pub fn peer_pool_close_all(mut pool: RemotePeerPool) needs { WinShim } {
+    let ks = pool.conns.keys_view()
+    let names = Vec.new<str>()
+    for i in 0..ks.len() { names.push(ks[i].clone()) }
+    for i in 0..names.len() {
+        peer_pool_close_one(mut pool, names[i])
+    }
+    if pool.id_handle != 0 {
+        WinShim.identity_destroy(pool.id_handle)
+        pool.id_handle = 0
+    }
+}
+
+pub fn peer_pool_enrolled_json(pool: RemotePeerPool) -> str needs { std.sys.Fs } {
+    if pool.peers_path.is_empty() { return "[]" }
+    let book = address_book_load(pool.peers_path)
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_byte(91)
+    let emitted: u64 = 0
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        if p.pin.len() != 64 { continue }
+        let pref = p.pin[0..12].clone()
+        let conn = pool.conns.contains(p.name)
+        if emitted > 0 { b.push_byte(44) }
+        b.push_str("{\"machine\":\"${json_escape_str(p.name)}\",\"ip\":\"${json_escape_str(p.ip)}\",\"port\":${p.port},\"pinPrefix\":\"$pref\",\"connected\":$conn}")
+        emitted += 1
+    }
+    b.push_byte(93)
+    b.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, args_txt: str) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    if pool.peers_path.is_empty() {
+        return "{\"ok\":false,\"error\":\"untrusted_machine\",\"detail\":\"no enrolled peers file configured\"}"
+    }
+    let book = address_book_load(pool.peers_path)
+    let found = false
+    let target_ip = ""
+    let target_port: u16 = 0
+    let target_pin = ""
+    for i in 0..book.peers.len() {
+        let p = book.peers[i]
+        let cpin = normalize_spki_pin(p.pin)
+        if p.name == machine && !cpin.is_empty() {
+            found = true
+            target_ip = p.ip.clone()
+            target_port = p.port
+            target_pin = cpin
+            break
+        }
+    }
+    if !found {
+        peer_pool_close_one(mut pool, machine)
+        return "{\"ok\":false,\"error\":\"untrusted_machine\",\"detail\":\"machine not enrolled with pinned fingerprint in peers.json\"}"
+    }
+
+    let tls: u64 = 0
+    if pool.conns.lookup(machine) is .Some(h) {
+        tls = h
+    }
+    if tls == 0 {
+        if pool.id_handle == 0 {
+            let cname = if pool.client_name.is_empty() { "zerorequiem" } else { pool.client_name.clone() }
+            pool.id_handle = WinShim.identity_create(cname, 1)
+            if pool.id_handle == 0 {
+                return "{\"ok\":false,\"error\":\"identity_error\",\"detail\":\"failed to load local CNG identity\"}"
+            }
+        }
+        let sock = tcp_connect_ipv4(target_ip, target_port)
+        if sock == 0 {
+            return "{\"ok\":false,\"error\":\"unreachable\",\"detail\":\"could not connect to enrolled machine\"}"
+        }
+        let (h, _, terr) = tls_connect_pinned(sock, pool.id_handle, target_pin, 10000)
+        if h == 0 {
+            if terr == "spki_pin_mismatch" {
+                return "{\"ok\":false,\"error\":\"pin_mismatch\",\"detail\":\"remote host certificate pin mismatch\"}"
+            }
+            return "{\"ok\":false,\"error\":\"tls_failed\",\"detail\":\"mTLS 1.3 handshake failed ($terr)\"}"
+        }
+        if tls_handshake_hello_client(h, 1, 1) != 1 {
+            WinShim.tls_close(h)
+            return "{\"ok\":false,\"error\":\"protocol_mismatch\",\"detail\":\"v1 handshake failed\"}"
+        }
+        tls = h
+        pool.conns.insert(machine.clone(), tls)
+    }
+
+    // When a per-subagent CNG-signed delegation file is configured, route over CHAN_MESH with the attenuated chain!
+    if !pool.delegation_file.is_empty() {
+        let dtxt = std.sys.Fs.read_text(pool.delegation_file) catch {
+            std.sys.IoError { .. } => return "{\"ok\":false,\"error\":\"delegation_read_failed\"}",
+            std.Malformed { .. } => return "{\"ok\":false,\"error\":\"delegation_malformed\"}"
+        }
+        let link = std.json.decode<DelegatedLink>(dtxt) catch {
+            std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"delegation_invalid_json\"}"
+        }
+        let act_name = if tool.starts_with("cua.") { tool[4..tool.len()].clone() } else { tool.clone() }
+        let res_win = if !link.scopes.is_empty() && !link.scopes[0].resources.is_empty() {
+            link.scopes[0].resources[0].clone()
+        } else { "window:Haemo Synthetic Target" }
+        let menv = MeshWireRequest {
+            contract_version: MESH_CONTRACT_VERSION,
+            request_id: "mcp-del-${std.perf.now_ns()}",
+            machine: machine.clone(),
+            service: "cua",
+            resource: res_win,
+            action: act_name,
+            root_grant_id: link.parent_grant_id.clone(),
+            presenter_actor: link.subject_actor.clone(),
+            chain: [link],
+            payload: args_txt.clone()
+        }
+        if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_REQ, std.json.encode(menv)) {
+            peer_pool_close_one(mut pool, machine)
+            return "{\"ok\":false,\"error\":\"disconnected\",\"detail\":\"remote connection closed during delegated send\"}"
+        }
+        let mresp = tls_recv_frame(tls)
+        if !mresp.ok || mresp.kind == KIND_REVOKE {
+            peer_pool_close_one(mut pool, machine)
+            return "{\"ok\":false,\"error\":\"revoked\",\"detail\":\"remote host revoked or closed delegated session\"}"
+        }
+        return std.text.from_utf8(mresp.payload) catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"bad_response\"}" }
+    }
+
+    let env = "{\"method\":\"${json_escape_str(tool)}\",\"params\":$args_txt}"
+    if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, env) {
+        peer_pool_close_one(mut pool, machine)
+        return "{\"ok\":false,\"error\":\"disconnected\",\"detail\":\"remote connection closed during send\"}"
+    }
+    let resp = tls_recv_frame(tls)
+    if !resp.ok || resp.kind == KIND_REVOKE {
+        peer_pool_close_one(mut pool, machine)
+        return "{\"ok\":false,\"error\":\"revoked\",\"detail\":\"remote host revoked or closed session\"}"
+    }
+    std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"bad_response\"}" }
+}
+
+priv fn extract_machine_arg(args_slice: [u8]) -> str {
+    let cur = std.json.Cursor.new(args_slice)
+    let f = cur.get_field("machine") catch { std.json.Bad { .. } => return "" }
+    let .Some(v) = f else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn inject_enrolled_machines(disc_json: str, enrolled_json: str) -> str {
+    let b: [u8] = disc_json
+    if b.len() < 2 || b[b.len() - 1] != 125 { return disc_json.clone() }
+    let prefix = disc_json[0..(b.len() - 1)].clone()
+    "$prefix,\"enrolledMachines\":$enrolled_json}"
+}
+
+pub fn run_mcp_stdio(mut eng: HostEngine, peers_path: str, client_name: str) needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+    run_mcp_stdio_ex(mut eng, peers_path, client_name, "")
+}
+
+pub fn run_mcp_stdio_ex(mut eng: HostEngine, peers_path: str, client_name: str, delegation_file: str) needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim } {
+    let pool = peer_pool_new(peers_path.clone(), client_name.clone())
+    pool.delegation_file = delegation_file.clone()
+    let in_buf = std.bytes.Bytes.new()
+    let stage: u32 = 0 // 0=init, 1=initialized_wait, 2=ready
+
+    loop () {
+        let .Some(line) = read_stdin_line(mut in_buf) else { break }
+        if line.trim().is_empty() { continue }
+        let raw: [u8] = line
+        if raw.len() > MAX_CONTROL_LINE_BYTES {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Oversized request\"}}")
+            continue
+        }
+        let cur = std.json.Cursor.new(raw)
+        let jv_res = cur.field("jsonrpc") catch {
+            std.json.Bad { .. } => {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+                continue
+            }
+        }
+        let jv = jv_res.as_str() ?? ""
+        let m_res = cur.get_field("method") catch { std.json.Bad { .. } => .None }
+        let .Some(m_cur) = m_res else {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+            continue
+        }
+        let rpc_method = m_cur.as_str() ?? ""
+        let (has_id, id_raw) = mcp_extract_id_raw(raw)
+        if jv != "2.0" || rpc_method.is_empty() {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+            continue
+        }
+        if !has_id {
+            if stage == 1 && rpc_method == "notifications/initialized" { stage = 2 }
+            continue
+        }
+        if rpc_method == "initialize" && stage == 0 {
+            stage = 1
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.2.0-alpha.4\"}}}")
+        } else if rpc_method == "ping" {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
+        } else if stage != 2 {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32600,\"message\":\"Initialize first\"}}")
+        } else if rpc_method == "tools/list" {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":${mcp_tools_list_json()}}")
+        } else if rpc_method == "tools/call" {
+            let p_opt = cur.get_field("params") catch { std.json.Bad { .. } => .None }
+            let .Some(p_cur) = p_opt else {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let name_opt = p_cur.get_field("name") catch { std.json.Bad { .. } => .None }
+            let args_opt = p_cur.get_field("arguments") catch { std.json.Bad { .. } => .None }
+            let .Some(nc) = name_opt else {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let .Some(ac) = args_opt else {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let tname = nc.as_str() ?? ""
+            let a_start = ac.offset()
+            let a_end = find_json_obj_end(raw, a_start)
+            if tname.is_empty() || a_end <= a_start {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let received_ns = std.perf.now_ns()
+            let res_json = if is_cua_tool(tname) {
+                let target_m = extract_machine_arg(raw[a_start..a_end])
+                if !target_m.is_empty() && target_m != "local" {
+                    let args_txt = std.text.from_utf8_slice(raw[a_start..a_end]) catch { std.Malformed { .. } => "{}" }
+                    peer_pool_call_cua(mut pool, target_m, tname, args_txt)
+                } else {
+                    let loc = cua_dispatch(mut eng, tname, raw[a_start..a_end])
+                    if tname == "cua.discover" && !pool.peers_path.is_empty() {
+                        inject_enrolled_machines(loc, peer_pool_enrolled_json(pool))
+                    } else {
+                        loc
+                    }
+                }
+            } else {
+                engine_dispatch(mut eng, tname, raw[a_start..a_end], received_ns)
+            }
+            mcp_write_tool_result(id_raw, res_json)
+        } else {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+        }
+    }
+    peer_pool_close_all(mut pool)
+}
+
+// Remote MCP stdio server: proxies all 12 protocol/v1.json tools over a pinned Schannel mTLS 1.3 link!
+pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_fp: str) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
+    let pinned_fp = normalize_spki_pin(expected_host_fp)
+    if pinned_fp.is_empty() {
+        std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required for remote MCP")
+        return 2
+    }
+    let id = WinShim.identity_create(client_name, 1)
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to load CNG identity '$client_name'")
+        return 1
+    }
+    let sock = tcp_connect_ipv4(host_ip, port)
+    if sock == 0 {
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: could not connect to $host_ip:$port")
+        return 1
+    }
+    let (tls, peer_fp, terr) = tls_connect_pinned(sock, id, pinned_fp, 15000)
+    if tls == 0 {
+        WinShim.identity_destroy(id)
+        if terr == "spki_pin_mismatch" {
+            std.sys.Stdio.eprintln("error: host fingerprint mismatch (got=$peer_fp, expected=$pinned_fp)")
+        } else {
+            std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed ($terr)")
+        }
+        return 1
+    }
+    if tls_handshake_hello_client(tls, 1, 1) != 1 {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: protocol version negotiation failed")
+        return 1
+    }
+
+    let in_buf = std.bytes.Bytes.new()
+    let stage: u32 = 0
+    loop () {
+        let .Some(line) = read_stdin_line(mut in_buf) else { break }
+        if line.trim().is_empty() { continue }
+        let raw: [u8] = line
+        if raw.len() > MAX_CONTROL_LINE_BYTES {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Oversized request\"}}")
+            continue
+        }
+        let cur = std.json.Cursor.new(raw)
+        let jv_res = cur.field("jsonrpc") catch {
+            std.json.Bad { .. } => {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+                continue
+            }
+        }
+        let jv = jv_res.as_str() ?? ""
+        let m_res = cur.get_field("method") catch { std.json.Bad { .. } => .None }
+        let .Some(m_cur) = m_res else {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+            continue
+        }
+        let rpc_method = m_cur.as_str() ?? ""
+        let (has_id, id_raw) = mcp_extract_id_raw(raw)
+        if jv != "2.0" || rpc_method.is_empty() {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+            continue
+        }
+        if !has_id {
+            if stage == 1 && rpc_method == "notifications/initialized" { stage = 2 }
+            continue
+        }
+        if rpc_method == "initialize" && stage == 0 {
+            stage = 1
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.2.0-alpha.4\"}}}")
+        } else if rpc_method == "ping" {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
+        } else if stage != 2 {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32600,\"message\":\"Initialize first\"}}")
+        } else if rpc_method == "tools/list" {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":${mcp_tools_list_json()}}")
+        } else if rpc_method == "tools/call" {
+            let p_opt = cur.get_field("params") catch { std.json.Bad { .. } => .None }
+            let .Some(p_cur) = p_opt else {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let name_opt = p_cur.get_field("name") catch { std.json.Bad { .. } => .None }
+            let args_opt = p_cur.get_field("arguments") catch { std.json.Bad { .. } => .None }
+            let .Some(nc) = name_opt else {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let .Some(ac) = args_opt else {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let tname = nc.as_str() ?? ""
+            let a_start = ac.offset()
+            let a_end = find_json_obj_end(raw, a_start)
+            if tname.is_empty() || a_end <= a_start {
+                mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                continue
+            }
+            let args_txt = std.text.from_utf8_slice(raw[a_start..a_end]) catch { std.Malformed { .. } => "{}" }
+            if is_cua_tool(tname) {
+                let env = "{\"method\":\"${json_escape_str(tname)}\",\"params\":$args_txt}"
+                if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, env) { break }
+                let resp = tls_recv_frame(tls)
+                if !resp.ok { break }
+                let res_json = std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"closed\"}" }
+                mcp_write_tool_result(id_raw, res_json)
+                continue
+            }
+            // Validate v1 params locally before sending over mTLS!
+            match try validate_v1_params(tname, raw[a_start..a_end]) {
+                .Err(_) => {
+                    mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+                    continue
+                },
+                .Ok(_) => ()
+            }
+            let env = "{\"method\":\"${json_escape_str(tname)}\",\"params\":$args_txt}"
+            if !tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, env) { break }
+            let resp = tls_recv_frame(tls)
+            if !resp.ok { break }
+            let res_json = std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"error\":\"closed\"}" }
+            mcp_write_tool_result(id_raw, res_json)
+        } else {
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+        }
+    }
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "mcp_eof")
+    WinShim.tls_close(tls)
+    WinShim.identity_destroy(id)
+    0
+}

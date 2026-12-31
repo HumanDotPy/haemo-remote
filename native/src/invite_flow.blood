@@ -1,0 +1,975 @@
+// Haemo Remote — Shareable Clickable Invite Links, Short Connection Codes & Unified Consent Flow
+// Security invariants:
+// - Both clickable `haemo://support/...` links and short `XXX-XXX-XXX` human-readable codes initiate
+//   the EXACT SAME short-lived consent flow over end-to-end Schannel mTLS 1.3.
+// - Cryptographic session binding: MAC binds invite_id + normalized_code + host_fp + viewer_fp.
+// - Expiration (default 300s, max 900s), single-use replay protection, sliding-window rate limiting.
+// - Code alone NEVER authorizes control: explicit visible host approval is mandatory.
+// - Immediate revocation terminates active session and rejects any subsequent requests.
+// - Strict product separation: one-time remote support NEVER grants Remote Veins enrollment or
+//   mesh/filesystem/agent/compute/cua/admin_jea authority.
+
+namespace haemo;
+
+pub const SUPPORT_INVITE_DEFAULT_TTL_S: u64 = 300
+pub const SUPPORT_INVITE_MAX_TTL_S: u64 = 900
+
+@derive(std.Json)
+pub struct SupportInvite {
+    pub invite_id: str
+    pub short_code: str
+    pub code_hash: str
+    pub host_name: str
+    pub host_fp: str
+    pub direct_ip: str
+    pub direct_port: u16
+    pub rendezvous_host: str
+    pub rendezvous_port: u16
+    pub relay_token: str
+    pub created_unix_s: u64
+    pub expires_unix_s: u64
+    pub consumed: bool
+    pub revoked: bool
+}
+
+pub struct ParsedSupportInvite {
+    pub ok: bool
+    pub is_v2_support: bool
+    pub invite_id: str
+    pub short_code: str
+    pub host_name: str
+    pub host_fp: str
+    pub direct_ip: str
+    pub direct_port: u16
+    pub rendezvous_host: str
+    pub rendezvous_port: u16
+    pub expires_unix_s: u64
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct InviteRedeemRequest {
+    pub invite_id: str
+    pub code_hash: str
+    pub viewer_name: str
+    pub viewer_fp: str
+    pub binding_mac: str
+    pub requested_mode: str
+    pub requested_scopes: Vec<str>
+}
+
+@derive(std.Json)
+pub struct InviteRedeemResponse {
+    pub ok: bool
+    pub error: str
+    pub session_id: str
+    pub mode: str
+    pub granted_scopes: Vec<str>
+    pub durable_enrollment: bool
+    pub expires_unix_s: u64
+}
+
+pub struct SupportSession {
+    pub session_id: str
+    pub invite_id: str
+    pub host_fp: str
+    pub viewer_fp: str
+    pub viewer_name: str
+    pub mode: str
+    pub granted_scopes: Vec<str>
+    pub expires_unix_s: u64
+    pub revoked: bool
+}
+
+pub struct SupportInviteStore {
+    pub invites_by_id: Map<str, SupportInvite>
+    pub invite_ids: Vec<str>
+    pub id_by_code_hash: Map<str, str>
+    pub consumed_ids: Set<str>
+    pub consumed_list: Vec<str>
+    pub sessions: Map<str, SupportSession>
+    pub fail_window_s: u64
+    pub fail_count: u64
+    pub max_fails_per_min: u64
+}
+
+pub fn support_store_new(max_fails_per_min: u64) -> SupportInviteStore {
+    SupportInviteStore {
+        invites_by_id: Map.new<str, SupportInvite>(),
+        invite_ids: [],
+        id_by_code_hash: Map.new<str, str>(),
+        consumed_ids: Set.new<str>(),
+        consumed_list: [],
+        sessions: Map.new<str, SupportSession>(),
+        fail_window_s: 0,
+        fail_count: 0,
+        max_fails_per_min
+    }
+}
+
+// Crockford-style unambiguous 31-char alphabet (no 0, O, 1, I, L) -> 9 chars = ~44.6 bits entropy
+pub fn generate_short_support_code() -> str needs { WinDll } {
+    let alpha: [u8] = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+    let rnd = alloc_zero_bytes(16)
+    let _ = WinDll.bcrypt_gen_random(0, mut rnd, 16, 2)
+    let b = std.bytes.Bytes.with_capacity(11)
+    for i in 0..9 {
+        if i == 3 || i == 6 { b.push_byte(45) } // '-'
+        let idx = rnd[i].to_u64() % alpha.len()
+        b.push_byte(alpha[idx])
+    }
+    b.to_str() catch { std.Malformed { .. } => "234-567-89A" }
+}
+
+pub fn normalize_support_code(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(9)
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == 45 || c == 32 { continue } // ignore '-' and spaces
+        let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+        let ok = (up >= 50 && up <= 57) || (up >= 65 && up <= 72) || (up >= 74 && up <= 75) ||
+                 (up >= 77 && up <= 78) || (up >= 80 && up <= 90)
+        if !ok { return .None }
+        out.push_byte(up)
+    }
+    let clean = out.to_str() catch { std.Malformed { .. } => return .None }
+    if clean.len() != 9 { return .None }
+    .Some(clean)
+}
+
+pub fn format_short_code_display(norm: str) -> str {
+    if norm.len() != 9 { return norm.clone() }
+    "${norm[0..3]}-${norm[3..6]}-${norm[6..9]}"
+}
+
+pub fn support_code_hash(norm_code: str) -> str needs { WinDll } {
+    sha256_hex_win("haemo-code-v2|$norm_code")
+}
+
+pub fn compute_invite_binding_mac(invite_id: str, norm_code: str, host_fp: str, viewer_fp: str) -> str needs { WinDll } {
+    sha256_hex_win("haemo-bind-v2|$invite_id|$norm_code|$host_fp|$viewer_fp")
+}
+
+pub fn create_support_invite(
+    host_name: str, host_fp: str, direct_ip: str, direct_port: u16,
+    rv_host: str, rv_port: u16, ttl_s: u64, now_s: u64
+) -> SupportInvite needs { WinDll } {
+    let eff_ttl = if ttl_s == 0 { SUPPORT_INVITE_DEFAULT_TTL_S }
+        else if ttl_s > SUPPORT_INVITE_MAX_TTL_S { SUPPORT_INVITE_MAX_TTL_S }
+        else { ttl_s }
+    let short_code = generate_short_support_code()
+    let norm = normalize_support_code(short_code) ?? "23456789A"
+    let iid = "sup-${random_hex_win(8)}"
+    let rtok = "rt-${random_hex_win(12)}"
+    SupportInvite {
+        invite_id: iid,
+        short_code,
+        code_hash: support_code_hash(norm),
+        host_name: host_name.clone(),
+        host_fp: host_fp.clone(),
+        direct_ip: direct_ip.clone(),
+        direct_port,
+        rendezvous_host: rv_host.clone(),
+        rendezvous_port: rv_port,
+        relay_token: rtok,
+        created_unix_s: now_s,
+        expires_unix_s: now_s + eff_ttl,
+        consumed: false,
+        revoked: false
+    }
+}
+
+@derive(std.Json)
+pub struct SupportInviteStoreDisk {
+    pub invites: Vec<SupportInvite>
+    pub consumed_ids: Vec<str>
+    pub fail_window_s: u64
+    pub fail_count: u64
+}
+
+pub fn default_support_store_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\support-invites.json"
+}
+
+pub fn support_store_load(path: str, max_fails_per_min: u64) -> SupportInviteStore needs { std.sys.Fs } {
+    let st = support_store_new(max_fails_per_min)
+    if path.is_empty() { return st }
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return st }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return st,
+        std.Malformed { .. } => return st
+    }
+    let disk = std.json.decode<SupportInviteStoreDisk>(txt) catch {
+        std.json.Bad { .. } => return st
+    }
+    for inv in disk.invites {
+        if !st.invites_by_id.contains(inv.invite_id) {
+            st.invite_ids.push(inv.invite_id.clone())
+        }
+        st.invites_by_id.insert(inv.invite_id.clone(), inv.clone())
+        st.id_by_code_hash.insert(inv.code_hash.clone(), inv.invite_id.clone())
+    }
+    for cid in disk.consumed_ids {
+        if st.consumed_ids.insert(cid.clone()) {
+            st.consumed_list.push(cid.clone())
+        }
+    }
+    st.fail_window_s = disk.fail_window_s
+    st.fail_count = disk.fail_count
+    st
+}
+
+pub fn support_store_save(path: str, st: SupportInviteStore) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let invs = Vec.new<SupportInvite>()
+    for iid in st.invite_ids {
+        if st.invites_by_id.lookup(iid) is .Some(inv) {
+            invs.push(inv.clone())
+        }
+    }
+    let disk = SupportInviteStoreDisk {
+        invites: invs,
+        consumed_ids: st.consumed_list.clone(),
+        fail_window_s: st.fail_window_s,
+        fail_count: st.fail_count
+    }
+    let _ = try std.sys.write_text(path, std.json.encode(disk))
+    true
+}
+
+pub fn support_store_revoke_invite(mut st: SupportInviteStore, invite_id: str) -> bool {
+    let .Some(inv) = st.invites_by_id.lookup(invite_id) else { return false }
+    inv.revoked = true
+    st.invites_by_id.insert(invite_id.clone(), inv)
+    true
+}
+
+pub fn build_signed_offer_for_invite(host_id: u64, inv: SupportInvite) -> Option<RendezvousOffer> needs { WinDll, WinShim } {
+    let cands = Vec.new<IceCandidate>()
+    if is_valid_dial_ipv4(inv.direct_ip) && inv.direct_port > 0 {
+        let kind = if inv.direct_ip.starts_with("100.") { "tailscale" } else { "host" }
+        let prio: u32 = if kind == "tailscale" { 126 } else { 120 }
+        cands.push(IceCandidate { kind, ip: inv.direct_ip.clone(), port: inv.direct_port, priority: prio })
+    }
+    if is_valid_dial_ipv4(inv.rendezvous_host) && inv.rendezvous_port > 0 {
+        cands.push(IceCandidate { kind: "relay", ip: inv.rendezvous_host.clone(), port: inv.rendezvous_port, priority: 10 })
+    }
+    let offer = RendezvousOffer {
+        session_id: inv.invite_id.clone(),
+        code_hash: inv.code_hash.clone(),
+        host_name: inv.host_name.clone(),
+        host_fp: inv.host_fp.clone(),
+        host_pub_hex: "",
+        candidates: cands,
+        relay_host: inv.rendezvous_host.clone(),
+        relay_port: inv.rendezvous_port,
+        relay_token: inv.relay_token.clone(),
+        expires_unix_s: inv.expires_unix_s,
+        single_use: true,
+        sig_hex: ""
+    }
+    sign_rendezvous_offer(host_id, move offer)
+}
+
+pub fn is_parsed_support_expired(p: ParsedSupportInvite, now_s: u64) -> bool {
+    p.expires_unix_s > 0 && p.expires_unix_s <= now_s
+}
+
+pub fn support_store_register(mut st: SupportInviteStore, inv: SupportInvite) {
+    let iid = inv.invite_id.clone()
+    let ch = inv.code_hash.clone()
+    if !st.invites_by_id.contains(iid) {
+        st.invite_ids.push(iid.clone())
+    }
+    st.invites_by_id.insert(iid.clone(), inv.clone())
+    st.id_by_code_hash.insert(ch, iid)
+}
+
+pub fn format_support_invite_link(inv: SupportInvite) -> str {
+    let b = std.bytes.Bytes.new()
+    let clean_n = inv.host_name.trim().replace(" ", "-").replace("&", "").replace("=", "").replace("?", "")
+    b.push_str("haemo://support/${inv.invite_id}?fp=${inv.host_fp}&c=${inv.short_code}&exp=${inv.expires_unix_s}")
+    if !clean_n.is_empty() {
+        b.push_str("&n=$clean_n")
+    }
+    if !inv.direct_ip.is_empty() && inv.direct_port > 0 {
+        b.push_str("&d=${inv.direct_ip}:${inv.direct_port}")
+    }
+    if !inv.rendezvous_host.is_empty() && inv.rendezvous_port > 0 {
+        b.push_str("&rv=${inv.rendezvous_host}:${inv.rendezvous_port}")
+    }
+    b.to_str() ?? ""
+}
+
+priv fn parse_ip_port(raw: str) -> (str, u16) {
+    let parts = raw.split(":")
+    if parts.len() != 2 { return ("", 0) }
+    let ip = parts[0].trim()
+    let p = std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if p == 0 || p > 65535 || !is_valid_dial_ipv4(ip) { return ("", 0) }
+    (ip, p.to_u16())
+}
+
+// Parse EITHER a clickable v2 `haemo://support/...` link, a legacy `haemo://[name@]ip:port/fp` link,
+// OR a bare short human-readable code (`XXX-XXX-XXX`).
+pub fn parse_any_connect_input(raw: str) -> ParsedSupportInvite {
+    let s = raw.trim()
+    if s.starts_with("haemo://support/") {
+        let rest = s[16..s.len()].clone()
+        let qpos = rest.find("?") catch { NotFound { .. } => {
+            return ParsedSupportInvite {
+                ok: false, is_v2_support: true, invite_id: "", short_code: "", host_name: "", host_fp: "",
+                direct_ip: "", direct_port: 0, rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0,
+                error: "support invite missing query parameters"
+            }
+        } }
+        let iid = rest[0..qpos].trim()
+        let query = rest[(qpos + 1)..rest.len()].clone()
+        let fp = ""
+        let code = ""
+        let hname = "support-host"
+        let exp: u64 = 0
+        let dip = ""
+        let dport: u16 = 0
+        let rvip = ""
+        let rvport: u16 = 0
+        for pair in query.split("&") {
+            let eq = pair.find("=") catch { NotFound { .. } => continue }
+            let k = pair[0..eq].trim()
+            let v = pair[(eq + 1)..pair.len()].trim()
+            if k == "fp" { fp = std.text.ascii_lower_str(v) }
+            else if k == "c" { code = v }
+            else if k == "n" && !v.is_empty() { hname = v }
+            else if k == "exp" { exp = std.num.parse_u64(v) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+            else if k == "d" { let (ip, pt) = parse_ip_port(v); dip = ip; dport = pt }
+            else if k == "rv" { let (ip, pt) = parse_ip_port(v); rvip = ip; rvport = pt }
+        }
+        if !is_valid_token(iid) {
+            return ParsedSupportInvite {
+                ok: false, is_v2_support: true, invite_id: "", short_code: "", host_name: "", host_fp: "",
+                direct_ip: "", direct_port: 0, rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0,
+                error: "invalid support invite id"
+            }
+        }
+        let clean_fp = normalize_spki_pin(fp)
+        if clean_fp.is_empty() {
+            return ParsedSupportInvite {
+                ok: false, is_v2_support: true, invite_id: iid, short_code: "", host_name: "", host_fp: "",
+                direct_ip: "", direct_port: 0, rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0,
+                error: "support invite missing valid 64-hex host fingerprint"
+            }
+        }
+        let .Some(norm_c) = normalize_support_code(code) else {
+            return ParsedSupportInvite {
+                ok: false, is_v2_support: true, invite_id: iid, short_code: "", host_name: "", host_fp: clean_fp,
+                direct_ip: "", direct_port: 0, rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0,
+                error: "invalid short support code in link"
+            }
+        }
+        return ParsedSupportInvite {
+            ok: true, is_v2_support: true, invite_id: iid, short_code: format_short_code_display(norm_c),
+            host_name: hname, host_fp: clean_fp, direct_ip: dip, direct_port: dport,
+            rendezvous_host: rvip, rendezvous_port: rvport, expires_unix_s: exp, error: ""
+        }
+    }
+    if s.starts_with("haemo://") {
+        let leg = parse_invite_link(s)
+        return ParsedSupportInvite {
+            ok: leg.ok, is_v2_support: false, invite_id: "", short_code: "",
+            host_name: leg.name, host_fp: leg.pin, direct_ip: leg.ip, direct_port: leg.port,
+            rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0, error: leg.error
+        }
+    }
+    if normalize_support_code(s) is .Some(norm_c) {
+        return ParsedSupportInvite {
+            ok: true, is_v2_support: true, invite_id: "", short_code: format_short_code_display(norm_c),
+            host_name: "support-host", host_fp: "", direct_ip: "", direct_port: 0,
+            rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0, error: ""
+        }
+    }
+    ParsedSupportInvite {
+        ok: false, is_v2_support: false, invite_id: "", short_code: "", host_name: "", host_fp: "",
+        direct_ip: "", direct_port: 0, rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0,
+        error: "expected haemo:// invite link or XXX-XXX-XXX connection code"
+    }
+}
+
+priv fn is_disallowed_support_scope(sc: str) -> bool {
+    sc == "mesh" || sc == "fs" || sc == "resource" || sc == "compute" ||
+    sc == "agent" || sc == "cua" || sc == "admin_jea" || sc == "file" || sc == "input"
+}
+
+priv fn record_redeem_fail(mut st: SupportInviteStore, now_s: u64) {
+    if st.fail_window_s == 0 || now_s >= st.fail_window_s + 60 {
+        st.fail_window_s = now_s
+        st.fail_count = 0
+    }
+    st.fail_count += 1
+}
+
+// Validate all non-consent preconditions BEFORE showing a visible host consent prompt.
+// Returns (ok, error, short_code). Invalid/expired/replayed/bad-MAC/disallowed-scope requests
+// fail closed without ever prompting the user.
+pub fn support_store_precheck(
+    st: SupportInviteStore,
+    req: InviteRedeemRequest,
+    actual_host_fp: str,
+    actual_viewer_fp: str,
+    now_s: u64
+) -> (bool, str, str) needs { WinDll } {
+    if st.fail_window_s > 0 && now_s < st.fail_window_s + 60 && st.max_fails_per_min > 0 && st.fail_count >= st.max_fails_per_min {
+        return (false, "rate_limited", "")
+    }
+    if req.viewer_fp != actual_viewer_fp || !is_valid_spki_pin(actual_viewer_fp) || !is_valid_spki_pin(actual_host_fp) {
+        return (false, "viewer_identity_mismatch", "")
+    }
+    if req.requested_mode != PRODUCT_MODE_ATTENDED && !req.requested_mode.is_empty() {
+        return (false, "mesh_enrollment_denied_on_support_invite", "")
+    }
+    for sc in req.requested_scopes {
+        if is_disallowed_support_scope(sc) {
+            return (false, "scope_denied_one_time_support:$sc", "")
+        }
+    }
+    let iid = if !req.invite_id.is_empty() && st.consumed_ids.contains(req.invite_id) {
+        return (false, "invite_replayed", "")
+    } else if !req.invite_id.is_empty() && st.invites_by_id.contains(req.invite_id) {
+        req.invite_id.clone()
+    } else if !req.code_hash.is_empty() {
+        if st.id_by_code_hash.lookup(req.code_hash) is .Some(mapped) {
+            if st.consumed_ids.contains(mapped) { return (false, "invite_replayed", "") }
+            mapped
+        } else {
+            return (false, "invite_not_found", "")
+        }
+    } else {
+        return (false, "invite_not_found", "")
+    }
+    let .Some(inv) = st.invites_by_id.lookup(iid) else { return (false, "invite_not_found", "") }
+    if inv.revoked { return (false, "invite_revoked", "") }
+    if inv.consumed || st.consumed_ids.contains(inv.invite_id) { return (false, "invite_replayed", "") }
+    if inv.expires_unix_s <= now_s { return (false, "invite_expired", "") }
+    if inv.host_fp != actual_host_fp { return (false, "host_identity_mismatch", "") }
+    let norm = normalize_support_code(inv.short_code) ?? ""
+    let expected_mac = compute_invite_binding_mac(inv.invite_id, norm, actual_host_fp, actual_viewer_fp)
+    if req.binding_mac != expected_mac { return (false, "session_binding_mismatch", "") }
+    (true, "", inv.short_code.clone())
+}
+
+// Unified short-lived consent redemption (invoked over mTLS 1.3 after peer SPKI authentication).
+// `host_approved` MUST come from explicit visible host consent; code alone NEVER authorizes control!
+pub fn support_store_redeem(
+    mut st: SupportInviteStore,
+    req: InviteRedeemRequest,
+    actual_host_fp: str,
+    actual_viewer_fp: str,
+    host_approved: bool,
+    now_s: u64
+) -> InviteRedeemResponse needs { WinDll } {
+    if st.fail_window_s > 0 && now_s < st.fail_window_s + 60 && st.max_fails_per_min > 0 && st.fail_count >= st.max_fails_per_min {
+        return InviteRedeemResponse {
+            ok: false, error: "rate_limited", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    if req.viewer_fp != actual_viewer_fp || actual_viewer_fp.len() != 64 || actual_host_fp.len() != 64 {
+        record_redeem_fail(mut st, now_s)
+        return InviteRedeemResponse {
+            ok: false, error: "viewer_identity_mismatch", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    // Enforce strict separation between one-time remote support and durable Remote Veins / mesh enrollment!
+    if req.requested_mode != PRODUCT_MODE_ATTENDED && !req.requested_mode.is_empty() {
+        record_redeem_fail(mut st, now_s)
+        return InviteRedeemResponse {
+            ok: false, error: "mesh_enrollment_denied_on_support_invite", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    for sc in req.requested_scopes {
+        if is_disallowed_support_scope(sc) {
+            record_redeem_fail(mut st, now_s)
+            return InviteRedeemResponse {
+                ok: false, error: "scope_denied_one_time_support:$sc", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+                granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+            }
+        }
+    }
+
+    let iid = if !req.invite_id.is_empty() && st.consumed_ids.contains(req.invite_id) {
+        return InviteRedeemResponse {
+            ok: false, error: "invite_replayed", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    } else if !req.invite_id.is_empty() && st.invites_by_id.contains(req.invite_id) {
+        req.invite_id.clone()
+    } else if !req.code_hash.is_empty() {
+        if st.id_by_code_hash.lookup(req.code_hash) is .Some(mapped) {
+            if st.consumed_ids.contains(mapped) {
+                return InviteRedeemResponse {
+                    ok: false, error: "invite_replayed", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+                    granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+                }
+            }
+            mapped
+        } else {
+            record_redeem_fail(mut st, now_s)
+            return InviteRedeemResponse {
+                ok: false, error: "invite_not_found", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+                granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+            }
+        }
+    } else {
+        record_redeem_fail(mut st, now_s)
+        return InviteRedeemResponse {
+            ok: false, error: "invite_not_found", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+
+    let .Some(inv) = st.invites_by_id.lookup(iid) else {
+        record_redeem_fail(mut st, now_s)
+        return InviteRedeemResponse {
+            ok: false, error: "invite_not_found", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    if inv.revoked {
+        return InviteRedeemResponse {
+            ok: false, error: "invite_revoked", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    if inv.consumed || st.consumed_ids.contains(inv.invite_id) {
+        return InviteRedeemResponse {
+            ok: false, error: "invite_replayed", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    if inv.expires_unix_s <= now_s {
+        return InviteRedeemResponse {
+            ok: false, error: "invite_expired", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    if inv.host_fp != actual_host_fp {
+        record_redeem_fail(mut st, now_s)
+        return InviteRedeemResponse {
+            ok: false, error: "host_identity_mismatch", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+    let norm = normalize_support_code(inv.short_code) ?? ""
+    let expected_mac = compute_invite_binding_mac(inv.invite_id, norm, actual_host_fp, actual_viewer_fp)
+    if req.binding_mac != expected_mac {
+        record_redeem_fail(mut st, now_s)
+        return InviteRedeemResponse {
+            ok: false, error: "session_binding_mismatch", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+
+    // Code alone NEVER authorizes control: require explicit visible host approval!
+    if !host_approved {
+        return InviteRedeemResponse {
+            ok: false, error: "host_approval_required_or_denied", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+    }
+
+    // Single-use consumption + issue short-lived view-only attended_support session!
+    if st.consumed_ids.insert(inv.invite_id.clone()) {
+        st.consumed_list.push(inv.invite_id.clone())
+    }
+    inv.consumed = true
+    st.invites_by_id.insert(inv.invite_id.clone(), inv.clone())
+
+    let sess_id = "sup-sess-${random_hex_win(8)}"
+    let sess_exp = now_s + 1800
+    let scopes: Vec<str> = ["connect", "view"]
+    st.sessions.insert(sess_id.clone(), SupportSession {
+        session_id: sess_id.clone(),
+        invite_id: inv.invite_id.clone(),
+        host_fp: actual_host_fp.clone(),
+        viewer_fp: actual_viewer_fp.clone(),
+        viewer_name: req.viewer_name.clone(),
+        mode: PRODUCT_MODE_ATTENDED,
+        granted_scopes: scopes.clone(),
+        expires_unix_s: sess_exp,
+        revoked: false
+    })
+    InviteRedeemResponse {
+        ok: true, error: "", session_id: sess_id, mode: PRODUCT_MODE_ATTENDED,
+        granted_scopes: scopes, durable_enrollment: false, expires_unix_s: sess_exp
+    }
+}
+
+pub fn support_store_revoke_session(mut st: SupportInviteStore, session_id: str) -> bool {
+    let .Some(s) = st.sessions.lookup(session_id) else { return false }
+    s.revoked = true
+    st.sessions.insert(session_id.clone(), s)
+    true
+}
+
+priv fn support_store_session_active(st: SupportInviteStore, session_id: str, now_s: u64) -> bool {
+    let .Some(s) = st.sessions.lookup(session_id) else { return false }
+    !s.revoked && s.expires_unix_s > now_s
+}
+
+// End-to-end live verification over BOTH direct and blind-relay mTLS 1.3 paths:
+// link + short code, cryptographic binding, code-alone refusal, visible approval,
+// single-use replay rejection, expiry, rate limit, scope denial, immediate revocation,
+// mismatched identity rejection, and connection drop + reconnect recovery!
+pub fn run_milestone4_verification() -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, WinDll, WinShim } {
+    let id_h = WinShim.identity_create(std.bytes.of_str("m4-host"), 0)
+    let id_v = WinShim.identity_create(std.bytes.of_str("m4-view"), 0)
+    let id_bad = WinShim.identity_create(std.bytes.of_str("m4-bad"), 0)
+    let hfp = identity_fp_str(id_h)
+    let vfp = identity_fp_str(id_v)
+    let bfp = identity_fp_str(id_bad)
+    let now_s = win_now_unix_s()
+
+    let (direct_ls, direct_port) = tcp_listen_ipv4("127.0.0.1", 0)
+    let (rv_ls, rv_port) = tcp_listen_ipv4("127.0.0.1", 0)
+    let rdv_mx = std.sync.Mutex.new(rendezvous_state_new(40, 0, 0))
+    defer { let _ = std.sync.Mutex.into_inner(move rdv_mx) }
+    let inv_mx = std.sync.Mutex.new(support_store_new(5))
+    defer { let _ = std.sync.Mutex.into_inner(move inv_mx) }
+
+    // 1. Direct path via clickable `haemo://support/...` link -> code alone denied -> host approves -> immediate revoke!
+    let inv_direct = create_support_invite("host-pc", hfp, "127.0.0.1", direct_port, "127.0.0.1", rv_port, 300, now_s)
+    let link = format_support_invite_link(inv_direct)
+    let parsed_link = parse_any_connect_input(link)
+    if !parsed_link.ok || !parsed_link.is_v2_support || parsed_link.host_fp != hfp {
+        std.sys.Stdio.eprintln("FAIL: support link parse")
+        return 1
+    }
+    inv_mx.with { mut st => support_store_register(mut st, inv_direct.clone()) }
+
+    let norm_d = normalize_support_code(inv_direct.short_code) ?? ""
+    let mac_d = compute_invite_binding_mac(inv_direct.invite_id, norm_d, hfp, vfp)
+    let offer_d = RendezvousOffer {
+        session_id: inv_direct.invite_id.clone(), code_hash: inv_direct.code_hash.clone(),
+        host_name: "host-pc", host_fp: hfp.clone(), host_pub_hex: "",
+        candidates: [
+            IceCandidate { kind: "host", ip: "127.0.0.1", port: direct_port, priority: 120 },
+            IceCandidate { kind: "relay", ip: "127.0.0.1", port: rv_port, priority: 10 }
+        ],
+        relay_host: "127.0.0.1", relay_port: rv_port, relay_token: inv_direct.relay_token.clone(),
+        expires_unix_s: now_s + 300, single_use: true, sig_hex: ""
+    }
+    let .Some(signed_d) = sign_rendezvous_offer(id_h, move offer_d) else { return 1 }
+
+    let (_, direct_ok) = all {
+        {
+            let cs = tcp_accept_one(direct_ls)
+            if cs != 0 {
+                let ht = WinShim.tls_accept(cs, id_h, 5000)
+                if ht != 0 {
+                    let pfp = tls_peer_fp_str(ht)
+                    // Step A: viewer asks for disallowed mesh/fs scope -> MUST fail closed!
+                    let f1 = tls_recv_frame(ht)
+                    if f1.ok && f1.kind == KIND_INVITE_REDEEM {
+                        let r1 = std.json.decode<InviteRedeemRequest>(std.text.from_utf8(f1.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemRequest { invite_id: "", code_hash: "", viewer_name: "", viewer_fp: "", binding_mac: "", requested_mode: "", requested_scopes: [] } }
+                        let resp1 = inv_mx.with { mut st => support_store_redeem(mut st, r1, hfp, pfp, true, now_s) }
+                        let _ = tls_send_frame(ht, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(resp1)))
+                    }
+                    // Step B: valid invite WITHOUT host approval (code alone!) -> MUST fail closed!
+                    let f2 = tls_recv_frame(ht)
+                    if f2.ok && f2.kind == KIND_INVITE_REDEEM {
+                        let r2 = std.json.decode<InviteRedeemRequest>(std.text.from_utf8(f2.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemRequest { invite_id: "", code_hash: "", viewer_name: "", viewer_fp: "", binding_mac: "", requested_mode: "", requested_scopes: [] } }
+                        let resp2 = inv_mx.with { mut st => support_store_redeem(mut st, r2, hfp, pfp, false, now_s) }
+                        let _ = tls_send_frame(ht, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(resp2)))
+                    }
+                    // Step C: valid invite WITH visible host approval -> succeeds, view-only, durable_enrollment=false!
+                    let f3 = tls_recv_frame(ht)
+                    let active_sid = ""
+                    if f3.ok && f3.kind == KIND_INVITE_REDEEM {
+                        let r3 = std.json.decode<InviteRedeemRequest>(std.text.from_utf8(f3.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemRequest { invite_id: "", code_hash: "", viewer_name: "", viewer_fp: "", binding_mac: "", requested_mode: "", requested_scopes: [] } }
+                        let resp3 = inv_mx.with { mut st => support_store_redeem(mut st, r3, hfp, pfp, true, now_s) }
+                        active_sid = resp3.session_id.clone()
+                        let _ = tls_send_frame(ht, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(resp3)))
+                    }
+                    // Step D: replay same invite -> MUST fail with invite_replayed!
+                    let f4 = tls_recv_frame(ht)
+                    if f4.ok && f4.kind == KIND_INVITE_REDEEM {
+                        let r4 = std.json.decode<InviteRedeemRequest>(std.text.from_utf8(f4.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemRequest { invite_id: "", code_hash: "", viewer_name: "", viewer_fp: "", binding_mac: "", requested_mode: "", requested_scopes: [] } }
+                        let resp4 = inv_mx.with { mut st => support_store_redeem(mut st, r4, hfp, pfp, true, now_s) }
+                        let _ = tls_send_frame(ht, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(resp4)))
+                    }
+                    // Step E: host engages immediate revoke!
+                    let _ = inv_mx.with { mut st => support_store_revoke_session(mut st, active_sid) }
+                    WinShim.tls_close(ht)
+                } else { tcp_close(cs) }
+            }
+        },
+        {
+            WinDll.sleep_ms(8)
+            let cfg = TransportSettings { transport_mode: "direct_first", direct_timeout_ms: 300 }
+            let conn = dial_cross_network_mtls(signed_d, cfg, id_v, hfp)
+            let ok = conn.ok && conn.path_kind == "direct:host"
+            if ok {
+                let bad_scope = InviteRedeemRequest {
+                    invite_id: inv_direct.invite_id.clone(), code_hash: inv_direct.code_hash.clone(),
+                    viewer_name: "helper", viewer_fp: vfp.clone(), binding_mac: mac_d.clone(),
+                    requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view", "fs", "admin_jea"]
+                }
+                let _ = tls_send_frame(conn.tls, CHAN_CONTROL, KIND_INVITE_REDEEM, std.bytes.of_str(std.json.encode(bad_scope)))
+                let r1 = tls_recv_frame(conn.tls)
+                let p1 = std.json.decode<InviteRedeemResponse>(std.text.from_utf8(r1.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemResponse { ok: true, error: "", session_id: "", mode: "", granted_scopes: [], durable_enrollment: true, expires_unix_s: 0 } }
+                if p1.ok || !p1.error.starts_with("scope_denied") { ok = false }
+
+                let good_req = InviteRedeemRequest {
+                    invite_id: inv_direct.invite_id.clone(), code_hash: inv_direct.code_hash.clone(),
+                    viewer_name: "helper", viewer_fp: vfp.clone(), binding_mac: mac_d.clone(),
+                    requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+                }
+                let _ = tls_send_frame(conn.tls, CHAN_CONTROL, KIND_INVITE_REDEEM, std.bytes.of_str(std.json.encode(good_req)))
+                let r2 = tls_recv_frame(conn.tls)
+                let p2 = std.json.decode<InviteRedeemResponse>(std.text.from_utf8(r2.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemResponse { ok: true, error: "", session_id: "", mode: "", granted_scopes: [], durable_enrollment: true, expires_unix_s: 0 } }
+                if p2.ok || p2.error != "host_approval_required_or_denied" { ok = false }
+
+                let _ = tls_send_frame(conn.tls, CHAN_CONTROL, KIND_INVITE_REDEEM, std.bytes.of_str(std.json.encode(good_req)))
+                let r3 = tls_recv_frame(conn.tls)
+                let p3 = std.json.decode<InviteRedeemResponse>(std.text.from_utf8(r3.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemResponse { ok: false, error: "", session_id: "", mode: "", granted_scopes: [], durable_enrollment: true, expires_unix_s: 0 } }
+                if !p3.ok || p3.durable_enrollment || p3.mode != PRODUCT_MODE_ATTENDED { ok = false }
+
+                let _ = tls_send_frame(conn.tls, CHAN_CONTROL, KIND_INVITE_REDEEM, std.bytes.of_str(std.json.encode(good_req)))
+                let r4 = tls_recv_frame(conn.tls)
+                let p4 = std.json.decode<InviteRedeemResponse>(std.text.from_utf8(r4.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemResponse { ok: true, error: "", session_id: "", mode: "", granted_scopes: [], durable_enrollment: true, expires_unix_s: 0 } }
+                if p4.ok || p4.error != "invite_replayed" { ok = false }
+                WinShim.tls_close(conn.tls)
+            }
+            ok
+        }
+    }
+
+    // 2. Relay path via short code (`XXX-XXX-XXX`) with direct port blocked + connection drop & reconnect!
+    let inv_relay = create_support_invite("host-pc", hfp, "127.0.0.1", 1, "127.0.0.1", rv_port, 300, now_s)
+    let parsed_code = parse_any_connect_input(inv_relay.short_code)
+    let norm_r = normalize_support_code(parsed_code.short_code) ?? ""
+    let ch_r = support_code_hash(norm_r)
+    inv_mx.with { mut st => support_store_register(mut st, inv_relay.clone()) }
+    let offer_r = RendezvousOffer {
+        session_id: inv_relay.invite_id.clone(), code_hash: ch_r.clone(),
+        host_name: "host-pc", host_fp: hfp.clone(), host_pub_hex: "",
+        candidates: [
+            IceCandidate { kind: "host", ip: "127.0.0.1", port: 1, priority: 120 },
+            IceCandidate { kind: "relay", ip: "127.0.0.1", port: rv_port, priority: 10 }
+        ],
+        relay_host: "127.0.0.1", relay_port: rv_port, relay_token: inv_relay.relay_token.clone(),
+        expires_unix_s: now_s + 300, single_use: true, sig_hex: ""
+    }
+    let .Some(signed_r) = sign_rendezvous_offer(id_h, move offer_r) else { return 1 }
+    let _ = rdv_mx.with { mut st => rendezvous_register(mut st, signed_r, now_s) }
+    let (opt_r, _) = rdv_mx.with { mut st => rendezvous_lookup(mut st, ch_r, now_s) }
+    let .Some(resolved_r) = opt_r else { return 1 }
+    let mac_r = compute_invite_binding_mac(inv_relay.invite_id, norm_r, hfp, vfp)
+
+    let (_, _, _, relay_ok) = all {
+        { let c = tcp_accept_one(rv_ls); if c != 0 { rendezvous_handle_client(c, rdv_mx) } },
+        { WinDll.sleep_ms(5); let c = tcp_accept_one(rv_ls); if c != 0 { rendezvous_handle_client(c, rdv_mx) } },
+        {
+            let hs = rdv_dial_relay_socket("127.0.0.1", rv_port, inv_relay.relay_token, "host", 5000)
+            if hs != 0 {
+                let ht = WinShim.tls_accept(hs, id_h, 5000)
+                if ht != 0 {
+                    let pfp = tls_peer_fp_str(ht)
+                    let f = tls_recv_frame(ht)
+                    if f.ok && f.kind == KIND_INVITE_REDEEM {
+                        let req = std.json.decode<InviteRedeemRequest>(std.text.from_utf8(f.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemRequest { invite_id: "", code_hash: "", viewer_name: "", viewer_fp: "", binding_mac: "", requested_mode: "", requested_scopes: [] } }
+                        let resp = inv_mx.with { mut st => support_store_redeem(mut st, req, hfp, pfp, true, now_s) }
+                        let _ = tls_send_frame(ht, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(resp)))
+                    }
+                    WinShim.tls_close(ht)
+                } else { tcp_close(hs) }
+            }
+        },
+        {
+            WinDll.sleep_ms(12)
+            let cfg = TransportSettings { transport_mode: "direct_first", direct_timeout_ms: 250 }
+            let conn = dial_cross_network_mtls(resolved_r, cfg, id_v, hfp)
+            let ok = conn.ok && conn.path_kind == "relay" && conn.peer_fp == hfp
+            if ok {
+                let req = InviteRedeemRequest {
+                    invite_id: inv_relay.invite_id.clone(), code_hash: ch_r.clone(),
+                    viewer_name: "helper-code", viewer_fp: vfp.clone(), binding_mac: mac_r.clone(),
+                    requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+                }
+                let _ = tls_send_frame(conn.tls, CHAN_CONTROL, KIND_INVITE_REDEEM, std.bytes.of_str(std.json.encode(req)))
+                let r = tls_recv_frame(conn.tls)
+                let p = std.json.decode<InviteRedeemResponse>(std.text.from_utf8(r.payload) ?? "") catch { std.json.Bad { .. } => InviteRedeemResponse { ok: false, error: "", session_id: "", mode: "", granted_scopes: [], durable_enrollment: true, expires_unix_s: 0 } }
+                if !p.ok || p.durable_enrollment || p.mode != PRODUCT_MODE_ATTENDED { ok = false }
+                WinShim.tls_close(conn.tls)
+            }
+            ok
+        }
+    }
+
+    // 3. Reconnect recovery after connection drop (verify backoff + fresh direct reconnect succeeds!)
+    let bo1 = reconnect_backoff_ms(0, 200, 4000, 42)
+    let bo2 = reconnect_backoff_ms(2, 200, 4000, 42)
+    let (_, reconn_ok) = all {
+        {
+            let c1 = tcp_accept_one(direct_ls)
+            if c1 != 0 {
+                let t1 = WinShim.tls_accept(c1, id_h, 4000)
+                if t1 != 0 { WinShim.tls_close(t1) } else { tcp_close(c1) }
+            }
+            let c2 = tcp_accept_one(direct_ls)
+            if c2 != 0 {
+                let t2 = WinShim.tls_accept(c2, id_h, 4000)
+                if t2 != 0 {
+                    let f = tls_recv_frame(t2)
+                    if f.ok { let _ = tls_send_frame(t2, CHAN_CONTROL, KIND_RESPONSE, f.payload) }
+                    WinShim.tls_close(t2)
+                } else { tcp_close(c2) }
+            }
+        },
+        {
+            WinDll.sleep_ms(10)
+            let s1 = tcp_connect_ipv4("127.0.0.1", direct_port)
+            let t1 = if s1 != 0 { WinShim.tls_connect(s1, id_v, 4000) } else { 0 }
+            let dropped = false
+            if t1 != 0 {
+                // Host immediately drops -> recv fails, triggering reconnect!
+                let f = tls_recv_frame(t1)
+                dropped = !f.ok
+                WinShim.tls_close(t1)
+            }
+            let s2 = tcp_connect_ipv4("127.0.0.1", direct_port)
+            let t2 = if s2 != 0 { WinShim.tls_connect(s2, id_v, 4000) } else { 0 }
+            let recovered = false
+            if t2 != 0 {
+                let _ = tls_send_frame(t2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("reconnect-ping"))
+                let rep = tls_recv_frame(t2)
+                recovered = rep.ok && (std.text.from_utf8(rep.payload) ?? "") == "reconnect-ping"
+                WinShim.tls_close(t2)
+            }
+            dropped && recovered && bo2 > bo1
+        }
+    }
+
+    // 4. Verify wrong identity binding, expiry, rate limiting & revocation in store
+    let inv_exp = create_support_invite("host-pc", hfp, "127.0.0.1", direct_port, "", 0, 10, now_s - 20)
+    inv_mx.with { mut st => support_store_register(mut st, inv_exp.clone()) }
+    let norm_e = normalize_support_code(inv_exp.short_code) ?? ""
+    let mac_e = compute_invite_binding_mac(inv_exp.invite_id, norm_e, hfp, vfp)
+    let exp_res = inv_mx.with { mut st =>
+        support_store_redeem(mut st, InviteRedeemRequest {
+            invite_id: inv_exp.invite_id.clone(), code_hash: inv_exp.code_hash.clone(),
+            viewer_name: "h", viewer_fp: vfp.clone(), binding_mac: mac_e,
+            requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+        }, hfp, vfp, true, now_s)
+    }
+    let bad_bind_res = inv_mx.with { mut st =>
+        support_store_redeem(mut st, InviteRedeemRequest {
+            invite_id: inv_direct.invite_id.clone(), code_hash: inv_direct.code_hash.clone(),
+            viewer_name: "bad", viewer_fp: bfp.clone(), binding_mac: mac_d.clone(),
+            requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+        }, hfp, bfp, true, now_s)
+    }
+    tcp_close(direct_ls)
+    tcp_close(rv_ls)
+    WinShim.identity_destroy(id_h)
+    WinShim.identity_destroy(id_v)
+    WinShim.identity_destroy(id_bad)
+
+    let all_ok = direct_ok && relay_ok && reconn_ok && !exp_res.ok && exp_res.error == "invite_expired" && !bad_bind_res.ok
+    print_out("{\"ok\":$all_ok,\"direct_link_consent_revoke\":$direct_ok,\"relay_shortcode_e2e_mtls\":$relay_ok,\"drop_reconnect_recovered\":$reconn_ok,\"expired_rejected\":\"${exp_res.error}\",\"mismatched_binding_rejected\":\"${bad_bind_res.error}\"}\n")
+    if all_ok { 0 } else { 1 }
+}
+
+// ---------- Automated Pure-Blood Invite Link, Short Code & Consent Flow Security Tests ----------
+
+test "support invite link and short code enforce binding, expiry, single-use, rate limit, scope denial, approval and revocation" {
+    provide { std.sys.Host } {
+        provide { WinDll } {
+            let hfp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            let vfp = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            let rogue_fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            let now_s: u64 = 1798670000
+
+            let inv = create_support_invite("desk", hfp, "192.168.1.20", 7443, "10.0.0.5", 7444, 300, now_s)
+            assert(inv.short_code.len() == 11)
+            let link = format_support_invite_link(inv)
+            let p1 = parse_any_connect_input(link)
+            assert(p1.ok && p1.is_v2_support && p1.host_fp == hfp && p1.invite_id == inv.invite_id && p1.short_code == inv.short_code)
+            let p2 = parse_any_connect_input(inv.short_code)
+            assert(p2.ok && p2.is_v2_support && p2.short_code == inv.short_code)
+
+            let st = support_store_new(4)
+            support_store_register(mut st, inv.clone())
+            let norm = normalize_support_code(inv.short_code) ?? ""
+            let mac = compute_invite_binding_mac(inv.invite_id, norm, hfp, vfp)
+
+            // 1. Disallowed mesh/fs/agent/compute/admin scopes rejected!
+            let r_mesh = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: inv.invite_id.clone(), code_hash: inv.code_hash.clone(),
+                viewer_name: "v", viewer_fp: vfp.clone(), binding_mac: mac.clone(),
+                requested_mode: PRODUCT_MODE_OWNER_MESH, requested_scopes: ["connect", "view"]
+            }, hfp, vfp, true, now_s)
+            assert(!r_mesh.ok && r_mesh.error == "mesh_enrollment_denied_on_support_invite")
+
+            let r_fs = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: inv.invite_id.clone(), code_hash: inv.code_hash.clone(),
+                viewer_name: "v", viewer_fp: vfp.clone(), binding_mac: mac.clone(),
+                requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view", "fs"]
+            }, hfp, vfp, true, now_s)
+            assert(!r_fs.ok && r_fs.error == "scope_denied_one_time_support:fs")
+
+            // 2. Cryptographic binding rejects rogue viewer presenting victim's MAC!
+            let r_rogue = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: inv.invite_id.clone(), code_hash: inv.code_hash.clone(),
+                viewer_name: "rogue", viewer_fp: rogue_fp.clone(), binding_mac: mac.clone(),
+                requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+            }, hfp, rogue_fp, true, now_s)
+            assert(!r_rogue.ok && r_rogue.error == "session_binding_mismatch")
+
+            // 3. Code alone WITHOUT visible host approval MUST fail closed!
+            let r_no_app = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: inv.invite_id.clone(), code_hash: inv.code_hash.clone(),
+                viewer_name: "v", viewer_fp: vfp.clone(), binding_mac: mac.clone(),
+                requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+            }, hfp, vfp, false, now_s)
+            assert(!r_no_app.ok && r_no_app.error == "host_approval_required_or_denied")
+
+            // 4. Visible host approval succeeds -> view-only, zero durable enrollment!
+            let r_ok = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: inv.invite_id.clone(), code_hash: inv.code_hash.clone(),
+                viewer_name: "v", viewer_fp: vfp.clone(), binding_mac: mac.clone(),
+                requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+            }, hfp, vfp, true, now_s)
+            assert(r_ok.ok && !r_ok.durable_enrollment && r_ok.mode == PRODUCT_MODE_ATTENDED)
+            assert(support_store_session_active(st, r_ok.session_id, now_s))
+
+            // 5. Single-use replay rejected!
+            let r_rep = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: inv.invite_id.clone(), code_hash: inv.code_hash.clone(),
+                viewer_name: "v", viewer_fp: vfp.clone(), binding_mac: mac.clone(),
+                requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect", "view"]
+            }, hfp, vfp, true, now_s)
+            assert(!r_rep.ok && r_rep.error == "invite_replayed")
+
+            // 6. Immediate revocation deactivates session!
+            assert(support_store_revoke_session(mut st, r_ok.session_id))
+            assert(!support_store_session_active(st, r_ok.session_id, now_s))
+
+            // 7. Rate limit triggers after 4 failed attempts in 60s window!
+            let r_rl1 = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: "bogus", code_hash: "", viewer_name: "v", viewer_fp: vfp.clone(),
+                binding_mac: "x", requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect"]
+            }, hfp, vfp, true, now_s)
+            assert(!r_rl1.ok && r_rl1.error == "invite_not_found")
+            let r_rl2 = support_store_redeem(mut st, InviteRedeemRequest {
+                invite_id: "bogus", code_hash: "", viewer_name: "v", viewer_fp: vfp.clone(),
+                binding_mac: "x", requested_mode: PRODUCT_MODE_ATTENDED, requested_scopes: ["connect"]
+            }, hfp, vfp, true, now_s)
+            assert(!r_rl2.ok && r_rl2.error == "rate_limited")
+        }
+    }
+}

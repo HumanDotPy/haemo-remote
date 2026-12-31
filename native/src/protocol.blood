@@ -1,0 +1,264 @@
+// Haemo Remote — Pure Blood v1 Control Protocol Validator & Contract
+// Shares protocol/v1.json with the Blood contract kit.
+// - 64 KiB max message size before parsing
+// - Closed JSON schemas (no extra keys, exact required fields)
+// - Duplicate JSON key rejection at every object level
+// - Strict ID/handle regex ^[A-Za-z0-9_-]{1,64}$, ttlMs in [1, 30000], revision/coords in [0, 2147483647]
+// - Exact {id, result} or {id, error} responses
+
+namespace haemo;
+
+pub const MAX_CONTROL_LINE_BYTES: u64 = 65536
+pub const MAX_I32_INT: i64 = 2147483647
+
+priv struct InvalidRequest {}
+priv struct Token { priv value: str }
+
+@derive(Copy, Eq)
+priv enum Action { Invoke, Toggle, Select }
+
+@derive(Copy, Eq)
+priv enum Button { Move, Left, Right }
+
+@derive(Copy, Eq)
+priv enum Edge { Up, Down }
+
+@derive(Copy, Eq)
+priv enum Direction { Send, Receive }
+
+priv enum Method {
+    SessionOpen { device: Token }
+    SessionClose { session: Token }
+    MonitorList { session: Token }
+    StreamStart { session: Token, monitor: Token, revision: i64 }
+    ScreenCapture { session: Token, monitor: Token, revision: i64 }
+    WindowCapture { session: Token, window: Token }
+    TreeRead { session: Token, window: Token }
+    ControlAct { session: Token, window: Token, element: Token, action: Action, revision: i64 }
+    PointerSend { session: Token, monitor: Token, revision: i64, x: i64, y: i64, button: Button }
+    KeySend { session: Token, scan: i64, edge: Edge }
+    ClipboardOffer { session: Token, artifact: Token, direction: Direction }
+    FileOffer { session: Token, artifact: Token, direction: Direction }
+}
+
+priv struct ValidatedCall {
+    id: Token
+    ttl_ms: i64
+    scope: str
+    method: Method
+}
+
+pub fn method_scope(method: str) -> Option<str> {
+    if method == "session.open" || method == "session.close" { return .Some("connect") }
+    if method == "monitor.list" || method == "stream.start" || method == "screen.capture" { return .Some("view") }
+    if method == "window.capture" { return .Some("window") }
+    if method == "tree.read" { return .Some("inspect") }
+    if method == "control.act" { return .Some("semantic") }
+    if method == "pointer.send" || method == "key.send" { return .Some("input") }
+    if method == "clipboard.offer" { return .Some("clipboard") }
+    if method == "file.offer" { return .Some("file") }
+    .None
+}
+
+pub fn all_v1_methods() -> Vec<str> {
+    [
+        "session.open", "session.close", "monitor.list", "stream.start",
+        "screen.capture", "window.capture", "tree.read", "control.act",
+        "pointer.send", "key.send", "clipboard.offer", "file.offer"
+    ]
+}
+
+// Strict ^[A-Za-z0-9_-]{1,64}$ validation
+pub fn is_valid_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 64 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                 (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+// Parse strict integer in [min_v, max_v] — rejects floats, booleans, strings, overflow
+priv fn cursor_strict_int(c: std.json.Cursor, min_v: i64, max_v: i64) -> Option<i64> {
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Number { return .None }
+    let v = c.as_i64() catch { std.json.Bad { .. } => return .None }
+    if v < min_v || v > max_v { return .None }
+    .Some(v)
+}
+
+priv fn cursor_strict_str(c: std.json.Cursor) -> Option<str> {
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Str { return .None }
+    let s = c.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+// Count all fields, even after the last required value. Each mandatory
+// field below is looked up by its exact v1 spelling. Thus a duplicate,
+// unknown or missing key cannot substitute for a required field.
+priv fn check_keys(obj: std.json.Cursor, count: u64, top: bool) fails { InvalidRequest } {
+    let kind = obj.kind() ?? fail InvalidRequest {}
+    if kind != std.json.Kind.Object { fail InvalidRequest {} }
+    let cur = obj
+    let seen = Set.new<str>()
+    loop () {
+        let nf = cur.next_field() catch { std.json.Bad { .. } => fail InvalidRequest {} }
+        let .Some(field) = nf else { break }
+        let key = std.text.from_utf8_slice(field.key_raw) ?? fail InvalidRequest {}
+        if key.contains("\\") || !seen.insert(key) || seen.len() > count { fail InvalidRequest {} }
+    }
+    if seen.len() != count || (top && !cur.at_end()) { fail InvalidRequest {} }
+}
+
+priv fn required(obj: std.json.Cursor, name: str) -> std.json.Cursor fails { InvalidRequest } {
+    obj.field(name) catch { std.json.Bad { .. } => fail InvalidRequest {} }
+}
+
+priv fn string_field(obj: std.json.Cursor, name: str) -> str fails { InvalidRequest } {
+    cursor_strict_str(required(obj, name)?) ?? fail InvalidRequest {}
+}
+
+priv fn token_field(obj: std.json.Cursor, name: str) -> Token fails { InvalidRequest } {
+    let value = string_field(obj, name)?
+    if !is_valid_token(value) { fail InvalidRequest {} }
+    Token { value }
+}
+
+priv fn number_field(obj: std.json.Cursor, name: str) -> i64 fails { InvalidRequest } {
+    cursor_strict_int(required(obj, name)?, 0, MAX_I32_INT) ?? fail InvalidRequest {}
+}
+
+priv fn parse_action(args: std.json.Cursor) -> Action fails { InvalidRequest } {
+    match string_field(args, "action")? {
+        "invoke" => .Invoke
+        "toggle" => .Toggle
+        "select" => .Select
+        _ => fail InvalidRequest {}
+    }
+}
+
+priv fn parse_button(args: std.json.Cursor) -> Button fails { InvalidRequest } {
+    match string_field(args, "button")? {
+        "move" => .Move
+        "left" => .Left
+        "right" => .Right
+        _ => fail InvalidRequest {}
+    }
+}
+
+priv fn parse_edge(args: std.json.Cursor) -> Edge fails { InvalidRequest } {
+    match string_field(args, "edge")? {
+        "up" => .Up
+        "down" => .Down
+        _ => fail InvalidRequest {}
+    }
+}
+
+priv fn parse_direction(args: std.json.Cursor) -> Direction fails { InvalidRequest } {
+    match string_field(args, "direction")? {
+        "send" => .Send
+        "receive" => .Receive
+        _ => fail InvalidRequest {}
+    }
+}
+
+priv fn parse_method(name: str, top: std.json.Cursor, args: std.json.Cursor) -> Method fails { InvalidRequest } {
+    if name == "session.open" {
+        check_keys(args, 1, false)?
+        return .SessionOpen { device: token_field(args, "device")? }
+    }
+    let session = token_field(top, "session")?
+    match name {
+        "session.close" => {
+            check_keys(args, 0, false)?
+            .SessionClose { session }
+        }
+        "monitor.list" => {
+            check_keys(args, 0, false)?
+            .MonitorList { session }
+        }
+        "stream.start" => {
+            check_keys(args, 2, false)?
+            .StreamStart { session, monitor: token_field(args, "monitor")?, revision: number_field(args, "revision")? }
+        }
+        "screen.capture" => {
+            check_keys(args, 2, false)?
+            .ScreenCapture { session, monitor: token_field(args, "monitor")?, revision: number_field(args, "revision")? }
+        }
+        "window.capture" => {
+            check_keys(args, 1, false)?
+            .WindowCapture { session, window: token_field(args, "window")? }
+        }
+        "tree.read" => {
+            check_keys(args, 1, false)?
+            .TreeRead { session, window: token_field(args, "window")? }
+        }
+        "control.act" => {
+            check_keys(args, 5, false)?
+            if string_field(args, "mode")? != "background" { fail InvalidRequest {} }
+            .ControlAct { session, window: token_field(args, "window")?, element: token_field(args, "element")?, action: parse_action(args)?, revision: number_field(args, "revision")? }
+        }
+        "pointer.send" => {
+            check_keys(args, 5, false)?
+            .PointerSend { session, monitor: token_field(args, "monitor")?, revision: number_field(args, "revision")?, x: number_field(args, "x")?, y: number_field(args, "y")?, button: parse_button(args)? }
+        }
+        "key.send" => {
+            check_keys(args, 2, false)?
+            .KeySend { session, scan: number_field(args, "scan")?, edge: parse_edge(args)? }
+        }
+        "clipboard.offer" => {
+            check_keys(args, 2, false)?
+            .ClipboardOffer { session, artifact: token_field(args, "artifact")?, direction: parse_direction(args)? }
+        }
+        "file.offer" => {
+            check_keys(args, 2, false)?
+            .FileOffer { session, artifact: token_field(args, "artifact")?, direction: parse_direction(args)? }
+        }
+        _ => fail InvalidRequest {}
+    }
+}
+
+priv fn validate_v1_params(method: str, params_json: [u8]) -> ValidatedCall fails { InvalidRequest } {
+    if params_json.len() == 0 || params_json.len() > MAX_CONTROL_LINE_BYTES { fail InvalidRequest {} }
+    let scope = method_scope(method) ?? fail InvalidRequest {}
+    let top = std.json.Cursor.new(params_json)
+    check_keys(top, if method == "session.open" { 4 } else { 5 }, true)?
+    if string_field(top, "version")? != "1" { fail InvalidRequest {} }
+    let ttl_ms = cursor_strict_int(required(top, "ttlMs")?, 1, 30000) ?? fail InvalidRequest {}
+    ValidatedCall {
+        id: token_field(top, "id")?, ttl_ms, scope,
+        method: parse_method(method, top, required(top, "args")?)?
+    }
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 34 { out.push_str("\\\"") }
+        else if c == 92 { out.push_str("\\\\") }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c >= 32 { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ok_response_json(id: str, result_raw_json: str) -> str {
+    "{\"id\":\"${json_escape_str(id)}\",\"result\":$result_raw_json}"
+}
+
+pub fn err_response_json(id: str, err_code: str) -> str {
+    "{\"id\":\"${json_escape_str(id)}\",\"error\":\"${json_escape_str(err_code)}\"}"
+}
+
+// Negotiate version before dispatch: returns negotiated version or "" if incompatible.
+pub fn negotiate_version(client_min: u32, client_max: u32) -> u32 {
+    if client_min <= 1 && client_max >= 1 { 1 } else { 0 }
+}

@@ -1,0 +1,948 @@
+// Haemo Remote — Real Matched Desktop, Codec, mTLS 1.3, Idle, Reconnect & Semantic Benchmark Suite
+// Explicitly separates irreducible OS display capture & platform crypto cost from Haemo overhead.
+// Never substitutes simulator timings for real desktop data!
+
+namespace haemo;
+
+priv fn sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn pct_us(sorted_ns: [u64], pct: u64) -> u64 {
+    if sorted_ns.len() == 0 { return 0 }
+    let idx = ((sorted_ns.len() - 1) * pct) / 100
+    sorted_ns[idx] / 1000
+}
+
+priv fn build_synthetic_frame(w: i32, h: i32, kind: u32, step: u32) -> Vec<u8> {
+    let buf = alloc_zero_bytes(w.to_u64() * h.to_u64() * 4)
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    // Base clean light desktop background with subtle gradient
+    for y in 0..hu {
+        let row = y * wu * 4
+        let bg_b: u8 = 245
+        let bg_g: u8 = 246
+        let bg_r: u8 = 248
+        for x in 0..wu {
+            let p = row + x * 4
+            buf[p] = bg_b
+            buf[p + 1] = bg_g
+            buf[p + 2] = bg_r
+            buf[p + 3] = 255
+        }
+    }
+    // Draw synthetic UI text lines / moving grid based on workload kind
+    if kind == 1 {
+        // Text scroll workload (~6% dirty band)
+        let band_y = ((step.to_u64() * 16) % (hu - 120))
+        for y in band_y..(band_y + 64) {
+            let row = y * wu * 4
+            let is_line = (y % 8) < 4
+            if is_line {
+                for x in 40..900 {
+                    if (x % 6) < 4 {
+                        let p = row + x * 4
+                        buf[p] = 30
+                        buf[p + 1] = 34
+                        buf[p + 2] = 40
+                    }
+                }
+            }
+        }
+    } else if kind == 2 {
+        // Moving grid workload (~25% dirty quadrant)
+        let ox = ((step.to_u64() * 32) % (wu / 2))
+        let oy = ((step.to_u64() * 24) % (hu / 2))
+        for y in oy..(oy + hu / 2) {
+            let row = y * wu * 4
+            for x in ox..(ox + wu / 2) {
+                let p = row + x * 4
+                let cell = (((x / 32) + (y / 32) + step.to_u64()) % 4)
+                buf[p] = (40 + cell * 50).to_u8()
+                buf[p + 1] = (80 + cell * 35).to_u8()
+                buf[p + 2] = (140 + cell * 25).to_u8()
+            }
+        }
+    }
+    buf
+}
+
+pub fn run_benchmarks(iters: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, WinDll, WinShim } {
+    let n = if iters < 5 { 5 } else { iters }
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== Haemo Remote Native Windows Benchmarks (Blood 0.0.22, iterations=$n) ===\n")
+
+    // 0. Clean Cold Idle Footprint (before allocating any capture/codec buffers)
+    let cold_pm0 = read_proc_telemetry()
+    let cold_t0 = std.perf.now_ns()
+    WinDll.sleep_ms(1000)
+    let cold_t1 = std.perf.now_ns()
+    let cold_pm1 = read_proc_telemetry()
+    let cold_cpu_pct = ((cold_pm1.cpu_100ns - cold_pm0.cpu_100ns).to_f64() * 10000.0) / (cold_t1 - cold_t0).to_f64()
+    out.push_str("\n[0] Cold Idle Process Footprint (1s quiescent before allocations)\n")
+    out.push_str("  Cold Idle CPU: $cold_cpu_pct% of 1 core, Private Bytes: ${cold_pm1.private_bytes / 1024} KiB, Working Set: ${cold_pm1.working_set / 1024} KiB\n")
+
+    // 1. Live Monitor Enumeration & Irreducible Capture Cost (DXGI Desktop Duplication vs GDI BitBlt)
+    let mons = list_monitors()
+    out.push_str("\n[1] Display Topology & Irreducible Capture Cost\n")
+    for i in 0..mons.len() {
+        let m = mons[i]
+        out.push_str("  Monitor ${m.id}: ${m.width}x${m.height} @ (${m.x},${m.y}) DPI=${m.dpi_x}x${m.dpi_y} primary=${m.primary}\n")
+    }
+
+    if mons.len() > 0 {
+        // GDI BitBlt baseline
+        let gdi_samples = Vec.with_capacity<u64>(n)
+        for _ in 0..n {
+            let t0 = std.perf.now_ns()
+            let f = gdi_capture_monitor(mons[0])
+            let t1 = std.perf.now_ns()
+            if f.ok { gdi_samples.push(t1 - t0) }
+        }
+        sort_u64(mut gdi_samples)
+        out.push_str("  GDI BitBlt (${mons[0].width}x${mons[0].height}): median=${pct_us(gdi_samples, 50)} us, p95=${pct_us(gdi_samples, 95)} us (samples=${gdi_samples.len()})\n")
+
+        // DXGI Desktop Duplication (real GPU capture + dirty rects)
+        let dxgi = WinShim.dxgi_open(0)
+        if dxgi != 0 {
+            let dw = WinShim.dxgi_width(dxgi)
+            let dh = WinShim.dxgi_height(dxgi)
+            let bgra = alloc_zero_bytes(dw.to_u64() * dh.to_u64() * 4)
+            let dirty: Vec<i32> = Vec.with_capacity<i32>(256)
+            for _ in 0..256 { dirty.push(0) }
+            let meta4: Vec<i32> = [0, 0, 0, 0]
+
+            // First acquire (keyframe)
+            let t_first0 = std.perf.now_ns()
+            let r0 = WinShim.dxgi_acquire(dxgi, 100, mut bgra, mut dirty, mut meta4)
+            let t_first1 = std.perf.now_ns()
+            out.push_str("  DXGI 1.2 Desktop Duplication (${dw}x${dh}): first_frame=${(t_first1 - t_first0) / 1000} us (dirty_rects=$r0)\n")
+
+            // Subsequent polls (measures zero-change wait vs live dirty update)
+            let dxgi_poll = Vec.with_capacity<u64>(n)
+            let dirty_hits: u64 = 0
+            let static_skips: u64 = 0
+            for _ in 0..n {
+                let t0 = std.perf.now_ns()
+                let rc = WinShim.dxgi_acquire(dxgi, 1, mut bgra, mut dirty, mut meta4)
+                let t1 = std.perf.now_ns()
+                dxgi_poll.push(t1 - t0)
+                if rc > 0 { dirty_hits += 1 }
+                else if rc == 0 { static_skips += 1 }
+            }
+            sort_u64(mut dxgi_poll)
+            out.push_str("  DXGI poll (1ms timeout): median=${pct_us(dxgi_poll, 50)} us, p95=${pct_us(dxgi_poll, 95)} us (updated=$dirty_hits, zero_copy_static_skip=$static_skips)\n")
+            WinShim.dxgi_close(dxgi)
+        } else {
+            out.push_str("  DXGI 1.2 Desktop Duplication: unavailable in current session\n")
+        }
+
+        // One-pass Zero-Copy GPU DXGI -> ID3D11VideoProcessor (BGRA->NV12) -> MF HW H.264 MFT benchmark
+        let t_ginit0 = std.perf.now_ns()
+        let gpu_h = WinShim.gpu_h264_open(0, 60, 4000000)
+        let t_ginit1 = std.perf.now_ns()
+        if gpu_h != 0 {
+            let nbuf = alloc_zero_bytes(128)
+            let nn = WinShim.gpu_h264_name(gpu_h, mut nbuf)
+            let enc_name = if nn > 0 { std.text.from_utf8_slice(nbuf[0..nn.to_u64()]) catch { std.Malformed { .. } => "HW H.264" } } else { "HW H.264" }
+            let gwh: Vec<i32> = [0, 0]
+            let _ = WinShim.gpu_h264_dims(gpu_h, mut gwh)
+            let gw = if gwh[0] > 0 { gwh[0] } else { mons[0].width }
+            let gh = if gwh[1] > 0 { gwh[1] } else { mons[0].height }
+            let nal_buf = alloc_zero_bytes(2 * 1024 * 1024)
+            let src_bgra = alloc_zero_bytes(gw.to_u64() * gh.to_u64() * 4)
+            let t_idr0 = std.perf.now_ns()
+            let idr_len = WinShim.gpu_h264_capture_encode(gpu_h, 200, 1, mut nal_buf)
+            let t_idr1 = std.perf.now_ns()
+            let t_rb0 = std.perf.now_ns()
+            let rb_len = WinShim.gpu_h264_readback_bgra(gpu_h, mut src_bgra)
+            let t_rb1 = std.perf.now_ns()
+            // Save IDR bytes before P-frame loop overwrites nal_buf!
+            let idr_copy = Vec.with_capacity<u8>(if idr_len > 0 { idr_len.to_u64() } else { 0 })
+            if idr_len > 0 {
+                for bi in 0..idr_len.to_u64() { idr_copy.push(nal_buf[bi]) }
+            }
+            let gpu_p_samples = Vec.with_capacity<u64>(n)
+            let gpu_bytes_sum: u64 = 0
+            let gpu_encoded: u64 = 0
+            let gpu_skips: u64 = 0
+            let last_p_copy: Vec<u8> = []
+            for _ in 0..n {
+                let t0 = std.perf.now_ns()
+                let blen = WinShim.gpu_h264_capture_encode(gpu_h, 16, 0, mut nal_buf)
+                let t1 = std.perf.now_ns()
+                if blen > 0 {
+                    gpu_p_samples.push(t1 - t0)
+                    gpu_bytes_sum += blen.to_u64()
+                    gpu_encoded += 1
+                    if last_p_copy.len() == 0 {
+                        for bi in 0..blen.to_u64() { last_p_copy.push(nal_buf[bi]) }
+                    }
+                } else if blen == 0 {
+                    gpu_skips += 1
+                }
+            }
+            sort_u64(mut gpu_p_samples)
+            let avg_p_b = if gpu_encoded > 0 { gpu_bytes_sum / gpu_encoded } else { 0 }
+            out.push_str("  GPU Zero-Copy DXGI->NV12->H.264 ($enc_name, ${gw}x${gh}): init=${(t_ginit1 - t_ginit0) / 1000} us, IDR=${(t_idr1 - t_idr0) / 1000} us (${idr_len} B), settle_readback=${(t_rb1 - t_rb0) / 1000} us\n")
+            out.push_str("  GPU H.264 P-frame (16ms poll): encoded=$gpu_encoded (med=${pct_us(gpu_p_samples, 50)} us, avg=${avg_p_b} B), static_skips=$gpu_skips\n")
+            // Benchmark DXVA+D3D11-VP H.264 Decoder on saved IDR (+ P-frames) and verify exact crop + SSIM!
+            if idr_copy.len() > 0 && mons.len() > 0 {
+                let dec_h = WinShim.h264_dec_open(gw.to_u32(), gh.to_u32())
+                if dec_h != 0 {
+                    let dec_bgra = alloc_zero_bytes(gw.to_u64() * gh.to_u64() * 4)
+                    let wh2: Vec<i32> = [0, 0]
+                    let td0 = std.perf.now_ns()
+                    let drc = WinShim.h264_dec_decode(dec_h, idr_copy, mut dec_bgra, mut wh2)
+                    let td1 = std.perf.now_ns()
+                    let gpu_flags = WinShim.h264_dec_is_gpu(dec_h)
+                    let dec_mode = if (gpu_flags & 1) != 0 { "DXVA+D3D11-VP(GPU)" } else { "CPU-Fallback" }
+                    let h264_ssim: f64 = if drc > 0 && rb_len == drc && wh2[0] == gw && wh2[1] == gh {
+                        compute_ssim_bgra(src_bgra, dec_bgra, gw, gh)
+                    } else { 0.0 }
+                    let p_samples = Vec.with_capacity<u64>(5)
+                    let prc: i32 = 0
+                    if last_p_copy.len() > 0 {
+                        for _ in 0..5 {
+                            let tp0 = std.perf.now_ns()
+                            prc = WinShim.h264_dec_decode(dec_h, last_p_copy, mut dec_bgra, mut wh2)
+                            let tp1 = std.perf.now_ns()
+                            p_samples.push(tp1 - tp0)
+                        }
+                        sort_u64(mut p_samples)
+                    }
+                    let p_med = pct_us(p_samples, 50)
+                    // Hybrid settle comparison: encode lossless HRM1 Q0 from the same DXGI BGRA frame -> SSIM = 1.0000
+                    let t_hf0 = std.perf.now_ns()
+                    let (hf_wire, _) = encode_frame_hrm1(src_bgra, [], gw, gh, 1, 0, true, [])
+                    let t_hf1 = std.perf.now_ns()
+                    let hf_dec = alloc_zero_bytes(gw.to_u64() * gh.to_u64() * 4)
+                    let (_, _, _, _, _) = decode_frame_hrm1(hf_wire, mut hf_dec)
+                    let t_hf2 = std.perf.now_ns()
+                    let settle_ssim = if rb_len > 0 { compute_ssim_bgra(src_bgra, hf_dec, gw, gh) } else { 0.0 }
+                    out.push_str("  MF H.264 Decode [$dec_mode] (${wh2[0]}x${wh2[1]}, exact_crop=${wh2[0] == gw && wh2[1] == gh}): IDR=${(td1 - td0) / 1000} us (out=$drc B), P-med=$p_med us (out=$prc B), H264_SSIM=$h264_ssim\n")
+                    // Benchmark Zero-Readback GPU Direct Present (DXVA -> VRAM NV12 -> GPU VP -> IDXGISwapChain)!
+                    let vw_gpu = WinShim.viewer_open(std.bytes.of_str("Haemo GPU Direct Present Bench"))
+                    if vw_gpu != 0 {
+                        let v_hwnd = WinShim.viewer_hwnd(vw_gpu)
+                        if v_hwnd != 0 && WinShim.h264_dec_attach_hwnd(dec_h, v_hwnd) == 1 {
+                            WinShim.viewer_set_gpu_mode(vw_gpu, 1)
+                            let gp_wh2: Vec<i32> = [0, 0]
+                            let tg0 = std.perf.now_ns()
+                            let g_idr = WinShim.h264_dec_decode_present(dec_h, idr_copy, mut gp_wh2)
+                            let tg1 = std.perf.now_ns()
+                            let gp_samples = Vec.with_capacity<u64>(5)
+                            if last_p_copy.len() > 0 {
+                                for _ in 0..5 {
+                                    let tgp0 = std.perf.now_ns()
+                                    let _ = WinShim.h264_dec_decode_present(dec_h, last_p_copy, mut gp_wh2)
+                                    let tgp1 = std.perf.now_ns()
+                                    gp_samples.push(tgp1 - tgp0)
+                                }
+                                sort_u64(mut gp_samples)
+                            }
+                            let t_up0 = std.perf.now_ns()
+                            let up_rc = WinShim.h264_dec_present_bgra(dec_h, src_bgra, gw, gh)
+                            let t_up1 = std.perf.now_ns()
+                            out.push_str("  GPU Direct Present (Zero-Readback DXVA->VP->SwapChain, ${gp_wh2[0]}x${gp_wh2[1]}): IDR=${(tg1 - tg0) / 1000} us (rc=$g_idr), P-med=${pct_us(gp_samples, 50)} us, Lossless-BGRA-Present=${(t_up1 - t_up0) / 1000} us (rc=$up_rc)\n")
+                        }
+                        WinShim.viewer_close(vw_gpu)
+                    }
+                    out.push_str("  Hybrid Auto Settle (HRM1 Q0 lossless on ${gw}x${gh}): enc=${(t_hf1 - t_hf0) / 1000} us, dec=${(t_hf2 - t_hf1) / 1000} us, wire=${hf_wire.len()} B, Settle_SSIM=$settle_ssim\n")
+                    WinShim.h264_dec_close(dec_h)
+                }
+            }
+            WinShim.gpu_h264_close(gpu_h)
+        } else {
+            out.push_str("  GPU Zero-Copy DXGI->NV12->H.264: unavailable on current adapter\n")
+        }
+    }
+
+    // 2. Pure Blood HRM1 Codec Benchmarks (1920x1080 synthetic workloads: static, text scroll, moving grid)
+    out.push_str("\n[2] Pure Blood HRM1 Codec & Quality (1920x1080, isolated from OS capture)\n")
+    let cw: i32 = 1920
+    let ch: i32 = 1080
+    let f_static = build_synthetic_frame(cw, ch, 0, 0)
+    let f_text0 = build_synthetic_frame(cw, ch, 1, 0)
+    let f_text1 = build_synthetic_frame(cw, ch, 1, 1)
+    let f_grid0 = build_synthetic_frame(cw, ch, 2, 0)
+    let f_grid1 = build_synthetic_frame(cw, ch, 2, 1)
+    let dec_buf = alloc_zero_bytes(cw.to_u64() * ch.to_u64() * 4)
+
+    // Keyframe Q0 lossless
+    let t_k0 = std.perf.now_ns()
+    let (kwire, kst) = encode_frame_hrm1(f_text0, [], cw, ch, 1, 0, true, [])
+    let t_k1 = std.perf.now_ns()
+    let (dok, _, _, _, _) = decode_frame_hrm1(kwire, mut dec_buf)
+    let t_k2 = std.perf.now_ns()
+    let ssim_q0 = compute_ssim_bgra(f_text0, dec_buf, cw, ch)
+    out.push_str("  1080p Keyframe Q0 (lossless): enc=${(t_k1 - t_k0) / 1000} us, dec=${(t_k2 - t_k1) / 1000} us, wire=${kst.wire_bytes} B (raw=${f_text0.len()} B), ok=$dok, SSIM=$ssim_q0\n")
+
+    // Static skip (0% dirty)
+    let st_enc = Vec.with_capacity<u64>(n)
+    let st_bytes: u64 = 0
+    for i in 0..n {
+        let t0 = std.perf.now_ns()
+        let (w_s, s_s) = encode_frame_hrm1(f_static, f_static, cw, ch, i.to_u32(), 0, false, [])
+        let t1 = std.perf.now_ns()
+        st_enc.push(t1 - t0)
+        st_bytes = s_s.wire_bytes
+        let _ = w_s.len()
+    }
+    sort_u64(mut st_enc)
+    out.push_str("  1080p Static Skip (0% dirty): enc median=${pct_us(st_enc, 50)} us, wire=$st_bytes B (zero-transmit heartbeat)\n")
+
+    // Text scroll delta (Q0 lossless vs Q1 6-bit)
+    let dr_text = [DirtyRect { x: 0, y: 0, w: 960, h: 192 }]
+    let tx_enc = Vec.with_capacity<u64>(n)
+    let tx_dec = Vec.with_capacity<u64>(n)
+    let tx_bytes: u64 = 0
+    let tx_tiles: u64 = 0
+    for i in 0..n {
+        let t0 = std.perf.now_ns()
+        let (w_t, s_t) = encode_frame_hrm1(f_text1, f_text0, cw, ch, i.to_u32(), 0, false, dr_text)
+        let t1 = std.perf.now_ns()
+        let (_, _, _, _, _) = decode_frame_hrm1(w_t, mut dec_buf)
+        let t2 = std.perf.now_ns()
+        tx_enc.push(t1 - t0)
+        tx_dec.push(t2 - t1)
+        tx_bytes = s_t.wire_bytes
+        tx_tiles = s_t.dirty_tiles
+    }
+    sort_u64(mut tx_enc)
+    sort_u64(mut tx_dec)
+    out.push_str("  1080p Text Scroll Delta Q0 (DXGI dirty rect): enc med=${pct_us(tx_enc, 50)} us, dec med=${pct_us(tx_dec, 50)} us, wire=$tx_bytes B, dirty_tiles=$tx_tiles\n")
+
+    // Moving grid delta Q0 vs Q2
+    let (wk_g0, _) = encode_frame_hrm1(f_grid0, [], cw, ch, 0, 0, true, [])
+    let (_, _, _, _, _) = decode_frame_hrm1(wk_g0, mut dec_buf)
+    let t_g0 = std.perf.now_ns()
+    let (wg_q0, sg_q0) = encode_frame_hrm1(f_grid1, f_grid0, cw, ch, 2, 0, false, [])
+    let t_g1 = std.perf.now_ns()
+    let (_, _, _, _, _) = decode_frame_hrm1(wg_q0, mut dec_buf)
+    let t_g2 = std.perf.now_ns()
+    let ssim_gq0 = compute_ssim_bgra(f_grid1, dec_buf, cw, ch)
+
+    let (wk_g2, _) = encode_frame_hrm1(f_grid0, [], cw, ch, 0, 2, true, [])
+    let (_, _, _, _, _) = decode_frame_hrm1(wk_g2, mut dec_buf)
+    let t_g3 = std.perf.now_ns()
+    let (wg_q2, sg_q2) = encode_frame_hrm1(f_grid1, f_grid0, cw, ch, 3, 2, false, [])
+    let t_g4 = std.perf.now_ns()
+    let (_, _, _, _, _) = decode_frame_hrm1(wg_q2, mut dec_buf)
+    let t_g5 = std.perf.now_ns()
+    let ssim_gq2 = compute_ssim_bgra(f_grid1, dec_buf, cw, ch)
+    out.push_str("  1080p Moving Grid Q0: enc=${(t_g1 - t_g0) / 1000} us, dec=${(t_g2 - t_g1) / 1000} us, wire=${sg_q0.wire_bytes} B, SSIM=$ssim_gq0\n")
+    out.push_str("  1080p Moving Grid Q2: enc=${(t_g4 - t_g3) / 1000} us, dec=${(t_g5 - t_g4) / 1000} us, wire=${sg_q2.wire_bytes} B, SSIM=$ssim_gq2\n")
+
+    // Pure Blood PNG snapshot encode (640x360)
+    let f_png = build_synthetic_frame(640, 360, 1, 0)
+    let t_p0 = std.perf.now_ns()
+    let png_bytes = encode_bgra_to_png(f_png, 640, 360)
+    let t_p1 = std.perf.now_ns()
+    out.push_str("  Pure Blood PNG Snapshot (640x360): enc=${(t_p1 - t_p0) / 1000} us, size=${png_bytes.len()} B\n")
+
+    // Pure Blood std.simd NV12 (1920x1088) -> cropped BGRA (1920x1080) benchmark (smear SIMD weave pattern)
+    let nv_y_len: u64 = 1920 * 1088
+    let nv_tot_len: u64 = nv_y_len * 3 / 2
+    let nv12_sim = alloc_zero_bytes(nv_tot_len)
+    for k in 0u64..nv_y_len { nv12_sim[k] = 180 }
+    for k in nv_y_len..nv_tot_len { nv12_sim[k] = 128 }
+    let simd_samples = Vec.with_capacity<u64>(5)
+    for _ in 0..5 {
+        let ts0 = std.perf.now_ns()
+        nv12_to_bgra_blood_simd(nv12_sim, 1920, 1088, 1920, 1080, mut dec_buf)
+        let ts1 = std.perf.now_ns()
+        simd_samples.push(ts1 - ts0)
+    }
+    sort_u64(mut simd_samples)
+    out.push_str("  Pure Blood std.simd NV12->BGRA (1920x1088->1080 crop): median=${pct_us(simd_samples, 50)} us\n")
+
+    // Pure Blood HRA1 4:1 Audio Codec benchmark (20 ms @ 48 kHz stereo = 3,840 B PCM -> 984 B wire)
+    let aud_pcm = std.bytes.Bytes.with_capacity(3840)
+    for fi in 0u64..960u64 {
+        let v: i32 = if ((fi / 20) & 1) == 0 { 10000 } else { -10000 }
+        let vu = v.to_i16().to_u16()
+        aud_pcm.push_u16_le(vu)
+        aud_pcm.push_u16_le(vu)
+    }
+    let aud_in = std.bytes.Bytes.into_vec(move aud_pcm)
+    let t_ae0 = std.perf.now_ns()
+    let aud_out = encode_audio_hra1(aud_in, 48000)
+    let t_ae1 = std.perf.now_ns()
+    let aud_dec = decode_audio_hra1(aud_out)
+    let t_ae2 = std.perf.now_ns()
+    out.push_str("  Pure Blood HRA1 4:1 Audio (20ms 48kHz stereo): enc=${(t_ae1 - t_ae0) / 1000} us, dec=${(t_ae2 - t_ae1) / 1000} us, wire=${aud_out.len()} B (from ${aud_in.len()} B, dec=${aud_dec.len()} B)\n")
+
+    // 3. Transport Cost: Raw Loopback TCP vs Schannel Mutual TLS 1.3 (RTT, Handshake, Reconnect & Throughput)
+    out.push_str("\n[3] Loopback Transport Cost (Raw TCP vs Schannel Mutual TLS 1.3)\n")
+    let (raw_rtt_med, raw_rtt_p95) = bench_loopback_raw_rtt(n)
+    let (hs_us, tls_rtt_med, tls_rtt_p95, tls_mbps, reconn_us) = bench_loopback_mtls(n, kwire)
+    out.push_str("  Raw Loopback TCP control RTT:         median=$raw_rtt_med us, p95=$raw_rtt_p95 us\n")
+    out.push_str("  Schannel mTLS 1.3 Handshake (ECDSA):  $hs_us us\n")
+    out.push_str("  Schannel mTLS 1.3 control RTT:        median=$tls_rtt_med us, p95=$tls_rtt_p95 us\n")
+    out.push_str("  Schannel mTLS 1.3 media throughput:   $tls_mbps MiB/s\n")
+    out.push_str("  Reconnect (new mTLS+hello+keyframe):  $reconn_us us\n")
+
+    // 3b. Warm End-to-End Pipeline Latency (1080p Text Scroll: HRM1 encode -> mTLS 1.3 -> HRM1 decode -> Viewer present)
+    let (e2e_med, e2e_p95, e2e_stalls) = bench_warm_e2e_pipeline(n, f_text0, f_text1, cw, ch, dr_text)
+    out.push_str("  Warm E2E 1080p Text Scroll (enc->mTLS->dec->Viewer): median=$e2e_med us, p95=$e2e_p95 us, stalls>100ms=$e2e_stalls\n")
+
+    // 4. Semantic Action Latency vs Window Capture + Cursor/Foreground Invariance
+    out.push_str("\n[4] Semantic UIA Action vs Isolated Window Capture (Real Standard-User Target Window)\n")
+    let synth = sandbox_open()
+    if synth != 0 {
+        let hwnd = WinShim.synth_hwnd(synth)
+        WinDll.sleep_ms(50)
+        let fg_before = get_foreground_hwnd()
+        let (cx0, cy0) = get_cursor_xy()
+
+        let uia_read_samples = Vec.with_capacity<u64>(n)
+        let uia_act_samples = Vec.with_capacity<u64>(n)
+        let wcap_samples = Vec.with_capacity<u64>(n)
+        let tree_buf = alloc_zero_bytes(16384)
+        for _ in 0..n {
+            let t0 = std.perf.now_ns()
+            let _ = WinShim.uia_read_tree(hwnd, mut tree_buf)
+            let t1 = std.perf.now_ns()
+            let _ = WinShim.uia_act_background(hwnd, std.bytes.of_str("5001"), 1)
+            let t2 = std.perf.now_ns()
+            let wf = window_capture_isolated(hwnd)
+            let t3 = std.perf.now_ns()
+            uia_read_samples.push(t1 - t0)
+            uia_act_samples.push(t2 - t1)
+            if wf.ok { wcap_samples.push(t3 - t2) }
+        }
+        let fg_after = get_foreground_hwnd()
+        let (cx1, cy1) = get_cursor_xy()
+        let invokes = WinShim.synth_invokes(synth)
+        sort_u64(mut uia_read_samples)
+        sort_u64(mut uia_act_samples)
+        sort_u64(mut wcap_samples)
+        let fg_inv = fg_before == fg_after
+        let cur_inv = cx0 == cx1 && cy0 == cy1
+        out.push_str("  UIA tree.read (redacted):    median=${pct_us(uia_read_samples, 50)} us, p95=${pct_us(uia_read_samples, 95)} us\n")
+        out.push_str("  UIA control.act (bg invoke): median=${pct_us(uia_act_samples, 50)} us, p95=${pct_us(uia_act_samples, 95)} us (invokes=$invokes)\n")
+        out.push_str("  Isolated window.capture:     median=${pct_us(wcap_samples, 50)} us, p95=${pct_us(wcap_samples, 95)} us\n")
+        out.push_str("  Invariance verified:         foreground_unchanged=$fg_inv, cursor_unchanged=$cur_inv\n")
+        WinShim.synth_close(synth)
+    }
+
+    // 5. Idle CPU & Memory Footprint (2-second clean idle sample)
+    out.push_str("\n[5] Idle Process Resource Footprint (2s quiescent sample)\n")
+    let pm0 = read_proc_telemetry()
+    let tw0 = std.perf.now_ns()
+    WinDll.sleep_ms(2000)
+    let tw1 = std.perf.now_ns()
+    let pm1 = read_proc_telemetry()
+    let cpu_ns = (pm1.cpu_100ns - pm0.cpu_100ns) * 100
+    let wall_ns = tw1 - tw0
+    let cpu_pct = (cpu_ns.to_f64() * 100.0) / wall_ns.to_f64()
+    let priv_kib = pm1.private_bytes / 1024
+    let ws_kib = pm1.working_set / 1024
+    out.push_str("  Idle CPU: $cpu_pct% of 1 core, Private Bytes: $priv_kib KiB, Working Set: $ws_kib KiB\n")
+
+    // 6. Resident Blood-Native CUA Benchmarks (Consented Synthetic Target, Zero Child Processes!)
+    out.push_str("\n[6] Resident Blood-Native CUA Benchmarks (Consented Synthetic Target, N=$n)\n")
+    let schema_json = mcp_tools_list_json()
+    let cua_schema_only = cua_mcp_tools_json_fragment()
+    out.push_str("  Agent-Facing MCP Schema Size: total(17 tools)=${schema_json.len()} B, cua_only(5 tools)=${cua_schema_only.len()} B\n")
+    let synth_c = sandbox_open()
+    if synth_c != 0 {
+        let hwnd_c = WinShim.synth_hwnd(synth_c)
+        WinDll.sleep_ms(60)
+        let c_eng = host_engine_new("demo", "bench-cua", "cua-bench", "", false)
+        session_grant_scopes(mut c_eng.session, ["connect", "view", "window", "inspect", "semantic"])
+        engine_register_window(mut c_eng, "sample", hwnd_c)
+
+        let fg_c0 = get_foreground_hwnd()
+        let (cx_c0, cy_c0) = get_cursor_xy()
+        let pm_c0 = read_proc_telemetry()
+
+        let disc_s = Vec.with_capacity<u64>(n)
+        let obs_tree_s = Vec.with_capacity<u64>(n)
+        let obs_diff_s = Vec.with_capacity<u64>(n)
+        let obs_shot_s = Vec.with_capacity<u64>(n)
+        let act_inv_s = Vec.with_capacity<u64>(n)
+        let act_val_s = Vec.with_capacity<u64>(n)
+        let last_shot_bytes: u64 = 0
+        let last_tree_bytes: u64 = 0
+
+        let a_disc = std.bytes.of_str("{}")
+        let a_tree = std.bytes.of_str("{\"window\":\"sample\",\"includeTree\":true,\"includeScreenshot\":false}")
+        let a_diff = std.bytes.of_str("{\"window\":\"sample\",\"includeTree\":true,\"diff\":true}")
+        let a_shot = std.bytes.of_str("{\"window\":\"sample\",\"includeTree\":true,\"includeScreenshot\":true,\"includeBase64\":true}")
+        let a_inv  = std.bytes.of_str("{\"window\":\"sample\",\"element\":\"5001\",\"action\":\"invoke\"}")
+        let a_val  = std.bytes.of_str("{\"window\":\"sample\",\"element\":\"5004\",\"action\":\"set_value\",\"value\":\"bench-note\"}")
+
+        // Warm up resident UIA COM once
+        let _ = cua_observe(mut c_eng, a_tree)
+        for _ in 0..n {
+            let t0 = std.perf.now_ns()
+            let _ = cua_discover(mut c_eng, a_disc)
+            let t1 = std.perf.now_ns()
+            let rt = cua_observe(mut c_eng, a_tree)
+            let t2 = std.perf.now_ns()
+            let _ = cua_observe(mut c_eng, a_diff)
+            let t3 = std.perf.now_ns()
+            let rs = cua_observe(mut c_eng, a_shot)
+            let t4 = std.perf.now_ns()
+            let _ = cua_act(mut c_eng, a_inv)
+            let t5 = std.perf.now_ns()
+            let _ = cua_act(mut c_eng, a_val)
+            let t6 = std.perf.now_ns()
+            disc_s.push(t1 - t0)
+            obs_tree_s.push(t2 - t1)
+            obs_diff_s.push(t3 - t2)
+            obs_shot_s.push(t4 - t3)
+            act_inv_s.push(t5 - t4)
+            act_val_s.push(t6 - t5)
+            last_tree_bytes = rt.len()
+            last_shot_bytes = rs.len()
+        }
+        let pm_c1 = read_proc_telemetry()
+        let fg_c1 = get_foreground_hwnd()
+        let (cx_c1, cy_c1) = get_cursor_xy()
+        sort_u64(mut disc_s)
+        sort_u64(mut obs_tree_s)
+        sort_u64(mut obs_diff_s)
+        sort_u64(mut obs_shot_s)
+        sort_u64(mut act_inv_s)
+        sort_u64(mut act_val_s)
+        out.push_str("  cua.discover:                p50=${pct_us(disc_s, 50)} us, p95=${pct_us(disc_s, 95)} us\n")
+        out.push_str("  cua.observe (resident tree): p50=${pct_us(obs_tree_s, 50)} us, p95=${pct_us(obs_tree_s, 95)} us (payload=${last_tree_bytes} B)\n")
+        out.push_str("  cua.observe (diff unchanged):p50=${pct_us(obs_diff_s, 50)} us, p95=${pct_us(obs_diff_s, 95)} us\n")
+        out.push_str("  cua.observe (tree+PNG+b64):  p50=${pct_us(obs_shot_s, 50)} us, p95=${pct_us(obs_shot_s, 95)} us (payload=${last_shot_bytes} B)\n")
+        out.push_str("  cua.act (bg invoke):         p50=${pct_us(act_inv_s, 50)} us, p95=${pct_us(act_inv_s, 95)} us\n")
+        out.push_str("  cua.act (bg set_value):      p50=${pct_us(act_val_s, 50)} us, p95=${pct_us(act_val_s, 95)} us\n")
+        out.push_str("  Resident CUA Footprint:      Private=${pm_c1.private_bytes / 1024} KiB (delta=${if pm_c1.private_bytes > pm_c0.private_bytes { (pm_c1.private_bytes - pm_c0.private_bytes) / 1024 } else { 0 }} KiB), fg_unchanged=${fg_c0 == fg_c1}, cursor_unchanged=${cx_c0 == cx_c1 && cy_c0 == cy_c1}\n")
+        host_engine_cleanup(mut c_eng)
+        WinShim.synth_close(synth_c)
+    }
+
+    let text = out.to_str() ?? ""
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text))
+}
+
+priv fn bench_loopback_raw_rtt(n: u64) -> (u64, u64) needs { std.tasks.Tasks, WinDll } {
+    let (lsock, port) = tcp_listen_loopback(0)
+    if lsock == 0 { return (0, 0) }
+    let rtts = Vec.with_capacity<u64>(n)
+    scope {
+        let srv = fork {
+            let cs = tcp_accept_one(lsock)
+            if cs != 0 {
+                for _ in 0..n {
+                    let f = raw_recv_frame(cs)
+                    if !f.ok { break }
+                    let _ = raw_send_frame(cs, CHAN_CONTROL, KIND_RESPONSE, f.payload)
+                }
+                tcp_close(cs)
+            }
+        }
+        let cl = tcp_connect_loopback(port)
+        if cl != 0 {
+            let msg = std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"b1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{}}}")
+            for _ in 0..n {
+                let t0 = std.perf.now_ns()
+                let _ = raw_send_frame(cl, CHAN_CONTROL, KIND_REQUEST, msg)
+                let _ = raw_recv_frame(cl)
+                let t1 = std.perf.now_ns()
+                rtts.push(t1 - t0)
+            }
+            tcp_close(cl)
+        }
+        std.tasks.Task.join_ok(move srv)
+    }
+    tcp_close(lsock)
+    sort_u64(mut rtts)
+    (pct_us(rtts, 50), pct_us(rtts, 95))
+}
+
+priv fn bench_loopback_mtls(n: u64, media_wire: [u8]) -> (u64, u64, u64, u64, u64) needs { std.tasks.Tasks, WinDll, WinShim } {
+    let id_srv = WinShim.identity_create(std.bytes.of_str("bench-srv"), 0)
+    let id_cli = WinShim.identity_create(std.bytes.of_str("bench-cli"), 0)
+    if id_srv == 0 || id_cli == 0 { return (0, 0, 0, 0, 0) }
+    let (lsock, port) = tcp_listen_loopback(0)
+    if lsock == 0 {
+        WinShim.identity_destroy(id_srv)
+        WinShim.identity_destroy(id_cli)
+        return (0, 0, 0, 0, 0)
+    }
+
+    let hs_us: u64 = 0
+    let reconn_us: u64 = 0
+    let tls_mbps: u64 = 0
+    let rtts = Vec.with_capacity<u64>(n)
+    let media_len = media_wire.len()
+
+    scope {
+        let srv = fork {
+            // Connection 1: handshake + RTT + media burst
+            let cs = tcp_accept_one(lsock)
+            if cs != 0 {
+                let tls = WinShim.tls_accept(cs, id_srv, 5000)
+                if tls != 0 {
+                    let _ = tls_handshake_hello_server(tls)
+                    for _ in 0..n {
+                        let f = tls_recv_frame(tls)
+                        if !f.ok { break }
+                        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, f.payload)
+                    }
+                    // Send 10 media frames for throughput test
+                    for _ in 0..10 {
+                        let _ = tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, media_wire)
+                    }
+                    WinShim.tls_close(tls)
+                } else { tcp_close(cs) }
+            }
+            // Connection 2: reconnect test (new mTLS + hello + keyframe)
+            let cs2 = tcp_accept_one(lsock)
+            if cs2 != 0 {
+                let tls2 = WinShim.tls_accept(cs2, id_srv, 5000)
+                if tls2 != 0 {
+                    let _ = tls_handshake_hello_server(tls2)
+                    let _ = tls_send_frame(tls2, CHAN_MEDIA, KIND_FRAME, media_wire)
+                    WinShim.tls_close(tls2)
+                } else { tcp_close(cs2) }
+            }
+        }
+
+        // Client Connection 1
+        let t_hs0 = std.perf.now_ns()
+        let cl = tcp_connect_loopback(port)
+        let tls_c = if cl != 0 { WinShim.tls_connect(cl, id_cli, 5000) } else { 0 }
+        let t_hs1 = std.perf.now_ns()
+        if tls_c != 0 {
+            hs_us = (t_hs1 - t_hs0) / 1000
+            let _ = tls_handshake_hello_client(tls_c, 1, 1)
+            let msg = std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"m1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{}}}")
+            for _ in 0..n {
+                let t0 = std.perf.now_ns()
+                let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, msg)
+                let _ = tls_recv_frame(tls_c)
+                let t1 = std.perf.now_ns()
+                rtts.push(t1 - t0)
+            }
+            let tm0 = std.perf.now_ns()
+            let total_rx: u64 = 0
+            for _ in 0..10 {
+                let mf = tls_recv_frame(tls_c)
+                if mf.ok { total_rx += mf.payload.len() }
+            }
+            let tm1 = std.perf.now_ns()
+            if tm1 > tm0 && media_len > 0 {
+                // MiB/s = (total_rx / 1048576) / ((tm1 - tm0) / 1e9)
+                let dt_us = (tm1 - tm0) / 1000
+                if dt_us > 0 { tls_mbps = (total_rx * 1000000) / (dt_us * 1048576) }
+            }
+            WinShim.tls_close(tls_c)
+        }
+
+        // Client Connection 2: Reconnect recovery measurement
+        let tr0 = std.perf.now_ns()
+        let cl2 = tcp_connect_loopback(port)
+        let tls_c2 = if cl2 != 0 { WinShim.tls_connect(cl2, id_cli, 5000) } else { 0 }
+        if tls_c2 != 0 {
+            let _ = tls_handshake_hello_client(tls_c2, 1, 1)
+            let _ = tls_recv_frame(tls_c2)
+            let tr1 = std.perf.now_ns()
+            reconn_us = (tr1 - tr0) / 1000
+            WinShim.tls_close(tls_c2)
+        }
+
+        std.tasks.Task.join_ok(move srv)
+    }
+
+    tcp_close(lsock)
+    WinShim.identity_destroy(id_srv)
+    WinShim.identity_destroy(id_cli)
+    sort_u64(mut rtts)
+    (hs_us, pct_us(rtts, 50), pct_us(rtts, 95), tls_mbps, reconn_us)
+}
+
+priv fn bench_warm_e2e_pipeline(n: u64, f0: [u8], f1: [u8], w: i32, h: i32, dr: [DirtyRect]) -> (u64, u64, u64) needs { std.tasks.Tasks, WinDll, WinShim } {
+    let id_s = WinShim.identity_create(std.bytes.of_str("e2e-s"), 0)
+    let id_c = WinShim.identity_create(std.bytes.of_str("e2e-c"), 0)
+    let (ls, port) = tcp_listen_loopback(0)
+    if id_s == 0 || id_c == 0 || ls == 0 { return (0, 0, 0) }
+    let lats = Vec.with_capacity<u64>(n)
+    let stalls: u64 = 0
+    let (kf_wire, _) = encode_frame_hrm1(f0, [], w, h, 0, 0, true, [])
+
+    scope {
+        let srv = fork {
+            let cs = tcp_accept_one(ls)
+            if cs != 0 {
+                let tls = WinShim.tls_accept(cs, id_s, 5000)
+                if tls != 0 {
+                    let _ = tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, kf_wire)
+                    for i in 0..n {
+                        let req = tls_recv_frame(tls)
+                        if !req.ok { break }
+                        let (dw, _) = encode_frame_hrm1(f1, f0, w, h, (i + 1).to_u32(), 0, false, dr)
+                        let _ = tls_send_frame(tls, CHAN_MEDIA, KIND_FRAME, dw)
+                    }
+                    WinShim.tls_close(tls)
+                } else { tcp_close(cs) }
+            }
+        }
+        let cl = tcp_connect_loopback(port)
+        let tls_c = if cl != 0 { WinShim.tls_connect(cl, id_c, 5000) } else { 0 }
+        let vw = WinShim.viewer_open(std.bytes.of_str("Haemo E2E Bench Viewer"))
+        if tls_c != 0 && vw != 0 {
+            let vbuf: Vec<u8> = []
+            let kf = tls_recv_frame(tls_c)
+            let (_, _, _, _, _) = decode_frame_hrm1(kf.payload, mut vbuf)
+            let _ = WinShim.viewer_present(vw, vbuf, w, h)
+            let ping = std.bytes.of_str("go")
+            for _ in 0..n {
+                let t0 = std.perf.now_ns()
+                let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, ping)
+                let df = tls_recv_frame(tls_c)
+                if !df.ok { break }
+                let (_, _, _, _, _) = decode_frame_hrm1(df.payload, mut vbuf)
+                let _ = WinShim.viewer_present(vw, vbuf, w, h)
+                let t1 = std.perf.now_ns()
+                let dt = t1 - t0
+                lats.push(dt)
+                if dt > 100000000 { stalls += 1 }
+            }
+        }
+        if vw != 0 { WinShim.viewer_close(vw) }
+        if tls_c != 0 { WinShim.tls_close(tls_c) }
+        std.tasks.Task.join_ok(move srv)
+    }
+    tcp_close(ls)
+    WinShim.identity_destroy(id_s)
+    WinShim.identity_destroy(id_c)
+    sort_u64(mut lats)
+    (pct_us(lats, 50), pct_us(lats, 95), stalls)
+}
+
+// Real two-machine Tailscale/LAN remote benchmark against a live Haemo host!
+// codec_mode: "hrm1", "h264", or "auto" (Hybrid GPU H.264 motion + lossless HRM1 Q0 static-text settle)
+pub fn run_remote_benchmarks(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, iters: u64, codec_mode: str) -> u8 needs { std.sys.Stdio, WinDll, WinShim } {
+    let pinned_fp = normalize_spki_pin(expected_fp)
+    if pinned_fp.is_empty() {
+        std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required for bench-remote")
+        return 2
+    }
+    let n = if iters < 5 { 5 } else { iters }
+    let is_auto = codec_mode == "auto"
+    let is_h264 = codec_mode == "h264"
+    let codec_s = if is_auto { "Hybrid-Auto(H264+HRM1)" } else if is_h264 { "GPU-H264" } else { "HRM1" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== Haemo Remote Two-Machine Live Benchmark [$codec_s] ($client_name -> $device_name @ $host_ip:$port, N=$n) ===\n")
+
+    let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to load CNG identity '$client_name'")
+        return 1
+    }
+
+    // 1. Cold connect + Schannel mTLS 1.3 handshake + SPKI pin verification + hello
+    let t_hs0 = std.perf.now_ns()
+    let sock = tcp_connect_ipv4(host_ip, port)
+    if sock == 0 {
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: failed to connect to $host_ip:$port")
+        return 1
+    }
+    let (tls, peer_fp, terr) = tls_connect_pinned(sock, id, pinned_fp, 15000)
+    let t_hs1 = std.perf.now_ns()
+    if tls == 0 {
+        WinShim.identity_destroy(id)
+        if terr == "spki_pin_mismatch" {
+            std.sys.Stdio.eprintln("error: host fingerprint mismatch (got=$peer_fp, expected=$pinned_fp)")
+        } else {
+            std.sys.Stdio.eprintln("error: mTLS 1.3 handshake failed ($terr)")
+        }
+        return 1
+    }
+    let proto_id = WinShim.tls_proto_id(tls)
+    if tls_handshake_hello_client(tls, 1, 1) != 1 {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: protocol version negotiation failed")
+        return 1
+    }
+    let hs_us = (t_hs1 - t_hs0) / 1000
+    out.push_str("  Host SPKI SHA-256: $peer_fp (pinned=true, tls_proto=$proto_id)\n")
+    out.push_str("  Cold mTLS 1.3 Handshake (over network): $hs_us us\n")
+
+    // 2. session.open + N control monitor.list RTTs
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"br_open\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"))
+    let ro = tls_recv_frame(tls)
+    let ro_s = std.text.from_utf8(ro.payload) ?? ""
+    let sid = extract_result_session(ro_s)
+    if sid.is_empty() {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: session.open failed: $ro_s")
+        return 1
+    }
+
+    let ctrl_rtts = Vec.with_capacity<u64>(n)
+    let rev: i64 = 0
+    let mon_id = "mon_0"
+    for i in 0..n {
+        let t0 = std.perf.now_ns()
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"br_m_$i\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid)}\",\"args\":{}}}"))
+        let rm = tls_recv_frame(tls)
+        let t1 = std.perf.now_ns()
+        if !rm.ok { break }
+        ctrl_rtts.push(t1 - t0)
+        if i == 0 {
+            let rm_s = std.text.from_utf8(rm.payload) ?? ""
+            let (r0, m0) = extract_result_mon_rev(rm_s)
+            rev = r0
+            mon_id = m0
+        }
+    }
+    sort_u64(mut ctrl_rtts)
+    out.push_str("  Control monitor.list RTT (N=${ctrl_rtts.len()}): median=${pct_us(ctrl_rtts, 50)} us, p95=${pct_us(ctrl_rtts, 95)} us\n")
+
+    // 3. Live screen.capture (1080p PNG + SHA-256 on remote host)
+    let t_cap0 = std.perf.now_ns()
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"screen.capture\",\"params\":{\"version\":\"1\",\"id\":\"br_cap\",\"ttlMs\":15000,\"session\":\"${json_escape_str(sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev}}}"))
+    let rc = tls_recv_frame(tls)
+    let t_cap1 = std.perf.now_ns()
+    let rc_s = std.text.from_utf8(rc.payload) ?? ""
+    out.push_str("  Remote screen.capture (PNG+SHA256): ${(t_cap1 - t_cap0) / 1000} us -> $rc_s\n")
+
+    // 4. Live DXGI + HRM1 streaming over Tailscale (stream.start + N frame pulls)
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"stream.start\",\"params\":{\"version\":\"1\",\"id\":\"br_st\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev}}}"))
+    let _ = tls_recv_frame(tls)
+
+    let vbuf: Vec<u8> = alloc_zero_bytes(3840 * 2160 * 4)
+    let h264_dec: u64 = if is_h264 || is_auto { WinShim.h264_dec_open(1920, 1080) } else { 0 }
+    let wh2: Vec<i32> = [0, 0]
+    let pull_kind = if is_auto { KIND_FRAME_PULL_AUTO } else if is_h264 { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
+    let pull_msg = std.bytes.of_str("pull")
+    let frame_lats = Vec.with_capacity<u64>(n)
+    let total_wire: u64 = 0
+    let kf_wire: u64 = 0
+    let kf_us: u64 = 0
+    let static_skips: u64 = 0
+    let h264_cnt: u64 = 0
+    let hrm1_cnt: u64 = 0
+    let stalls: u64 = 0
+    let fw_px: i32 = 0
+    let fh_px: i32 = 0
+    let dec_gpu_used = false
+    let h264_last_snap: Vec<u8> = []
+    let hrm1_settle_ssim: f64 = 0.0
+
+    let pm_s0 = read_proc_telemetry()
+    let t_stream0 = std.perf.now_ns()
+    for i in 0..n {
+        let t0 = std.perf.now_ns()
+        if !tls_send_frame(tls, CHAN_MEDIA, pull_kind, pull_msg) { break }
+        let mf = tls_recv_frame(tls)
+        if !mf.ok || mf.channel != CHAN_MEDIA { break }
+        let dtiles: u32 = 0
+        if mf.kind == KIND_FRAME_H264 {
+            if mf.payload.len() > 0 && h264_dec != 0 {
+                let drc = WinShim.h264_dec_decode(h264_dec, mf.payload, mut vbuf, mut wh2)
+                if drc > 0 {
+                    fw_px = wh2[0]; fh_px = wh2[1]
+                    if (WinShim.h264_dec_is_gpu(h264_dec) & 1) != 0 { dec_gpu_used = true }
+                    if is_auto && h264_last_snap.len() == 0 {
+                        let need = fw_px.to_u64() * fh_px.to_u64() * 4
+                        h264_last_snap = Vec.with_capacity<u8>(need)
+                        for bi in 0..need { h264_last_snap.push(vbuf[bi]) }
+                    }
+                }
+                h264_cnt += 1
+                dtiles = 1
+            }
+        } else {
+            let (dok, dw, dh, _, dt_c) = decode_frame_hrm1(mf.payload, mut vbuf)
+            if !dok { break }
+            fw_px = dw; fh_px = dh; dtiles = dt_c
+            if dt_c > 0 {
+                hrm1_cnt += 1
+                if is_auto && h264_last_snap.len() == vbuf.len() && hrm1_settle_ssim == 0.0 {
+                    hrm1_settle_ssim = compute_ssim_bgra(vbuf, h264_last_snap, dw, dh)
+                }
+            }
+        }
+        let t1 = std.perf.now_ns()
+        let dt = t1 - t0
+        total_wire += mf.payload.len()
+        if i == 0 {
+            kf_wire = mf.payload.len()
+            kf_us = dt / 1000
+        } else {
+            frame_lats.push(dt)
+            if dt > 100000000 { stalls += 1 }
+            if dtiles == 0 { static_skips += 1 }
+        }
+    }
+    if h264_dec != 0 { WinShim.h264_dec_close(h264_dec) }
+    let t_stream1 = std.perf.now_ns()
+    let pm_s1 = read_proc_telemetry()
+    let stream_cpu_pct = if t_stream1 > t_stream0 { ((pm_s1.cpu_100ns - pm_s0.cpu_100ns).to_f64() * 10000.0) / (t_stream1 - t_stream0).to_f64() } else { 0.0 }
+    sort_u64(mut frame_lats)
+    let stream_ms = if t_stream1 > t_stream0 { (t_stream1 - t_stream0) / 1000000 } else { 1 }
+    let avg_kibs = (total_wire * 1000) / (stream_ms * 1024)
+    let eff_fps = (n * 1000) / stream_ms
+    let dec_tag = if is_h264 || is_auto { if dec_gpu_used { "DXVA+VP(GPU)" } else { "CPU-Fallback" } } else { "Blood-HRM1" }
+    out.push_str("  Live Stream [$codec_s | dec=$dec_tag] (${fw_px}x${fh_px}):\n")
+    out.push_str("    First Keyframe:  $kf_us us, wire=$kf_wire B\n")
+    out.push_str("    Steady Frame:    median=${pct_us(frame_lats, 50)} us, p95=${pct_us(frame_lats, 95)} us, stalls>100ms=$stalls\n")
+    out.push_str("    Mix & Rate:      ~$eff_fps fps, avg wire=$avg_kibs KiB/s, h264=$h264_cnt, hrm1_refine=$hrm1_cnt, static_skips=$static_skips/${n - 1}\n")
+    out.push_str("    Client Footprint: CPU=$stream_cpu_pct% of 1 core, Private=${pm_s1.private_bytes / 1024} KiB, H264_vs_Lossless_SSIM=$hrm1_settle_ssim\n")
+
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("bench_close"))
+    WinShim.tls_close(tls)
+
+    // 5. Real network Reconnect Recovery (fresh mTLS 1.3 + hello + session.open + monitor.list + stream.start + keyframe)
+    let tr0 = std.perf.now_ns()
+    let sock2 = tcp_connect_ipv4(host_ip, port)
+    let tls2: u64 = 0
+    if sock2 != 0 {
+        let (t2, _, _) = tls_connect_pinned(sock2, id, pinned_fp, 15000)
+        tls2 = t2
+    }
+    let reconn_ok = false
+    if tls2 != 0 {
+        if tls_handshake_hello_client(tls2, 1, 1) == 1 {
+            let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"rc1\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"))
+            let rso = std.text.from_utf8(tls_recv_frame(tls2).payload) ?? ""
+            let sid2 = extract_result_session(rso)
+            if !sid2.is_empty() {
+                let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"rc2\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid2)}\",\"args\":{}}}"))
+                let rsm = std.text.from_utf8(tls_recv_frame(tls2).payload) ?? ""
+                let (rev2, m2) = extract_result_mon_rev(rsm)
+                let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"stream.start\",\"params\":{\"version\":\"1\",\"id\":\"rc3\",\"ttlMs\":10000,\"session\":\"${json_escape_str(sid2)}\",\"args\":{\"monitor\":\"$m2\",\"revision\":$rev2}}}"))
+                let _ = tls_recv_frame(tls2)
+                let _ = tls_send_frame(tls2, CHAN_MEDIA, KIND_FRAME_PULL, pull_msg)
+                let mf2 = tls_recv_frame(tls2)
+                if mf2.ok && mf2.channel == CHAN_MEDIA {
+                    let (ok2, _, _, _, _) = decode_frame_hrm1(mf2.payload, mut vbuf)
+                    reconn_ok = ok2
+                }
+            }
+        }
+        let _ = tls_send_frame(tls2, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("bench_done"))
+        WinShim.tls_close(tls2)
+    }
+    let tr1 = std.perf.now_ns()
+    out.push_str("  Full Reconnect (mTLS+open+topology+keyframe): ${(tr1 - tr0) / 1000} us (ok=$reconn_ok)\n")
+
+    WinShim.identity_destroy(id)
+    let txt = out.to_str() ?? ""
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(txt))
+    0
+}

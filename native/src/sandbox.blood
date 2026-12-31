@@ -1,0 +1,68 @@
+namespace haemo;
+
+// Shared with the Win32 message pump. Geometry uses client pixels so UIA and
+// isolated captures share a single coordinate system, even on scaled displays.
+@repr(C) @derive(Copy)
+pub struct SandboxPart {
+    pub id: i32 = 0
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub radius: i32 = 0
+    pub fill: u32
+    pub ink: u32 = 0xF8FAFC
+    pub font: i32 = 15
+    pub weight: i32 = 400
+    pub text: u32 = 0
+}
+
+priv fn sandbox_layout() -> Vec<SandboxPart> {
+    let panel: u32 = 0x101621
+    let field: u32 = 0x090E17
+    let border: u32 = 0x303D52
+    let muted: u32 = 0xADBFD3
+    [
+        SandboxPart { x: 0, y: 0, w: 536, h: 316, fill: border },
+        SandboxPart { x: 1, y: 1, w: 534, h: 314, fill: panel },
+        SandboxPart { id: -1, x: 23, y: 18, w: 40, h: 40, fill: panel },
+        SandboxPart { x: 76, y: 16, w: 228, h: 26, fill: panel, text: 1, font: 21, weight: 600 },
+        SandboxPart { x: 76, y: 42, w: 228, h: 18, fill: panel, text: 2, font: 13, ink: muted },
+        SandboxPart { x: 352, y: 24, w: 112, h: 28, radius: 14, fill: 0x10332F },
+        SandboxPart { id: 5005, x: 358, y: 28, w: 100, h: 20, fill: 0x10332F, ink: 0x6EE7B7, text: 3, font: 14, weight: 600 },
+        SandboxPart { id: 5006, x: 480, y: 22, w: 34, h: 32, fill: panel, ink: muted, text: 4, font: 22 },
+        SandboxPart { x: 24, y: 74, w: 488, h: 1, fill: border },
+
+        SandboxPart { x: 24, y: 88, w: 220, h: 20, fill: panel, text: 5, ink: muted, font: 14, weight: 600 },
+        SandboxPart { x: 24, y: 114, w: 488, h: 40, radius: 8, fill: border },
+        SandboxPart { x: 25, y: 115, w: 486, h: 38, radius: 7, fill: field },
+        SandboxPart { id: 5004, x: 36, y: 124, w: 463, h: 21, fill: field, text: 6, font: 16 },
+
+        SandboxPart { x: 24, y: 166, w: 220, h: 20, fill: panel, text: 7, ink: muted, font: 14, weight: 600 },
+        SandboxPart { x: 24, y: 192, w: 488, h: 40, radius: 8, fill: border },
+        SandboxPart { x: 25, y: 193, w: 486, h: 38, radius: 7, fill: field },
+        SandboxPart { id: 5003, x: 36, y: 202, w: 312, h: 21, fill: field, text: 8, font: 16 },
+        SandboxPart { x: 388, y: 202, w: 114, h: 20, fill: field, ink: 0x7DD3FC, text: 9, font: 13 },
+
+        SandboxPart { id: 5002, x: 24, y: 256, w: 150, h: 36, fill: panel, ink: 0xE2E8F0, text: 10 },
+        SandboxPart { id: 5001, x: 378, y: 254, w: 134, h: 40, radius: 8, fill: 0xE11D48, text: 11, weight: 600 }
+    ]
+}
+
+pub fn sandbox_open() -> u64 needs { WinShim } {
+    let parts = sandbox_layout()
+    let labels = std.sys.utf8_to_utf16_nul("Agent sandbox|Haemo Remote|Ready|×|Session note|initial-note|Test password|TopSecretPassword123!|Hidden from UIA|Enable sync|Submit")
+    WinShim.synth_open(parts, labels)
+}
+
+test "sandbox fits its canvas and preserves distinct native automation targets" {
+    let parts = sandbox_layout()
+    for id in 5001..5007 {
+        let count: u64 = 0
+        for p in parts {
+            assert(p.x >= 0 && p.y >= 0 && p.x + p.w <= parts[0].w && p.y + p.h <= parts[0].h)
+            if p.id == id.to_i32() { count += 1 }
+        }
+        assert(count == 1)
+    }
+}

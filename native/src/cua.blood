@@ -1,0 +1,577 @@
+// Haemo Remote — Pure Blood Resident Computer-Use Subsystem (CUA v1)
+// Independently implemented in Blood; design surface informed by MIT-licensed DeepSeek Harness
+// packages/computer-use (Copyright (c) 2026 DeepSeek, MIT License — attributed in PROVENANCE.md).
+//
+// Core properties:
+// - Resident in-process Blood + Windows UIA/PrintWindow/DXGI (ZERO child processes, ZERO .NET/Node/Swift)
+// - Exact same contract locally (Blood API + stdio MCP) and remotely (over pinned Schannel mTLS 1.3)
+// - Background-first UIA (invoke, toggle, select, set_value, expand, collapse, scroll, bg_click)
+//   so human cursor and foreground focus stay untouched
+// - Built-in post-action verification & polling (cua.act verify + cua.verify)
+// - Explicit, time-bounded, revocable foreground fallback lease (cua.lease) with inputGap quiet check;
+//   never silently falls back to foreground; protected/locked/UAC desktops always fail closed
+// - Zero arbitrary shell/script execution; preserves all Haemo scopes, redaction, revocation & audit
+
+namespace haemo;
+
+// Pure Blood canonical Base64 encoder via std.enc (B3-05)
+pub fn base64_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .Standard)
+}
+
+priv fn cua_ensure_uia(mut eng: HostEngine) -> u64 needs { WinShim } {
+    if eng.uia_handle == 0 && !eng.synthetic_mode {
+        eng.uia_handle = WinShim.uia_open()
+    }
+    eng.uia_handle
+}
+
+priv fn cua_check_banner_and_session(mut eng: HostEngine, req_session: str) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    if !require_visibility(mut eng, false) { return "denied" }
+    if eng.session.revoked { return "denied" }
+    if !eng.session.active {
+        // Local stdio MCP auto-opens an authenticated session only if not revoked and no session token demanded
+        if req_session.is_empty() && session_has_scope(eng.session, "connect") {
+            eng.session.serial += 1
+            eng.session.session_id = "${eng.session.device_name}-${eng.session.serial}"
+            eng.session.active = true
+            eng.session.started_ns = std.perf.now_ns()
+        } else {
+            return "closed"
+        }
+    }
+    if !req_session.is_empty() && req_session != eng.session.session_id {
+        return "closed"
+    }
+    ""
+}
+
+priv fn cua_err(code: str, detail: str) -> str {
+    "{\"ok\":false,\"error\":\"${json_escape_str(code)}\",\"detail\":\"${json_escape_str(detail)}\"}"
+}
+
+priv fn json_opt_str(cur: std.json.Cursor, key: str, def: str) -> str {
+    let f = cur.get_field(key) catch { std.json.Bad { .. } => return def.clone() }
+    let .Some(v) = f else { return def.clone() }
+    v.as_str() catch { std.json.Bad { .. } => def.clone() }
+}
+
+priv fn json_opt_bool(cur: std.json.Cursor, key: str, def: bool) -> bool {
+    let f = cur.get_field(key) catch { std.json.Bad { .. } => return def }
+    let .Some(v) = f else { return def }
+    v.as_bool() catch { std.json.Bad { .. } => def }
+}
+
+priv fn json_opt_i64(cur: std.json.Cursor, key: str, def: i64) -> i64 {
+    let f = cur.get_field(key) catch { std.json.Bad { .. } => return def }
+    let .Some(v) = f else { return def }
+    v.as_i64() catch { std.json.Bad { .. } => def }
+}
+
+priv fn cua_lease_active_for(mut eng: HostEngine, window_id: str, now_ns: u64) -> (bool, u64) {
+    if eng.fg_lease_expires_ns == 0 || now_ns >= eng.fg_lease_expires_ns {
+        eng.fg_lease_window = ""
+        eng.fg_lease_expires_ns = 0
+        return (false, 0)
+    }
+    let rem_ms = (eng.fg_lease_expires_ns - now_ns) / 1000000
+    (window_id.is_empty() || eng.fg_lease_window == window_id, rem_ms)
+}
+
+priv fn cua_resolve_window(mut eng: HostEngine, wid: str) -> (bool, str, u64) needs { WinDll } {
+    if wid.is_empty() { return (false, "invalid_request", 0) }
+    if eng.session.allowed_windows.contains(wid) {
+        let .Some(hwnd) = eng.window_map.lookup(wid) else { return (false, "unavailable", 0) }
+        if !eng.synthetic_mode && WinDll.is_window(hwnd) == 0 { return (false, "unavailable", 0) }
+        return (true, "", hwnd)
+    }
+    if eng.allow_all_windows && session_has_scope(eng.session, "window") && wid.starts_with("w:") {
+        let hs = wid[2..wid.len()].clone()
+        let hwnd = std.num.parse_u64(hs) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if hwnd == 0 || WinDll.is_window(hwnd) == 0 { return (false, "unavailable", 0) }
+        let aff: u32 = 0
+        if WinDll.get_window_display_affinity(hwnd, mut aff) != 0 && (aff == 1 || aff == 0x11) {
+            return (false, "denied", 0)
+        }
+        return (true, "", hwnd)
+    }
+    (false, "denied", 0)
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cua_filter_elements_json(elems_json: str, q_low: str, role_low: str) -> (str, i32) {
+    if q_low.is_empty() && role_low.is_empty() { return (elems_json.clone(), -1) }
+    let src: [u8] = elems_json
+    let cur = std.json.Cursor.new(src)
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_byte(91)
+    let cnt: i32 = 0
+    loop () {
+        let el_opt = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(ec) = el_opt else { break }
+        let st = ec.offset()
+        let en = find_json_obj_end(src, st)
+        if en <= st { continue }
+        let ok = true
+        if !role_low.is_empty() {
+            let rl = ascii_lower_str(json_opt_str(ec, "role", ""))
+            if rl != role_low { ok = false }
+        }
+        if ok && !q_low.is_empty() {
+            let nm = ascii_lower_str(json_opt_str(ec, "name", ""))
+            let vl = ascii_lower_str(json_opt_str(ec, "value", ""))
+            let eid = ascii_lower_str(json_opt_str(ec, "element", ""))
+            if !nm.contains(q_low) && !vl.contains(q_low) && !eid.contains(q_low) { ok = false }
+        }
+        if ok {
+            if cnt > 0 { b.push_byte(44) }
+            b.push_bytes(src[st..en])
+            cnt += 1
+        }
+    }
+    b.push_byte(93)
+    let out = b.to_str() catch { std.Malformed { .. } => "[]" }
+    (out, cnt)
+}
+
+// 1. cua.discover — Discover permitted monitors, consented windows, desktop lock status & active lease
+pub fn cua_discover(mut eng: HostEngine, args_json: [u8]) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    let cur = std.json.Cursor.new(args_json)
+    let req_sid = json_opt_str(cur, "session", "")
+    let gerr = cua_check_banner_and_session(mut eng, req_sid)
+    if !gerr.is_empty() { return cua_err(gerr, "session not active or revoked") }
+    if !session_has_scope(eng.session, "view") && !session_has_scope(eng.session, "inspect") && !session_has_scope(eng.session, "window") {
+        return cua_err("denied", "missing view/inspect/window scope")
+    }
+
+    let dstat = if eng.synthetic_mode { 1 } else { WinShim.desktop_status() }
+    let interactive = (dstat & 1) != 0
+    let elevated = (dstat & 2) != 0
+    engine_refresh_monitors(mut eng)
+
+    let now_ns = std.perf.now_ns()
+    let (lease_on, lease_rem) = cua_lease_active_for(mut eng, "", now_ns)
+
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("{\"ok\":true,\"platform\":\"windows\",\"device\":\"${json_escape_str(eng.session.device_name)}\",\"session\":\"${json_escape_str(eng.session.session_id)}\",")
+    b.push_str("\"desktop\":{\"interactive\":$interactive,\"locked\":${!interactive},\"elevated\":$elevated},")
+    b.push_str("\"capabilities\":{\"backgroundUia\":true,\"windowCapture\":true,\"foregroundLease\":true,\"resident\":true,\"patterns\":[\"invoke\",\"toggle\",\"select\",\"set_value\",\"type_text\",\"expand\",\"collapse\",\"scroll_down\",\"scroll_up\",\"bg_click\",\"fg_click\",\"fg_type\",\"fg_key\"]},")
+    // Monitors
+    b.push_str("\"monitors\":[")
+    for i in 0..eng.monitors.len() {
+        let m = eng.monitors[i]
+        if i > 0 { b.push_byte(44) }
+        b.push_str("{\"id\":\"${json_escape_str(m.id)}\",\"x\":${m.x},\"y\":${m.y},\"width\":${m.width},\"height\":${m.height},\"dpi\":${m.dpi_x},\"primary\":${m.primary},\"revision\":${eng.mon_revision}}")
+    }
+    b.push_str("],\"windows\":[")
+    // Emit explicitly registered windows first (sample, shared, etc.)
+    let seen_hwnds = Vec.new<u64>()
+    let wkeys = eng.window_map.keys_view()
+    let w_emitted: u64 = 0
+    for i in 0..wkeys.len() {
+        let wid = wkeys[i]
+        if !eng.session.allowed_windows.contains(wid) { continue }
+        let .Some(hwnd) = eng.window_map.lookup(wid) else { continue }
+        if !eng.synthetic_mode && WinDll.is_window(hwnd) == 0 { continue }
+        seen_hwnds.push(hwnd)
+        let aff: u32 = 0
+        let prot = !eng.synthetic_mode && WinDll.get_window_display_affinity(hwnd, mut aff) != 0 && (aff == 1 || aff == 0x11)
+        let mini = !eng.synthetic_mode && WinDll.is_iconic(hwnd) != 0
+        let wtitle = if eng.synthetic_mode { wid.clone() } else { get_window_title(hwnd) }
+        let rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+        if !eng.synthetic_mode { let _ = WinDll.get_window_rect(hwnd, mut rc) }
+        let ww = rc.right - rc.left
+        let wh = rc.bottom - rc.top
+        if w_emitted > 0 { b.push_byte(44) }
+        b.push_str("{\"window\":\"${json_escape_str(wid)}\",\"title\":\"${json_escape_str(wtitle)}\",\"bounds\":[${rc.left},${rc.top},$ww,$wh],\"protected\":$prot,\"minimized\":$mini,\"revision\":${eng.tree_revision}}")
+        w_emitted += 1
+    }
+    // If operator explicitly opted into all shareable windows (--local-all-windows / --allow-all-windows), enumerate non-protected top-level windows!
+    if !eng.synthetic_mode && eng.allow_all_windows && session_has_scope(eng.session, "window") {
+        let all_w = list_shareable_windows()
+        for i in 0..all_w.len() {
+            let (hwnd, wtitle) = all_w[i]
+            if seen_hwnds.contains(hwnd) { continue }
+            let mini = WinDll.is_iconic(hwnd) != 0
+            let rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+            let _ = WinDll.get_window_rect(hwnd, mut rc)
+            let ww = rc.right - rc.left
+            let wh = rc.bottom - rc.top
+            if w_emitted > 0 { b.push_byte(44) }
+            b.push_str("{\"window\":\"w:$hwnd\",\"title\":\"${json_escape_str(wtitle)}\",\"bounds\":[${rc.left},${rc.top},$ww,$wh],\"protected\":false,\"minimized\":$mini,\"revision\":${eng.tree_revision}}")
+            w_emitted += 1
+        }
+    }
+    b.push_str("],\"foregroundLease\":{\"active\":$lease_on,\"window\":\"${json_escape_str(eng.fg_lease_window)}\",\"remainingMs\":$lease_rem}}")
+    audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "cua.discover", "ok")
+    b.to_str() catch { std.Malformed { .. } => cua_err("unavailable", "encode failed") }
+}
+
+// Helper: read resident UIA tree for a consented window and maintain stable content-hashed revision ID!
+priv fn cua_read_tree_internal(mut eng: HostEngine, wid: str, hwnd: u64, max_el: i32, max_d: i32) -> (bool, str, str, i32, bool, bool) needs { WinDll, WinShim } {
+    if eng.synthetic_mode {
+        let elems = "[{\"element\":\"submit\",\"role\":\"button\",\"name\":\"Submit\",\"value\":\"\",\"bounds\":[20,16,120,30],\"enabled\":true,\"focused\":false,\"redacted\":false,\"toggleState\":-1,\"expandState\":-1,\"selected\":-1,\"patterns\":[\"invoke\"]}]"
+        return (true, "", elems, 1, false, false)
+    }
+    let uia = cua_ensure_uia(mut eng)
+    let buf = alloc_zero_bytes(262144)
+    let meta2: Vec<i32> = [0, 0]
+    let n = WinShim.uia_read_tree_v2(uia, hwnd, max_el, max_d, mut buf, mut meta2)
+    if n == -20 { return (false, "denied", "", 0, false, false) }
+    if n == -21 { return (false, "locked", "", 0, false, false) }
+    if n <= 0 { return (false, "unavailable", "", 0, false, false) }
+    let elems_json = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => "[]" }
+    let h = sha256_hex_win(buf[0..n.to_u64()])
+    let changed = eng.last_tree_window != wid || eng.last_tree_hash != h
+    if changed {
+        if !eng.last_tree_hash.is_empty() { eng.tree_revision += 1 }
+        eng.last_tree_hash = h
+        eng.last_tree_window = wid.clone()
+    }
+    (true, "", elems_json, meta2[0], meta2[1] != 0, changed)
+}
+
+// 2. cua.observe — Unified resident observation (accessibility tree + optional diff + isolated PNG screenshot)
+pub fn cua_observe(mut eng: HostEngine, args_json: [u8]) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    let t0 = std.perf.now_ns()
+    let cur = std.json.Cursor.new(args_json)
+    let req_sid = json_opt_str(cur, "session", "")
+    let gerr = cua_check_banner_and_session(mut eng, req_sid)
+    if !gerr.is_empty() { return cua_err(gerr, "session not active or revoked") }
+
+    let wid = json_opt_str(cur, "window", "")
+    let (wok, werr, hwnd) = cua_resolve_window(mut eng, wid)
+    if !wok { return cua_err(werr, "window not permitted or unavailable") }
+
+    let inc_tree = json_opt_bool(cur, "includeTree", true)
+    let inc_shot = json_opt_bool(cur, "includeScreenshot", false)
+    let inc_b64 = json_opt_bool(cur, "includeBase64", true)
+    let want_diff = json_opt_bool(cur, "diff", false)
+    let max_el = json_opt_i64(cur, "maxElements", 256).to_i32()
+    let max_d = json_opt_i64(cur, "maxDepth", 10).to_i32()
+    let q_filter = ascii_lower_str(json_opt_str(cur, "query", ""))
+    let r_filter = ascii_lower_str(json_opt_str(cur, "role", ""))
+
+    if inc_tree && !session_has_scope(eng.session, "inspect") { return cua_err("denied", "missing inspect scope") }
+    if inc_shot && !session_has_scope(eng.session, "window") { return cua_err("denied", "missing window scope") }
+    if !eng.synthetic_mode && (WinShim.desktop_status() & 1) == 0 { return cua_err("locked", "desktop locked or secure desktop") }
+
+    let rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+    if !eng.synthetic_mode { let _ = WinDll.get_window_rect(hwnd, mut rc) }
+    let ww = rc.right - rc.left
+    let wh = rc.bottom - rc.top
+    let wtitle = if eng.synthetic_mode { wid.clone() } else { get_window_title(hwnd) }
+
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("{\"ok\":true,\"window\":\"${json_escape_str(wid)}\",\"title\":\"${json_escape_str(wtitle)}\",\"bounds\":[${rc.left},${rc.top},$ww,$wh]")
+
+    if inc_tree {
+        let (tok, terr, elems_raw, ncnt_raw, trunc, changed) = cua_read_tree_internal(mut eng, wid, hwnd, max_el, max_d)
+        if !tok { return cua_err(terr, "accessibility observation failed") }
+        let (elems, fcnt) = cua_filter_elements_json(elems_raw, q_filter, r_filter)
+        let ncnt = if fcnt >= 0 { fcnt } else { ncnt_raw }
+        b.push_str(",\"revision\":${eng.tree_revision},\"nodeCount\":$ncnt,\"truncated\":$trunc,\"changed\":$changed")
+        if want_diff && !changed {
+            b.push_str(",\"elements\":null")
+        } else {
+            b.push_str(",\"elements\":$elems")
+        }
+    } else {
+        b.push_str(",\"revision\":${eng.tree_revision}")
+    }
+
+    if inc_shot {
+        if !eng.synthetic_mode && WinDll.is_iconic(hwnd) != 0 {
+            return cua_err("minimized", "cannot capture minimized window")
+        }
+        let frame = if eng.synthetic_mode {
+            CapturedFrame { ok: true, width: 64, height: 64, protected_denied: false, bgra: alloc_zero_bytes(64 * 64 * 4) }
+        } else {
+            window_capture_isolated(hwnd)
+        }
+        if frame.protected_denied { return cua_err("denied", "protected window excluded from capture") }
+        if !frame.ok { return cua_err("unavailable", "window capture failed") }
+        let png = encode_bgra_to_png(frame.bgra, frame.width, frame.height)
+        let sha = sha256_hex_win(png)
+        let png_len = png.len()
+        let b64 = if inc_b64 && png_len <= 262144 { base64_encode(png) } else { "" }
+        eng.art_seq += 1
+        let art_id = "cua_${eng.session.serial}_${eng.art_seq}"
+        let _ = session_store_artifact(mut eng.session, art_id.clone(), "capture", "image/png", "receive", png, sha.clone(), std.perf.now_ns(), 60, true)
+        b.push_str(",\"screenshot\":{\"artifact\":\"$art_id\",\"mime\":\"image/png\",\"width\":${frame.width},\"height\":${frame.height},\"bytes\":$png_len,\"sha256\":\"$sha\"")
+        if !b64.is_empty() { b.push_str(",\"base64\":\"$b64\"") }
+        b.push_str("}")
+    }
+
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    b.push_str(",\"elapsedUs\":$elapsed_us}")
+    audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "cua.observe", "ok")
+    b.to_str() catch { std.Malformed { .. } => cua_err("unavailable", "encode failed") }
+}
+
+// Evaluate compact post-action verification predicates against the observed UIA JSON elements
+priv fn cua_eval_verify(elems_json: str, target_el: str, exp_text: str, exp_val: str, exp_tog: i64) -> bool {
+    // Parse element list via Cursor and inspect matching element (or whole tree if target_el empty)
+    let cur = std.json.Cursor.new(elems_json)
+    let matched_any = false
+    loop () {
+        let el_opt = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(ec) = el_opt else { break }
+        let eid = json_opt_str(ec, "element", "")
+        if !target_el.is_empty() && eid != target_el { continue }
+        matched_any = true
+        let ok = true
+        if !exp_text.is_empty() {
+            let nm = json_opt_str(ec, "name", "")
+            let vl = json_opt_str(ec, "value", "")
+            if !nm.contains(exp_text) && !vl.contains(exp_text) { ok = false }
+        }
+        if !exp_val.is_empty() {
+            let vl = json_opt_str(ec, "value", "")
+            if vl != exp_val { ok = false }
+        }
+        if exp_tog >= 0 {
+            let ts = json_opt_i64(ec, "toggleState", -1)
+            if ts != exp_tog { ok = false }
+        }
+        if ok { return true }
+    }
+    if target_el.is_empty() && !matched_any && exp_text.is_empty() && exp_val.is_empty() && exp_tog < 0 {
+        return true
+    }
+    false
+}
+
+priv fn action_kind_code(act: str) -> i32 {
+    if act == "invoke" { 1 }
+    else if act == "toggle" { 2 }
+    else if act == "select" { 3 }
+    else if act == "set_value" { 4 }
+    else if act == "expand" { 5 }
+    else if act == "collapse" { 6 }
+    else if act == "scroll_down" { 7 }
+    else if act == "scroll_up" { 8 }
+    else if act == "bg_click" { 9 }
+    else if act == "fg_click" { 10 }
+    else if act == "type_text" { 11 }
+    else if act == "fg_type" { 12 }
+    else if act == "fg_key" { 13 }
+    else { 0 }
+}
+
+// 3. cua.act — Background-first UIA action with optional explicit foreground lease & post-action verification!
+pub fn cua_act(mut eng: HostEngine, args_json: [u8]) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    let t0 = std.perf.now_ns()
+    let cur = std.json.Cursor.new(args_json)
+    let req_sid = json_opt_str(cur, "session", "")
+    let gerr = cua_check_banner_and_session(mut eng, req_sid)
+    if !gerr.is_empty() { return cua_err(gerr, "session not active or revoked") }
+
+    let wid = json_opt_str(cur, "window", "")
+    let elem = json_opt_str(cur, "element", "")
+    let action = json_opt_str(cur, "action", "")
+    let val_arg = json_opt_str(cur, "value", "")
+    let mode = json_opt_str(cur, "mode", "background")
+    let rev = json_opt_i64(cur, "revision", -1)
+    let verify_after = json_opt_bool(cur, "verifyAfter", false)
+    let v_el = json_opt_str(cur, "verifyElement", "")
+    let v_text = json_opt_str(cur, "expectTextContains", "")
+    let v_val = json_opt_str(cur, "expectValue", "")
+    let v_tog = json_opt_i64(cur, "expectToggle", -1)
+
+    if wid.is_empty() || elem.is_empty() || action.is_empty() {
+        return cua_err("invalid_request", "window, element, and action are required")
+    }
+    let akind = action_kind_code(action)
+    if akind == 0 { return cua_err("unsupported", "unknown action '$action'") }
+    if mode != "background" && mode != "foreground" {
+        return cua_err("invalid_request", "mode must be background or foreground")
+    }
+    let want_fg = mode == "foreground" || akind == 10 || akind == 12 || akind == 13
+    if want_fg {
+        if action == "bg_click" { akind = 10 }
+        else if action == "type_text" { akind = 12 }
+    }
+
+    if !session_has_scope(eng.session, "semantic") { return cua_err("denied", "missing semantic scope") }
+    let (wok, werr, hwnd) = cua_resolve_window(mut eng, wid)
+    if !wok { return cua_err(werr, "window not permitted or unavailable") }
+    if rev >= 0 && rev != eng.tree_revision { return cua_err("stale", "revision mismatch; observe again") }
+
+    if !eng.synthetic_mode && (WinShim.desktop_status() & 1) == 0 { return cua_err("locked", "desktop locked or secure desktop") }
+
+    // Explicit Foreground Fallback Gate: NEVER silently fall back to foreground!
+    if want_fg {
+        if !session_has_scope(eng.session, "input") { return cua_err("denied", "foreground mode requires input scope") }
+        let (has_lease, _) = cua_lease_active_for(mut eng, wid, std.perf.now_ns())
+        if !has_lease { return cua_err("lease_required", "explicit cua.lease required before foreground fallback") }
+        if eng.fg_lease_quiet_ms > 0 && local_input_age_ms() < eng.fg_lease_quiet_ms {
+            return cua_err("user_active", "human input active; yielding foreground action")
+        }
+    }
+
+    let fg0 = get_foreground_hwnd()
+    let (cx0, cy0) = get_cursor_xy()
+    let rc: i32 = if eng.synthetic_mode { 0 } else {
+        let uia = cua_ensure_uia(mut eng)
+        WinShim.uia_act_v2(uia, hwnd, elem, akind, val_arg)
+    }
+    if rc == -20 { return cua_err("denied", "protected window") }
+    if rc == -21 { return cua_err("locked", "desktop locked or secure desktop") }
+    if rc == -12 { return cua_err("denied", "disabled or redacted password control") }
+    if rc == -11 { return cua_err("unsupported", "pattern unsupported by element") }
+    if rc != 0 { return cua_err("unavailable", "element action failed (rc=$rc)") }
+
+    let fg1 = get_foreground_hwnd()
+    let (cx1, cy1) = get_cursor_xy()
+    let fg_chg = fg0 != fg1
+    let cur_mv = cx0 != cx1 || cy0 != cy1
+
+    // Optional built-in post-action verification (one round-trip act + verify!)
+    let do_v = verify_after || !v_text.is_empty() || !v_val.is_empty() || v_tog >= 0
+    let verified = true
+    if do_v {
+        if !eng.synthetic_mode { WinDll.sleep_ms(10) }
+        let (tok, _, elems, _, _, _) = cua_read_tree_internal(mut eng, wid, hwnd, 128, 8)
+        let check_el = if !v_el.is_empty() { v_el } else { elem }
+        verified = tok && cua_eval_verify(elems, check_el, v_text, v_val, v_tog)
+    }
+
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "cua.act", action)
+    "{\"ok\":true,\"dispatched\":true,\"mode\":\"$mode\",\"foregroundChanged\":$fg_chg,\"cursorMoved\":$cur_mv,\"revision\":${eng.tree_revision},\"verified\":$verified,\"elapsedUs\":$elapsed_us}"
+}
+
+// 4. cua.verify — Bounded polling assertion against resident UIA tree (no blind sleep hacks!)
+pub fn cua_verify(mut eng: HostEngine, args_json: [u8]) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    let t0 = std.perf.now_ns()
+    let cur = std.json.Cursor.new(args_json)
+    let req_sid = json_opt_str(cur, "session", "")
+    let gerr = cua_check_banner_and_session(mut eng, req_sid)
+    if !gerr.is_empty() { return cua_err(gerr, "session not active or revoked") }
+    if !session_has_scope(eng.session, "inspect") { return cua_err("denied", "missing inspect scope") }
+
+    let wid = json_opt_str(cur, "window", "")
+    let target_el = json_opt_str(cur, "element", "")
+    let exp_text = json_opt_str(cur, "expectTextContains", "")
+    let exp_val = json_opt_str(cur, "expectValue", "")
+    let exp_tog = json_opt_i64(cur, "expectToggle", -1)
+    let timeout_ms = json_opt_i64(cur, "timeoutMs", 200)
+    if timeout_ms < 0 { timeout_ms = 0 }
+    if timeout_ms > 5000 { timeout_ms = 5000 }
+
+    let (wok, werr, hwnd) = cua_resolve_window(mut eng, wid)
+    if !wok { return cua_err(werr, "window not permitted or unavailable") }
+
+    let deadline = t0 + timeout_ms.to_u64() * 1000000
+    let matched = false
+    let polls: u64 = 0
+    loop () {
+        polls += 1
+        let (tok, terr, elems, _, _, _) = cua_read_tree_internal(mut eng, wid, hwnd, 128, 8)
+        if !tok { return cua_err(terr, "verify observation failed") }
+        if cua_eval_verify(elems, target_el, exp_text, exp_val, exp_tog) {
+            matched = true
+            break
+        }
+        if std.perf.now_ns() >= deadline { break }
+        WinDll.sleep_ms(20)
+    }
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "cua.verify", if matched { "pass" } else { "timeout" })
+    "{\"ok\":true,\"verified\":$matched,\"revision\":${eng.tree_revision},\"polls\":$polls,\"elapsedUs\":$elapsed_us}"
+}
+
+// 5. cua.lease — Explicit, scoped, time-bounded foreground fallback lease (acquire / release / status)
+pub fn cua_lease(mut eng: HostEngine, args_json: [u8]) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    let cur = std.json.Cursor.new(args_json)
+    let req_sid = json_opt_str(cur, "session", "")
+    let gerr = cua_check_banner_and_session(mut eng, req_sid)
+    if !gerr.is_empty() { return cua_err(gerr, "session not active or revoked") }
+
+    let act = json_opt_str(cur, "action", "status")
+    let now_ns = std.perf.now_ns()
+    if act == "status" {
+        let (on, rem) = cua_lease_active_for(mut eng, "", now_ns)
+        return "{\"ok\":true,\"active\":$on,\"window\":\"${json_escape_str(eng.fg_lease_window)}\",\"remainingMs\":$rem}"
+    }
+    if act == "release" {
+        eng.fg_lease_window = ""
+        eng.fg_lease_expires_ns = 0
+        let _ = flush_all_inputs(mut eng.input)
+        audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "cua.lease", "released")
+        return "{\"ok\":true,\"active\":false,\"window\":\"\",\"remainingMs\":0}"
+    }
+    if act == "acquire" {
+        if !session_has_scope(eng.session, "input") { return cua_err("denied", "foreground lease requires input scope") }
+        let wid = json_opt_str(cur, "window", "")
+        let (wok, werr, hwnd) = cua_resolve_window(mut eng, wid)
+        if !wok { return cua_err(werr, "window not permitted or unavailable") }
+        if !eng.synthetic_mode {
+            if (WinShim.desktop_status() & 1) == 0 { return cua_err("locked", "desktop locked or secure desktop") }
+            let aff: u32 = 0
+            if WinDll.get_window_display_affinity(hwnd, mut aff) != 0 && (aff == 1 || aff == 0x11) {
+                return cua_err("denied", "protected window cannot acquire foreground lease")
+            }
+        }
+        let lease_ms = json_opt_i64(cur, "leaseMs", 5000)
+        if lease_ms < 100 || lease_ms > 30000 { return cua_err("invalid_request", "leaseMs must be 100..30000") }
+        let quiet_ms = json_opt_i64(cur, "quietMs", 500)
+        if quiet_ms < 0 || quiet_ms > 10000 { return cua_err("invalid_request", "quietMs must be 0..10000") }
+        if quiet_ms > 0 && local_input_age_ms() < quiet_ms.to_u32() {
+            return cua_err("user_active", "local human input active; retry after quiet gap")
+        }
+        eng.fg_lease_window = wid.clone()
+        eng.fg_lease_expires_ns = now_ns + lease_ms.to_u64() * 1000000
+        eng.fg_lease_quiet_ms = quiet_ms.to_u32()
+        audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "cua.lease", "acquired")
+        return "{\"ok\":true,\"active\":true,\"window\":\"${json_escape_str(wid)}\",\"remainingMs\":$lease_ms}"
+    }
+    cua_err("invalid_request", "action must be acquire, release, or status")
+}
+
+pub fn is_cua_tool(name: str) -> bool {
+    name == "cua.discover" || name == "cua.observe" || name == "cua.act" || name == "cua.verify" || name == "cua.lease"
+}
+
+// Unified local & remote CUA JSON dispatcher
+pub fn cua_dispatch(mut eng: HostEngine, tool: str, args_json: [u8]) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    if tool == "cua.discover" { return cua_discover(mut eng, args_json) }
+    if tool == "cua.observe" { return cua_observe(mut eng, args_json) }
+    if tool == "cua.act" { return cua_act(mut eng, args_json) }
+    if tool == "cua.verify" { return cua_verify(mut eng, args_json) }
+    if tool == "cua.lease" { return cua_lease(mut eng, args_json) }
+    cua_err("unsupported", "unknown CUA tool")
+}
+
+pub fn cua_dispatch_envelope(mut eng: HostEngine, line: [u8]) -> str needs { std.sys.Fs, WinDll, WinShim } {
+    if line.len() == 0 || line.len() > MAX_CONTROL_LINE_BYTES { return cua_err("invalid_request", "invalid frame size") }
+    let cur = std.json.Cursor.new(line)
+    let mf = cur.field("method") catch { std.json.Bad { .. } => return cua_err("invalid_request", "missing method") }
+    let method = mf.as_str() catch { std.json.Bad { .. } => return cua_err("invalid_request", "bad method") }
+    let pf = cur.field("params") catch { std.json.Bad { .. } => return cua_err("invalid_request", "missing params") }
+    let p_start = pf.offset()
+    let p_end = find_json_obj_end(line, p_start)
+    if p_end <= p_start { return cua_err("invalid_request", "bad params") }
+    cua_dispatch(mut eng, method, line[p_start..p_end])
+}
+
+// Compact, self-documenting JSON Schema definitions for all 5 resident CUA MCP tools
+pub fn cua_mcp_tools_json_fragment() -> str {
+    let b = std.bytes.Bytes.with_capacity(2800)
+    b.push_str("{\"name\":\"cua.discover\",\"description\":\"Discover permitted monitors, windows, desktop lock state, active lease, and enrolled remote machines. Pass machine to query an enrolled peer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"}}}},")
+    b.push_str("{\"name\":\"cua.observe\",\"description\":\"Observe a permitted window UIA tree (stable revision, bounds, values, redacted passwords, optional query/role/diff) and optional PNG screenshot.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"window\"],\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"includeTree\":{\"type\":\"boolean\"},\"includeScreenshot\":{\"type\":\"boolean\"},\"includeBase64\":{\"type\":\"boolean\"},\"diff\":{\"type\":\"boolean\"},\"query\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"maxElements\":{\"type\":\"integer\"},\"maxDepth\":{\"type\":\"integer\"}}}},")
+    b.push_str("{\"name\":\"cua.act\",\"description\":\"Perform a targeted UIA action (background-first: invoke/toggle/select/set_value/type_text/expand/collapse/scroll_down/scroll_up/bg_click; leased foreground: fg_click/fg_type/fg_key) with optional post-action verify.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"window\",\"element\",\"action\"],\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"revision\":{\"type\":\"integer\"},\"element\":{\"type\":\"string\"},\"action\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"background\",\"foreground\"]},\"verifyAfter\":{\"type\":\"boolean\"},\"verifyElement\":{\"type\":\"string\"},\"expectTextContains\":{\"type\":\"string\"},\"expectValue\":{\"type\":\"string\"},\"expectToggle\":{\"type\":\"integer\"}}}},")
+    b.push_str("{\"name\":\"cua.verify\",\"description\":\"Poll a permitted window UIA tree up to timeoutMs until expected text, value, or toggleState matches.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"window\"],\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element\":{\"type\":\"string\"},\"expectTextContains\":{\"type\":\"string\"},\"expectValue\":{\"type\":\"string\"},\"expectToggle\":{\"type\":\"integer\"},\"timeoutMs\":{\"type\":\"integer\"}}}},")
+    b.push_str("{\"name\":\"cua.lease\",\"description\":\"Acquire, inspect, or release an explicit time-bounded foreground fallback lease (requires input scope, non-protected window, and quiet user input gap).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"acquire\",\"release\",\"status\"]},\"window\":{\"type\":\"string\"},\"leaseMs\":{\"type\":\"integer\"},\"quietMs\":{\"type\":\"integer\"}}}}")
+    b.to_str() ?? ""
+}
