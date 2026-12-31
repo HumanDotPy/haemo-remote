@@ -56,8 +56,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) try {
 
     const auto check = package.CheckUpdateAvailabilityAsync().get();
     if (check.ExtendedError().value < 0) return windowsError(check.ExtendedError());
-    if (check.Availability() == PackageUpdateAvailability::NoUpdates)
-        return report(L"Haemo Remote Preview is up to date.");
+    if (check.Availability() == PackageUpdateAvailability::NoUpdates) {
+        const auto version = package.Id().Version();
+        wchar_t message[128];
+        swprintf_s(message, L"Haemo Remote Preview %hu.%hu.%hu.%hu is up to date.",
+            version.Major, version.Minor, version.Build, version.Revision);
+        return report(message);
+    }
     if (!canUpdate(check.Availability()))
         return report(L"Windows could not verify update availability. Try again later.", true);
 

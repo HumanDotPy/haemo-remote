@@ -28,11 +28,11 @@ The packaged companion matches the installed identity and registered App Install
 
 ### Offline verification
 
-With the pinned native x64 build, PowerShell 7.4+, MSVC x64 build tools and Windows SDK 10.0.26100.0, run `./deploy/Test-HaemoPreview.ps1 -Application ./haemo.exe`. This packs an isolated fixture on a reserved .invalid URL, checks the extracted payload and descriptor, and signs it with a temporary, untrusted key to verify the embedded CMS signature. The fixture is deleted. CI never installs a certificate or package.
+With the pinned native x64 build, PowerShell 7.4+, MSVC x64 build tools and Windows SDK 10.0.26100.0, run `./deploy/Test-HaemoPreview.ps1 -Application ./haemo.exe`. This packs two increasing revisions on a reserved .invalid URL, checks each extracted payload and descriptor, then signs both with the same temporary, untrusted key and verifies each CMS signature. Both fixtures are deleted. CI never installs a certificate or package.
 
 ### Private trial prerequisites
 
-`deploy/Build-HaemoPreview.ps1` takes the verified native `-Application`, a stable HTTPS directory `-FeedBase` without trailing slash, a new `-OutDir` and an existing code signing certificate `-Thumbprint` in the current user's personal store with subject `CN=HumanDotPy`. The build machine must trust the signer for SignTool verification. Alpha versions map to (major + 1).minor.patch.sequence, so 0.2.0-alpha.5 becomes 1.2.0.5. Keep the same feed, signer and package identity across the trial.
+`deploy/Build-HaemoPreview.ps1` takes the verified native `-Application`, a stable HTTPS directory `-FeedBase` without trailing slash, a new `-OutDir` and an existing code signing certificate `-Thumbprint` in the current user's personal store with subject `CN=HumanDotPy`. The build machine must trust the signer for SignTool verification. The package version adds one to the major and uses ten times the alpha sequence plus a packaging revision (0–9) in the last field. With 0.2.0-alpha.5 the first package is 1.2.0.50 and rebuilding with `-Revision 1` gives 1.2.0.51. Each increment must stay within the Windows 16-bit component limit. Keep the same feed, signer and package identity across the trial.
 
 Before any rollout, use an isolated standard-user Windows VM and an approved private HTTPS endpoint. Serve the versioned MSIX and stable HaemoPreview.appinstaller with the proper MIME types. Install through the descriptor to register the feed. Verify no-update, a higher signed build, offline and canceled checks, in-use handling, rejected foreign signatures, downgrade refusal and recovery after closing and reopening the app. Check data isolation and host enrollment separately. The preview does not migrate the existing host or configure startup.
 

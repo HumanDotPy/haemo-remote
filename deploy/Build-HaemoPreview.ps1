@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Application,
     [Parameter(Mandatory)][string]$FeedBase,
     [Parameter(Mandatory)][string]$OutDir,
+    [ValidateRange(0,9)][int]$Revision = 0,
     [Parameter(Mandatory, ParameterSetName='Signed')][ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$Thumbprint,
     [Parameter(Mandatory, ParameterSetName='Offline')][switch]$OfflineTest
 )
@@ -21,7 +22,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Offline' -and (!$OfflineTest -or !([uri]$Fee
     throw 'Offline fixtures require a reserved .invalid host.'
 }
 . "$PSScriptRoot/PreviewVersion.ps1"
-$msixVersion = ConvertTo-HaemoPreviewVersion $version
+$msixVersion = ConvertTo-HaemoPreviewVersion $version -Revision $Revision
 $feed = "$FeedBase/HaemoPreview.appinstaller"
 $name = "HaemoPreview-$msixVersion.msix"
 $applicationPath = (Get-Item -LiteralPath $Application).FullName
