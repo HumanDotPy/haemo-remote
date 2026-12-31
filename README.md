@@ -2,6 +2,27 @@
 
 A standalone remote desktop project for people and agents. This repository's contract kit is a Blood SDK, CLI and synthetic MCP server. It never captures a desktop or injects input.
 
+## Windows x64 desktop preview
+
+Download **HaemoRemote-Setup-0.2.0-alpha.4-x64.exe** from [the GitHub prerelease](https://github.com/HumanDotPy/haemo-remote/releases/tag/v0.2.0-alpha.4). Check the file's SHA-256 against a trusted release receipt before opening it. This test build verifies an embedded publisher signature on the application and manifest. The outer setup executable has no Windows Authenticode signature. Follow your Windows security policy if it blocks the download or launch.
+
+Open the installer, confirm the per-user location, then choose **Haemo Remote** in Start. Setup preserves existing settings and rejects a replay, downgrade, different channel or an executable with a missing install record. Use a fresh Windows profile for evaluation if an older manual install occupies the destination. Keep the host providing your active connection running. Use **Settings → Apps → Installed apps** to remove the preview. Saved settings remain by default.
+
+To build the application from the repository root in PowerShell on Windows x64, install the exact Blood version below and the Windows native build tools.
+
+```powershell
+./scripts/Assert-Blood.ps1
+cd native
+blood pkg fetch
+blood --frozen check
+blood --frozen test
+blood --frozen build -o ../haemo.exe
+cd ..
+./haemo.exe ui
+```
+
+Building the app needs no publisher key. The [installer build](deploy/Build-HaemoInstaller.ps1) additionally requires the publisher's existing CNG key. The preview does not enable an update feed or grant remote access.
+
 ## Build the kit
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. From the repository root on Windows run
