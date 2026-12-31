@@ -273,26 +273,10 @@ pub struct RendezvousOffer {
     pub sig_hex: str
 }
 
-priv fn rdv_hex_nibble(c: u8) -> i32 {
-    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
-    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
-    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
-    -1
-}
-
 priv fn rdv_hex_decode(s: str) -> Option<Vec<u8>> {
-    let b: [u8] = s
-    if b.len() == 0 || (b.len() % 2) != 0 { return .None }
-    let out = Vec.with_capacity<u8>(b.len() / 2)
-    let i: u64 = 0
-    while i < b.len() {
-        let hi = rdv_hex_nibble(b[i])
-        let lo = rdv_hex_nibble(b[i + 1])
-        if hi < 0 || lo < 0 { return .None }
-        out.push(((hi << 4) | lo).to_u8())
-        i += 2
-    }
-    .Some(out)
+    if s.is_empty() { return .None }
+    let v = std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => return .None }
+    .Some(v)
 }
 
 pub fn rendezvous_offer_canonical(o: RendezvousOffer) -> str {
@@ -312,7 +296,7 @@ pub fn sign_rendezvous_offer(host_id: u64, move o: RendezvousOffer) -> Option<Re
     o.host_fp = identity_fp_str(host_id)
     let canon = rendezvous_offer_canonical(o)
     let sig_buf = alloc_zero_bytes(64)
-    if WinShim.identity_sign(host_id, std.bytes.of_str(canon), mut sig_buf) != 64 { return .None }
+    if WinShim.identity_sign(host_id, canon, mut sig_buf) != 64 { return .None }
     o.sig_hex = hex_encode(sig_buf)
     .Some(o)
 }
@@ -332,7 +316,7 @@ pub fn verify_rendezvous_offer(o: RendezvousOffer, expected_fp: str, now_s: u64)
     let .Some(sig_bytes) = rdv_hex_decode(o.sig_hex) else { return "bad_sig" }
     if sig_bytes.len() != 64 { return "bad_sig" }
     let canon = rendezvous_offer_canonical(o)
-    if WinShim.verify_ecdsa_pub(pub_bytes, std.bytes.of_str(canon), sig_bytes) != 1 { return "invalid_offer_sig" }
+    if WinShim.verify_ecdsa_pub(pub_bytes, canon, sig_bytes) != 1 { return "invalid_offer_sig" }
     ""
 }
 
@@ -374,7 +358,7 @@ pub fn prioritize_candidates(cands: Vec<IceCandidate>, mode: str) -> Vec<IceCand
 // ---------- Rendezvous Wire Framing & Blind Relay Server ----------
 
 priv fn rdv_send_msg(sock: u64, txt: str) -> bool needs { WinDll } {
-    let payload = std.bytes.of_str(txt)
+    let payload: [u8] = txt
     if payload.len() > 65536 { return false }
     let b = std.bytes.Bytes.with_capacity(4 + payload.len())
     b.push_u32_le(payload.len().to_u32())

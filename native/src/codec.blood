@@ -212,6 +212,13 @@ priv fn encode_tile_rle(cur: [u8], width: i32, tx: i32, ty: i32, tw: i32, th: i3
     }
 }
 
+priv fn write_u32_le(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFF).to_u8()
+    b[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    b[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
 // Encode a BGRA frame into HRM1 wire bytes (dirty-region tile delta or keyframe).
 // Passing empty `prev` or `force_keyframe = true` encodes a full keyframe.
 // Passing DXGI dirty_rects narrows diffing strictly to OS-reported dirty regions!
@@ -226,7 +233,10 @@ pub fn encode_frame_hrm1(
     let is_key = force_keyframe || prev.len() != cur.len()
     let mask = quant_mask(quality)
 
-    let tile_body = std.bytes.Bytes.with_capacity(4096)
+    // Single-buffer assembly (B1-07): reserve 32-byte header prefix, stream tiles directly into `out`,
+    // then stamp the fixed 32-byte header in place via `slice_mut(0, 32)` with zero full-body copy.
+    let out = std.bytes.Bytes.with_capacity(4128)
+    for _ in 0..32 { out.push_byte(0) }
     let dirty_tiles: u64 = 0
 
     for gy in 0..tiles_y {
@@ -239,25 +249,24 @@ pub fn encode_frame_hrm1(
                 if !tile_in_dirty_rects(dirty_rects, tx, ty, tw, th) { continue }
                 if !tile_changed(cur, prev, width, tx, ty, tw, th) { continue }
             }
-            tile_body.push_u16_le(gx.to_u16())
-            tile_body.push_u16_le(gy.to_u16())
-            encode_tile_rle(cur, width, tx, ty, tw, th, mask, mut tile_body)
+            out.push_u16_le(gx.to_u16())
+            out.push_u16_le(gy.to_u16())
+            encode_tile_rle(cur, width, tx, ty, tw, th, mask, mut out)
             dirty_tiles += 1
         }
     }
 
     let flags: u32 = if is_key { FLAG_KEYFRAME } else if dirty_tiles == 0 { FLAG_STATIC_SKIP } else { 0 }
-    let body_bytes = std.bytes.Bytes.into_vec(move tile_body)
-    let out = std.bytes.Bytes.with_capacity(32 + body_bytes.len())
-    out.push_u32_le(CODEC_MAGIC)
-    out.push_u32_le(flags)
-    out.push_u32_le(width.to_u32())
-    out.push_u32_le(height.to_u32())
-    out.push_u32_le(frame_id)
-    out.push_u32_le(quality)
-    out.push_u32_le(dirty_tiles.to_u32())
-    out.push_u32_le(body_bytes.len().to_u32())
-    out.push_bytes(body_bytes)
+    let body_len = out.len() - 32
+    let hdr = out.slice_mut(0, 32)
+    write_u32_le(mut hdr, 0, CODEC_MAGIC)
+    write_u32_le(mut hdr, 4, flags)
+    write_u32_le(mut hdr, 8, width.to_u32())
+    write_u32_le(mut hdr, 12, height.to_u32())
+    write_u32_le(mut hdr, 16, frame_id)
+    write_u32_le(mut hdr, 20, quality)
+    write_u32_le(mut hdr, 24, dirty_tiles.to_u32())
+    write_u32_le(mut hdr, 28, body_len.to_u32())
 
     let wire = std.bytes.Bytes.into_vec(move out)
     let stats = EncodedFrameStats {
@@ -365,8 +374,8 @@ pub fn decode_frame_hrm1(wire: [u8], mut dst_bgra: Vec<u8>) -> (bool, i32, i32, 
 // ---------- Pure Blood PNG Encoder (image/png for screen.capture & window.capture) ----------
 
 @overflow(wrap)
-priv fn crc32_ieee(data: [u8]) -> u32 {
-    let crc: u32 = 0xFFFFFFFF
+priv fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
+    let crc = crc_init
     for i in 0..data.len() {
         crc = crc ^ data[i].to_u32()
         for _ in 0..8 {
@@ -374,7 +383,12 @@ priv fn crc32_ieee(data: [u8]) -> u32 {
             else { crc = crc >> 1 }
         }
     }
-    crc ^ 0xFFFFFFFF
+    crc
+}
+
+@overflow(wrap)
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    crc32_update(0xFFFFFFFF, data) ^ 0xFFFFFFFF
 }
 
 @overflow(wrap)
@@ -386,14 +400,13 @@ priv fn adler32_update(mut s1: u32, mut s2: u32, data: [u8]) -> (u32, u32) {
     (s1, s2)
 }
 
+// Incremental PNG chunk CRC (B1-08): write chunk type + payload directly to `out`
+// and stream both through crc32_update with zero temporary buffer allocation.
 priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: str, data: [u8]) {
     out.push_u32_be(data.len().to_u32())
-    let crc_buf = std.bytes.Bytes.with_capacity(4 + data.len())
-    crc_buf.push_str(chunk_type)
-    crc_buf.push_bytes(data)
-    let crc_vec = std.bytes.Bytes.into_vec(move crc_buf)
-    let crc = crc32_ieee(crc_vec)
-    out.push_bytes(crc_vec)
+    out.push_str(chunk_type)
+    out.push_bytes(data)
+    let crc = crc32_update(crc32_update(0xFFFFFFFF, chunk_type), data) ^ 0xFFFFFFFF
     out.push_u32_be(crc)
 }
 

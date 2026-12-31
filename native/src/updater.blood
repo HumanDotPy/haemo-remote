@@ -199,7 +199,7 @@ pub fn update_sign_manifest(id_h: u64, publisher: str, channel: str, sequence: u
     }
     let canon = update_manifest_canonical(m)
     let sig_buf = alloc_zero_bytes(64)
-    let sig_n = WinShim.identity_sign(id_h, std.bytes.of_str(canon), mut sig_buf)
+    let sig_n = WinShim.identity_sign(id_h, canon, mut sig_buf)
     if sig_n != 64 { return .None }
     m.sig_hex = hex_encode(sig_buf)
     .Some(m)
@@ -225,7 +225,7 @@ pub fn update_verify_manifest(m: UpdateManifest, pinned_pub_fp: str, active_seq:
     if sig_bytes.len() != 64 { return "bad_sig" }
 
     let canon = update_manifest_canonical(m)
-    let ok = WinShim.verify_ecdsa_pub(pub_bytes, std.bytes.of_str(canon), sig_bytes)
+    let ok = WinShim.verify_ecdsa_pub(pub_bytes, canon, sig_bytes)
     if ok != 1 { return "invalid_signature" }
     ""
 }
@@ -397,7 +397,7 @@ pub fn update_stage_signed_package(pub_name: str, channel: str, seq: u64, ver: s
     let bin_bytes = std.sys.Fs.read(bin_path) catch {
         std.sys.IoError { .. } => return (false, "failed to read binary '$bin_path'")
     }
-    let id = WinShim.identity_create(std.bytes.of_str(pub_name), 1)
+    let id = WinShim.identity_create(pub_name, 1)
     if id == 0 { return (false, "failed to load CNG publisher identity '$pub_name'") }
     let pub_fp = identity_fp_str(id)
     let art_name = "haemo-$ver.exe"

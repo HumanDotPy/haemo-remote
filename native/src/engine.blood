@@ -284,7 +284,7 @@ pub fn engine_dispatch(mut eng: HostEngine, method: str, params_json: [u8], rece
                 return err_response_json(call.id.value, "unavailable")
             }
             let kind: i32 = match action { .Invoke => 1, .Toggle => 2, .Select => 3 }
-            let rc = WinShim.uia_act_background(hwnd, std.bytes.of_str(element.value), kind)
+            let rc = WinShim.uia_act_background(hwnd, element.value, kind)
             if rc == 0 {
                 audit_record(eng.session.audit_log_path, eng.session.peer_fp, eng.session.actor, "allow", "control.act", "ok")
                 return ok_response_json(call.id.value, "{}")

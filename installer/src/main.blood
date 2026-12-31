@@ -167,26 +167,9 @@ priv fn sha256_hex(data: [u8]) -> str needs { Win } fails { std.sys.IoError } {
     hex
 }
 
-priv fn hex_nibble(c: u8) -> i32 {
-    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
-    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
-    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
-    -1
-}
-
 priv fn hex_decode(s: str) -> Vec<u8> fails { std.sys.IoError } {
-    let b: [u8] = s
-    check(b.len() > 0 && (b.len() % 2) == 0, "invalid hex length")?
-    let out = Vec.with_capacity<u8>(b.len() / 2)
-    let i: u64 = 0
-    while i < b.len() {
-        let hi = hex_nibble(b[i])
-        let lo = hex_nibble(b[i + 1])
-        check(hi >= 0 && lo >= 0, "invalid hex byte")?
-        out.push(((hi << 4) | lo).to_u8())
-        i += 2
-    }
-    out
+    check(!s.is_empty(), "invalid hex length")?
+    std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => fail err("invalid hex byte") }
 }
 
 priv fn verify_ecdsa_p256(pub_blob: [u8], msg: [u8], sig: [u8]) needs { Win } fails { std.sys.IoError } {

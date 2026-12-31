@@ -276,14 +276,7 @@ pub shareable extern service WinShim {
 // ---------- Pure Blood BCrypt SHA-256 & CSPRNG ----------
 
 pub fn hex_encode(bytes: [u8]) -> str {
-    let digits = std.bytes.of_str("0123456789abcdef")
-    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
-    for i in 0..bytes.len() {
-        let b = bytes[i].to_u64()
-        out.push_byte(digits[(b >> 4) & 15])
-        out.push_byte(digits[b & 15])
-    }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.enc.hex_str_in(bytes, .Lower)
 }
 
 pub fn sha256_hex_win(data: [u8]) -> str needs { WinDll } {

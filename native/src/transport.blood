@@ -162,7 +162,7 @@ pub fn raw_recv_frame(sock: u64) -> WireFrame needs { WinDll } {
 // Format: "v1|min=1|max=1|caps=dxgi,hrm1,uia"
 pub fn tls_handshake_hello_client(tls: u64, min_ver: u32, max_ver: u32) -> u32 needs { WinShim } {
     let msg = "v1|min=$min_ver|max=$max_ver|caps=dxgi,hrm1,uia,cua_v1,mesh_v1"
-    if !tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, std.bytes.of_str(msg)) { return 0 }
+    if !tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, msg) { return 0 }
     let reply = tls_recv_frame(tls)
     if !reply.ok || reply.channel != CHAN_CONTROL || reply.kind != KIND_HELLO { return 0 }
     let txt = std.text.from_utf8(reply.payload) catch { std.Malformed { .. } => "" }
@@ -185,7 +185,7 @@ pub fn tls_handshake_hello_server_ex(tls: u64) -> (u32, bool) needs { WinShim } 
     let ver: u32 = if txt.contains("min=1") && txt.contains("max=1") { 1 } else { 0 }
     let wants_support = ver == 1 && txt.contains("support_invite")
     let resp = if ver == 1 { "ok|v=1|caps=dxgi,hrm1,uia,cua_v1,mesh_v1,support_invite" } else { "err|incompatible" }
-    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, std.bytes.of_str(resp))
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_HELLO, resp)
     (ver, wants_support)
 }
 

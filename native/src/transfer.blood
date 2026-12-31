@@ -182,7 +182,7 @@ pub fn client_send_file_stream(tls: u64, local_path: str) -> (bool, str, u64, st
     let fsize = sz_i64.to_u64()
     // 1. Send KIND_FILE_BEGIN and wait for host consent ACK before streaming bytes!
     let begin_s = "$fsize|$base"
-    if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_BEGIN, std.bytes.of_str(begin_s)) {
+    if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_BEGIN, begin_s) {
         let _ = WinDll.close_handle(fh)
         return (false, "send_failed", 0, "")
     }
@@ -219,7 +219,7 @@ pub fn client_send_file_stream(tls: u64, local_path: str) -> (bool, str, u64, st
     let sha = sha256_stream_finish(mut hasher)
 
     // 3. Send KIND_FILE_END with 64-hex SHA-256 and wait for verified commit ACK!
-    if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_END, std.bytes.of_str(sha)) {
+    if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_END, sha) {
         return (false, "send_end_failed", sent_total, sha)
     }
     let ack2 = tls_recv_frame(tls)

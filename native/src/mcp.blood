@@ -35,7 +35,7 @@ priv fn read_stdin_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys
 }
 
 priv fn mcp_write_line(s: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+    let _ = try std.sys.Stdio.write_out("$s\n")
 }
 
 priv fn mcp_extract_id_raw(src: [u8]) -> (bool, str) {
@@ -76,7 +76,7 @@ priv fn mcp_write_tool_result(id_raw: str, res_json: str) needs { std.sys.Stdio 
     let err_flag = if is_err { "true" } else { "false" }
     let img_b64 = ""
     let clean_text = res_json.clone()
-    let cur = std.json.Cursor.new(std.bytes.of_str(res_json))
+    let cur = std.json.Cursor.new(res_json)
     let sc_opt = cur.get_field("screenshot") catch { std.json.Bad { .. } => .None }
     if sc_opt is .Some(sc) {
         let b64_opt = sc.get_field("base64") catch { std.json.Bad { .. } => .None }
@@ -113,7 +113,7 @@ pub fn peer_pool_new(peers_path: str, client_name: str) -> RemotePeerPool {
 pub fn peer_pool_close_one(mut pool: RemotePeerPool, machine: str) needs { WinShim } {
     if pool.conns.remove(machine) is .Some(tls) {
         if tls != 0 {
-            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("mcp_close"))
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "mcp_close")
             WinShim.tls_close(tls)
         }
     }
@@ -183,7 +183,7 @@ pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, arg
     if tls == 0 {
         if pool.id_handle == 0 {
             let cname = if pool.client_name.is_empty() { "zerorequiem" } else { pool.client_name.clone() }
-            pool.id_handle = WinShim.identity_create(std.bytes.of_str(cname), 1)
+            pool.id_handle = WinShim.identity_create(cname, 1)
             if pool.id_handle == 0 {
                 return "{\"ok\":false,\"error\":\"identity_error\",\"detail\":\"failed to load local CNG identity\"}"
             }
@@ -232,7 +232,7 @@ pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, arg
             chain: [link],
             payload: args_txt.clone()
         }
-        if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(menv))) {
+        if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_REQ, std.json.encode(menv)) {
             peer_pool_close_one(mut pool, machine)
             return "{\"ok\":false,\"error\":\"disconnected\",\"detail\":\"remote connection closed during delegated send\"}"
         }
@@ -245,7 +245,7 @@ pub fn peer_pool_call_cua(mut pool: RemotePeerPool, machine: str, tool: str, arg
     }
 
     let env = "{\"method\":\"${json_escape_str(tool)}\",\"params\":$args_txt}"
-    if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str(env)) {
+    if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, env) {
         peer_pool_close_one(mut pool, machine)
         return "{\"ok\":false,\"error\":\"disconnected\",\"detail\":\"remote connection closed during send\"}"
     }
@@ -284,7 +284,7 @@ pub fn run_mcp_stdio_ex(mut eng: HostEngine, peers_path: str, client_name: str, 
     loop () {
         let .Some(line) = read_stdin_line(mut in_buf) else { break }
         if line.trim().is_empty() { continue }
-        let raw = std.bytes.of_str(line)
+        let raw: [u8] = line
         if raw.len() > MAX_CONTROL_LINE_BYTES {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Oversized request\"}}")
             continue
@@ -376,7 +376,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
         std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required for remote MCP")
         return 2
     }
-    let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
+    let id = WinShim.identity_create(client_name, 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load CNG identity '$client_name'")
         return 1
@@ -409,7 +409,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
     loop () {
         let .Some(line) = read_stdin_line(mut in_buf) else { break }
         if line.trim().is_empty() { continue }
-        let raw = std.bytes.of_str(line)
+        let raw: [u8] = line
         if raw.len() > MAX_CONTROL_LINE_BYTES {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Oversized request\"}}")
             continue
@@ -472,7 +472,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
             let args_txt = std.text.from_utf8_slice(raw[a_start..a_end]) catch { std.Malformed { .. } => "{}" }
             if is_cua_tool(tname) {
                 let env = "{\"method\":\"${json_escape_str(tname)}\",\"params\":$args_txt}"
-                if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str(env)) { break }
+                if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_REQ, env) { break }
                 let resp = tls_recv_frame(tls)
                 if !resp.ok { break }
                 let res_json = std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"closed\"}" }
@@ -488,7 +488,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
                 .Ok(_) => ()
             }
             let env = "{\"method\":\"${json_escape_str(tname)}\",\"params\":$args_txt}"
-            if !tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(env)) { break }
+            if !tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, env) { break }
             let resp = tls_recv_frame(tls)
             if !resp.ok { break }
             let res_json = std.text.from_utf8(resp.payload) catch { std.Malformed { .. } => "{\"error\":\"closed\"}" }
@@ -497,7 +497,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
         }
     }
-    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("mcp_eof"))
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "mcp_eof")
     WinShim.tls_close(tls)
     WinShim.identity_destroy(id)
     0

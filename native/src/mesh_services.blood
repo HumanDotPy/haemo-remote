@@ -137,7 +137,7 @@ priv fn handle_mesh_fs(policy: OwnerPolicy, req: MeshRequest, payload_json: str,
         return mesh_err_json(req.request_id, "reparse_escape_blocked", "path traverses symlink/junction outside approved root", gen)
     }
     let win_path = canon_path.replace("/", "\\")
-    let cur = std.json.Cursor.new(std.bytes.of_str(payload_json))
+    let cur = std.json.Cursor.new(payload_json)
 
     if req.action == "stat" {
         let ex = std.sys.Fs.exists(win_path) catch { std.sys.IoError { .. } => false }
@@ -329,7 +329,7 @@ priv fn try_winblood_zrq_gov() -> str needs { std.sys.Process } {
 
 priv fn handle_mesh_resource(mut rt: MeshRuntime, socket: u64, req: MeshRequest, payload_json: str, now_s: u64, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process, WinDll } {
     prune_expired_leases(mut rt, now_s)
-    let cur = std.json.Cursor.new(std.bytes.of_str(payload_json))
+    let cur = std.json.Cursor.new(payload_json)
     let (cores, cpu_free, ram_tot, ram_avail, disk_free) = sample_win32_capacity("C:\\")
     let (res_cpu, res_ram, res_disk) = sum_reserved(rt)
     let eff_cpu = if cpu_free > res_cpu { cpu_free - res_cpu } else { 0 }
@@ -412,7 +412,7 @@ priv fn handle_mesh_resource(mut rt: MeshRuntime, socket: u64, req: MeshRequest,
 
 priv fn handle_mesh_compute(policy: OwnerPolicy, req: MeshRequest, payload_json: str, gen: u64, depth: u32) -> str needs { std.sys.Fs, std.sys.Process, WinDll } {
     let t0 = std.perf.now_ns()
-    let cur = std.json.Cursor.new(std.bytes.of_str(payload_json))
+    let cur = std.json.Cursor.new(payload_json)
     let profile = p_str(cur, "profile", "workspace-hash")
 
     // Pure-Blood non-destructive stats/hash compute profile (works on any confined workspace or profile resource!)
@@ -509,7 +509,7 @@ priv fn probe_local_harness(harness: str) -> (bool, str) needs { std.sys.Process
 
 priv fn handle_mesh_agent(mut rt: MeshRuntime, req: MeshRequest, payload_json: str, gen: u64, depth: u32) -> str needs { std.sys.Process, WinDll } {
     let t0 = std.perf.now_ns()
-    let cur = std.json.Cursor.new(std.bytes.of_str(payload_json))
+    let cur = std.json.Cursor.new(payload_json)
 
     if req.action == "observe" {
         let (ok, ver) = probe_local_harness(req.resource)
@@ -546,13 +546,13 @@ priv fn handle_mesh_agent(mut rt: MeshRuntime, req: MeshRequest, payload_json: s
         let jid = "job-${rt.machine_id}-${rt.job_seq}"
         let (ok, info) = probe_local_harness(req.resource)
         let out_txt = if req.resource == "harness:native" {
-            let d = sha256_hex_win(std.bytes.of_str(prompt))
+            let d = sha256_hex_win(prompt)
             "MESH_NATIVE_OK len=${prompt.len()} sha256=$d"
         } else {
             if ok { "HARNESS_READY $info (read-only probe; interactive model execution requires explicit Veins preview/dispatch)" }
             else { "HARNESS_UNAVAILABLE $info" }
         }
-        let dig = sha256_hex_win(std.bytes.of_str(out_txt))
+        let dig = sha256_hex_win(out_txt)
         let elap = (std.perf.now_ns() - t0) / 1000000
         let rec = AgentJobRecord {
             job_id: jid.clone(), harness: req.resource.clone(), actor: req.presenter_actor.clone(),
@@ -600,7 +600,7 @@ priv fn handle_mesh_cua(mut eng: HostEngine, req: MeshRequest, payload_json: str
         raw_p
     }
     let tool = "cua.${req.action}"
-    let cua_res = cua_dispatch(mut eng, tool, std.bytes.of_str(call_p))
+    let cua_res = cua_dispatch(mut eng, tool, call_p)
     engine_revoke_window(mut eng, wid)
     eng.session.scopes = prev_scopes
 

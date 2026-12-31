@@ -496,7 +496,7 @@ pub fn sign_delegated_link(issuer_id_h: u64, link: DelegatedLink) -> Option<Dele
     out.issuer_pub_hex = hex_encode(pub_buf[0..65])
     let canon = delegated_link_canonical_payload(out)
     let sig_buf = alloc_zero_bytes(64)
-    let sn = WinShim.identity_sign(issuer_id_h, std.bytes.of_str(canon), mut sig_buf)
+    let sn = WinShim.identity_sign(issuer_id_h, canon, mut sig_buf)
     if sn != 64 { return .None }
     out.sig_hex = hex_encode(sig_buf)
     .Some(out)
@@ -631,7 +631,7 @@ priv fn authorize_mesh_request(policy: OwnerPolicy, req: MeshRequest, now_s: u64
             }
             if sig_b.len() != 64 { return deny_decision(.BadSignature, "expected 64-byte ECDSA signature", policy.policy_generation) }
             let canon = delegated_link_canonical_payload(link)
-            if WinShim.verify_ecdsa_pub(pub_b, std.bytes.of_str(canon), sig_b) != 1 {
+            if WinShim.verify_ecdsa_pub(pub_b, canon, sig_b) != 1 {
                 return deny_decision(.InvalidSignature, "ECDSA-P256 delegation signature failed verification", policy.policy_generation)
             }
         }
