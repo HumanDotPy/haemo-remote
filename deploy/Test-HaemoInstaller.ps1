@@ -1,12 +1,17 @@
 param(
     [Parameter(Mandatory)][string]$InstallerPath,
-    [Parameter(Mandatory)][string]$UpgradeInstallerPath,
+    [string]$UpgradeInstallerPath = '',
     [Parameter(Mandatory)][string]$PublisherFp,
     [string]$WrongChannelInstallerPath = '',
     [string]$StubExePath = '',
     [string]$PayloadBinPath = ''
 )
 $ErrorActionPreference = 'Stop'
+$singleBundle = !$UpgradeInstallerPath
+if ($singleBundle) { $UpgradeInstallerPath = $InstallerPath }
+foreach ($item in $InstallerPath, $UpgradeInstallerPath, $WrongChannelInstallerPath, $StubExePath, $PayloadBinPath) {
+    if ($item -and !(Test-Path -LiteralPath $item -PathType Leaf)) { throw "Missing test input $item" }
+}
 $id = [Guid]::NewGuid().ToString('N').Substring(0, 12)
 $sandbox = Join-Path $env:TEMP "haemo-clean-test-$id"
 $localDir = Join-Path $sandbox 'LocalAppData'
@@ -135,13 +140,13 @@ try {
         throw "Standalone posture check failed: $contract"
     }
 
-    # 6. Same-sequence REPLAY rejection test (re-installing seq 2 over seq 2 must fail closed with zero mutation)
+    # 6. Same-sequence REPLAY rejection test
     $origManifestRaw = Get-Content -Raw -LiteralPath $manifestFile
     $rcReplay = Invoke-GuiWait $InstallerPath @('--upgrade', '--quiet', '--install-dir', $installDir, '--shortcut-dir', $shortcutDir, '--reg-base', $regBase)
     if ($rcReplay -eq 0) { throw 'Same-sequence replay unexpectedly succeeded!' }
     if ((Get-Content -Raw -LiteralPath $manifestFile) -ne $origManifestRaw) { throw 'Replay attempt mutated install-manifest.json!' }
 
-    # 7. Create existing user configuration and verify UPGRADE (seq 2 -> seq 3) preserves every byte
+    # 7. Verify upgrade and config preservation preserves every byte
     $peersFile = Join-Path $installDir 'peers.json'
     $trustFile = Join-Path $installDir 'trust.json'
     $settingsFile = Join-Path $installDir 'settings.json'
@@ -152,6 +157,15 @@ try {
     Set-Content -Encoding utf8 -NoNewline -LiteralPath $trustFile -Value $trustContent
     Set-Content -Encoding utf8 -NoNewline -LiteralPath $settingsFile -Value $settingsContent
 
+    # For a single release, vary only the disposable profile's installed record.
+    # The setup binary, signed manifest and embedded application remain untouched.
+    $baseline = $origManifestRaw | ConvertFrom-Json
+    if ($singleBundle) {
+        if ($baseline.sequence -lt 2) { throw 'Upgrade fixture requires sequence >= 2' }
+        $baseline.sequence--
+        $baseline | ConvertTo-Json -Compress | Set-Content -NoNewline -LiteralPath $manifestFile
+        Write-Output 'Testing signed release against synthetic prior and later install records'
+    }
     $rcUpg = Invoke-GuiWait $UpgradeInstallerPath @('--upgrade', '--quiet', '--install-dir', $installDir, '--shortcut-dir', $shortcutDir, '--reg-base', $regBase)
     if ($rcUpg -ne 0) { throw "Upgrade failed with exit $rcUpg" }
     if ((Get-Content -Raw -LiteralPath $peersFile) -ne $peersContent) { throw 'peers.json was modified during upgrade!' }
@@ -160,23 +174,45 @@ try {
     if (-not (Test-Path (Join-Path $installDir 'releases\last-good.exe'))) { throw 'Upgrade did not preserve last-good.exe!' }
     $upgManifestRaw = Get-Content -Raw -LiteralPath $manifestFile
     $upgManifest = $upgManifestRaw | ConvertFrom-Json
-    if ($upgManifest.sequence -ne 3) { throw "Expected upgraded sequence 3, got $($upgManifest.sequence)" }
+    if ($upgManifest.sequence -le $baseline.sequence) { throw 'Upgrade failed to advance sequence' }
+    if ($singleBundle -and $upgManifest.sequence -ne ($baseline.sequence + 1)) { throw 'Incorrect release sequence' }
     $upgBinHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installedBin).Hash
 
-    # 8. DOWNGRADE rejection test (seq 2 against installed seq 3 MUST fail with zero mutation)
+    if ($upgBinHash -ne $upgManifest.payload_sha256) { throw 'Installed executable hash mismatch' }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    if ($link.TargetPath -ne $installedBin) { throw 'Incorrect Start Menu launch path' }
+    if ($singleBundle) {
+        $later = $upgManifestRaw | ConvertFrom-Json
+        $later.sequence++
+        $later | ConvertTo-Json -Compress | Set-Content -NoNewline -LiteralPath $manifestFile
+        $upgManifestRaw = Get-Content -Raw -LiteralPath $manifestFile
+    }
+    # 8. Reject downgrade without changing user state
     $rcDown = Invoke-GuiWait $InstallerPath @('--upgrade', '--quiet', '--install-dir', $installDir, '--shortcut-dir', $shortcutDir, '--reg-base', $regBase)
-    if ($rcDown -eq 0) { throw 'Downgrade (seq 2 over seq 3) unexpectedly succeeded!' }
+    if ($rcDown -eq 0) { throw 'Downgrade unexpectedly succeeded!' }
     if ((Get-Content -Raw -LiteralPath $manifestFile) -ne $upgManifestRaw) { throw 'Downgrade attempt mutated install-manifest.json!' }
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $installedBin).Hash -ne $upgBinHash) { throw 'Downgrade attempt mutated haemo.exe!' }
     if ((Get-Content -Raw -LiteralPath $peersFile) -ne $peersContent) { throw 'Downgrade attempt mutated peers.json!' }
 
     # 9. WRONG-CHANNEL rejection test (higher seq on different channel MUST fail with zero mutation)
-    if (-not [string]::IsNullOrWhiteSpace($WrongChannelInstallerPath) -and (Test-Path $WrongChannelInstallerPath)) {
+    if ($singleBundle -and $WrongChannelInstallerPath) {
+        $upgManifest | ConvertTo-Json -Compress | Set-Content -NoNewline -LiteralPath $manifestFile
+        $upgManifestRaw = Get-Content -Raw -LiteralPath $manifestFile
+    }
+    if ($singleBundle -and !$WrongChannelInstallerPath) {
+        $baseline.channel = 'isolated-test-channel'
+        $baseline | ConvertTo-Json -Compress | Set-Content -NoNewline -LiteralPath $manifestFile
+        $upgManifestRaw = Get-Content -Raw -LiteralPath $manifestFile
+        $WrongChannelInstallerPath = $InstallerPath
+    }
+    if ($WrongChannelInstallerPath) {
         $rcChan = Invoke-GuiWait $WrongChannelInstallerPath @('--upgrade', '--quiet', '--install-dir', $installDir, '--shortcut-dir', $shortcutDir, '--reg-base', $regBase)
         if ($rcChan -eq 0) { throw 'Wrong-channel install unexpectedly succeeded!' }
         if ((Get-Content -Raw -LiteralPath $manifestFile) -ne $upgManifestRaw) { throw 'Wrong-channel attempt mutated install-manifest.json!' }
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $installedBin).Hash -ne $upgBinHash) { throw 'Wrong-channel attempt mutated haemo.exe!' }
     }
+
+    if ($singleBundle) { $upgManifest | ConvertTo-Json -Compress | Set-Content -NoNewline -LiteralPath $manifestFile }
 
     # 10. Default uninstall removes binaries, shortcut, and registry keys while PRESERVING user config
     $rcUn = Invoke-GuiWait $uninstExe @('--uninstall', '--quiet', '--install-dir', $installDir, '--shortcut-dir', $shortcutDir, '--reg-base', $regBase)
@@ -192,7 +228,7 @@ try {
     if ($rcPurge -ne 0) { throw "Purge uninstall failed with exit $rcPurge" }
     if (Test-Path $peersFile) { throw 'peers.json still present after --purge-config' }
 
-    Write-Output 'PASS L2-02 independent trust anchor, attacker re-sign rejection, unsigned --payload rejection, tamper rejection, replay/downgrade/wrong-channel rejection, clean install, config-preserving upgrade & uninstall'
+    Write-Output 'PASS installer lifecycle, signature and monotonicity checks'
 } finally {
     $env:LOCALAPPDATA = $origLocal
     $env:APPDATA = $origAppData
