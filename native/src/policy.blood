@@ -194,10 +194,10 @@ pub fn session_revoke(mut st: SessionState, reason: str) needs { std.sys.Fs } {
 }
 
 // Check TTL (monotonic) and per-session request-ID deduplication
-pub fn session_check_and_record_call(mut st: SessionState, call: ValidatedCall, received_ns: u64, now_ns: u64) -> str {
+priv fn session_check_and_record_call(mut st: SessionState, call: ValidatedCall, received_ns: u64, now_ns: u64) -> str {
     if st.revoked { return "denied" }
     if !st.scopes.contains(call.scope) { return "denied" }
-    if st.cancelled_ids.contains(call.id) { return "cancelled" }
+    if st.cancelled_ids.contains(call.id.value) { return "cancelled" }
 
     // Monotonic TTL enforcement: elapsed >= ttlMs -> expired
     let elapsed_ms = if now_ns >= received_ns { (now_ns - received_ns) / 1000000 } else { 0 }
@@ -208,7 +208,7 @@ pub fn session_check_and_record_call(mut st: SessionState, call: ValidatedCall, 
         st.active = false
         return "closed"
     }
-    if !st.seen_ids.insert(call.id.clone()) {
+    if !st.seen_ids.insert(call.id.value.clone()) {
         return "duplicate"
     }
     ""
@@ -273,9 +273,9 @@ pub fn audit_record(log_path: str, peer_fp: str, actor: str, decision: str, acti
     let fp_short = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
     let ts = std.perf.now_ns()
     let line = "{\"ts_ns\":$ts,\"peer\":\"${json_escape_str(fp_short)}\",\"actor\":\"${json_escape_str(actor)}\",\"decision\":\"${json_escape_str(decision)}\",\"action\":\"${json_escape_str(action_class)}\",\"outcome\":\"${json_escape_str(outcome)}\"}\n"
-    let ex = std.sys.Fs.exists(log_path) catch { std.sys.IoError { .. } => false }
+    let ex = std.sys.Fs.exists(log_path) ?? return
     let existing = if ex {
-        std.sys.Fs.read_text(log_path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        std.sys.Fs.read_text(log_path) ?? return
     } else { "" }
     // Retention bound: keep at most ~128 KiB
     let next = if existing.len() > 131072 { line } else { "$existing$line" }

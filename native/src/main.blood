@@ -21,7 +21,7 @@ priv fn find_window_by_title_substr(substr: str) -> (u64, str) needs { WinShim }
     let buf = alloc_zero_bytes(16384)
     let n = WinShim.enum_windows_raw(mut buf)
     if n <= 0 { return (0, "") }
-    let txt = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => "" }
+    let txt = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
     let lines = txt.lines()
     for i in 0..lines.len() {
         let parts = lines[i].split("|")
@@ -199,12 +199,13 @@ priv fn handle_one_host_connection(
             }
         }
     }
+    let pshort = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
     let short_fp = if peer_fp.len() > 12 { peer_fp[0..12].clone() } else { peer_fp.clone() }
     let banner: u64 = if !is_enrolled && !mesh_mode_on {
         WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
     } else { 0 }
-    eng.banner_handle = banner
-    eng.require_banner = banner != 0
+    if banner != 0 { WinShim.banner_watch(banner, cs) }
+    eng.banner = if is_enrolled || mesh_mode_on { BannerPolicy.MeshOnly } else { BannerPolicy.Attended { handle: banner } }
     eng.yield_local_ms = 250
     let win_poll_out: Vec<u64> = [0]
 
@@ -232,10 +233,7 @@ priv fn handle_one_host_connection(
     let mesh_synth_h: u64 = 0
 
     loop () {
-        if eng.require_banner && WinShim.banner_is_revoked(banner) != 0 {
-            file_recv_abort(mut file_rx)
-            let _ = flush_all_inputs(mut eng.input)
-            session_revoke(mut eng.session, "host_stop_button")
+        if !require_visibility(mut eng, true) {
             let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
             break
         }
@@ -250,6 +248,11 @@ priv fn handle_one_host_connection(
             }
         }
         let f = tls_recv_frame(tls)
+        // A STOP while blocked can wake recv with EOF. Revoke and audit first.
+        if !require_visibility(mut eng, true) {
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
+            break
+        }
         if !f.ok { break }
         if f.channel == CHAN_CONTROL && f.kind == KIND_REVOKE {
             file_recv_abort(mut file_rx)
@@ -257,10 +260,15 @@ priv fn handle_one_host_connection(
             session_revoke(mut eng.session, "peer_closed")
             break
         }
-        if f.channel != CHAN_MESH && banner == 0 {
+        if f.channel != CHAN_MESH && eng.banner is .MeshOnly {
             banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
-            eng.banner_handle = banner
-            eng.require_banner = banner != 0
+            if banner != 0 { WinShim.banner_watch(banner, cs) }
+            eng.banner = .Attended { handle: banner }
+        }
+        // Receive may have blocked while the user pressed STOP.
+        if !require_visibility(mut eng, f.channel == CHAN_MESH) {
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
+            break
         }
         if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
             let resp = engine_dispatch_envelope(mut eng, f.payload)
@@ -276,7 +284,6 @@ priv fn handle_one_host_connection(
                 let cmethod = extract_json_str_field(req_txt, "method")
                 let out_s = if resp.contains("\"ok\":true") { "ok" } else { "denied" }
                 let ts_u = win_now_unix_s()
-                let pshort = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }
                 let audit_ln = "{\"ts\":$ts_u,\"machine\":\"${json_escape_str(device_name)}\",\"mode\":\"owner_agent_mesh\",\"gen\":$mgen,\"peer\":\"$pshort\",\"service\":\"cua\",\"resource\":\"window:Haemo Synthetic Target\",\"action\":\"${json_escape_str(cmethod)}\",\"outcome\":\"$out_s\"}"
                 mesh_audit_append(eff_mesh_aud, audit_ln)
             }
@@ -325,7 +332,7 @@ priv fn handle_one_host_connection(
                     if !tls_send_frame(tls, CHAN_AUDIO, KIND_AUDIO_FRAME, []) { break }
                 }
             } else if f.channel == CHAN_TRANSFER && f.kind == KIND_ARTIFACT_GET {
-                let art_id = std.text.from_utf8(f.payload) catch { std.Malformed { .. } => "" }
+                let art_id = std.text.from_utf8(f.payload) ?? ""
                 let fetched = session_fetch_artifact(eng.session, art_id, std.perf.now_ns())
                 if fetched is .Some((sha, bytes)) {
                     let pkg = std.bytes.Bytes.with_capacity(64 + bytes.len())
@@ -345,8 +352,8 @@ priv fn handle_one_host_connection(
                         if bi > 200 { break }
                     }
                     if nl > 65 {
-                        let exp_sha = std.text.from_utf8_slice(f.payload[0..64]) catch { std.Malformed { .. } => "" }
-                        let fname = std.text.from_utf8_slice(f.payload[65..nl.to_u64()]) catch { std.Malformed { .. } => "" }
+                        let exp_sha = std.text.from_utf8_slice(f.payload[0..64]) ?? ""
+                        let fname = std.text.from_utf8_slice(f.payload[65..nl.to_u64()]) ?? ""
                         let body = f.payload[(nl.to_u64() + 1)..f.payload.len()]
                         if is_safe_transfer_name(fname) && sha256_hex_win(body) == exp_sha {
                             if prompt_transfer_consent(peer_fp, "File", "receive", fname, body.len()) {
@@ -369,12 +376,11 @@ priv fn handle_one_host_connection(
                 // Consented inbound clipboard write: payload = "<64-hex-sha256><utf8 text>" (<= 64 KiB)
                 let status = "denied"
                 if session_has_scope(eng.session, "clipboard") && f.payload.len() > 64 && f.payload.len() <= 65600 {
-                    let exp_sha = std.text.from_utf8_slice(f.payload[0..64]) catch { std.Malformed { .. } => "" }
+                    let exp_sha = std.text.from_utf8_slice(f.payload[0..64]) ?? ""
                     let body = f.payload[64..f.payload.len()]
                     if sha256_hex_win(body) == exp_sha {
                         if prompt_transfer_consent(peer_fp, "Clipboard Text", "receive", "clipboard", body.len()) {
-                            let txt = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => "" }
-                            if clipboard_write_text(txt) {
+                            if (try std.text.from_utf8_slice(body)) is .Ok(txt) && clipboard_write_text(txt) {
                                 audit_record(audit_path, peer_fp, "peer", "allow_clipboard", "clipboard.receive", "ok")
                                 status = "ok"
                             } else { status = "unavailable" }
@@ -711,7 +717,7 @@ priv fn extract_json_str_field(json_s: str, key: str) -> str {
     let cur = std.json.Cursor.new(std.bytes.of_str(json_s))
     let f = cur.get_field(key) catch { std.json.Bad { .. } => return "" }
     let .Some(v) = f else { return "" }
-    v.as_str() catch { std.json.Bad { .. } => "" }
+    v.as_str() ?? ""
 }
 
 pub fn extract_result_session(resp: str) -> str {
@@ -720,7 +726,7 @@ pub fn extract_result_session(resp: str) -> str {
     let .Some(rv) = r else { return "" }
     let sf = rv.get_field("session") catch { std.json.Bad { .. } => return "" }
     let .Some(sv) = sf else { return "" }
-    sv.as_str() catch { std.json.Bad { .. } => "" }
+    sv.as_str() ?? ""
 }
 
 pub fn extract_result_monitors(resp: str) -> (i64, Vec<str>) {
@@ -736,7 +742,7 @@ pub fn extract_result_monitors(resp: str) -> (i64, Vec<str>) {
         loop () {
             let el = cur_arr.next_elem() catch { std.json.Bad { .. } => break }
             let .Some(ec) = el else { break }
-            let s = ec.as_str() catch { std.json.Bad { .. } => "" }
+            let s = ec.as_str() ?? ""
             if !s.is_empty() { list.push(s) }
         }
     }
@@ -787,7 +793,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
     let req_open = "{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"
     let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req_open))
     let r1 = tls_recv_frame(tls)
-    let r1_s = std.text.from_utf8(r1.payload) catch { std.Malformed { .. } => "" }
+    let r1_s = std.text.from_utf8(r1.payload) ?? ""
     print_out("session.open -> $r1_s\n")
     let sid = extract_result_session(r1_s)
     if sid.is_empty() {
@@ -801,7 +807,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
         let req = "{\"method\":\"${json_escape_str(cmd_method)}\",\"params\":{\"version\":\"1\",\"id\":\"c2\",\"ttlMs\":15000,\"session\":\"${json_escape_str(sid)}\",\"args\":$cmd_args}}"
         let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req))
         let rr = tls_recv_frame(tls)
-        let rr_s = std.text.from_utf8(rr.payload) catch { std.Malformed { .. } => "" }
+        let rr_s = std.text.from_utf8(rr.payload) ?? ""
         print_out("$cmd_method -> $rr_s\n")
 
         if !save_capture.is_empty() {
@@ -810,12 +816,12 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
             if r_opt is .Some(rv) {
                 let a_opt = rv.get_field("artifact") catch { std.json.Bad { .. } => .None }
                 if a_opt is .Some(av) {
-                    let art_id = av.as_str() catch { std.json.Bad { .. } => "" }
+                    let art_id = av.as_str() ?? ""
                     if !art_id.is_empty() {
                         let _ = tls_send_frame(tls, CHAN_TRANSFER, KIND_ARTIFACT_GET, std.bytes.of_str(art_id))
                         let af = tls_recv_frame(tls)
                         if af.ok && af.channel == CHAN_TRANSFER && af.kind == KIND_ARTIFACT_DATA && af.payload.len() > 64 {
-                            let expected_sha = std.text.from_utf8_slice(af.payload[0..64]) catch { std.Malformed { .. } => "" }
+                            let expected_sha = std.text.from_utf8_slice(af.payload[0..64]) ?? ""
                             let raw_bytes = af.payload[64..af.payload.len()]
                             let actual_sha = sha256_hex_win(raw_bytes)
                             if actual_sha == expected_sha && actual_sha.len() == 64 {
@@ -849,10 +855,10 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
         let _ = tls_send_frame(tls, CHAN_TRANSFER, KIND_CLIP_GET, [])
         let cr = tls_recv_frame(tls)
         if cr.ok && cr.payload.len() > 64 {
-            let esha = std.text.from_utf8_slice(cr.payload[0..64]) catch { std.Malformed { .. } => "" }
+            let esha = std.text.from_utf8_slice(cr.payload[0..64]) ?? ""
             let body = cr.payload[64..cr.payload.len()]
             if sha256_hex_win(body) == esha {
-                let txt = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => "" }
+                let txt = std.text.from_utf8_slice(body) ?? ""
                 print_out("clipboard.get (verified ${body.len()} B) -> $txt\n")
             } else {
                 std.sys.Stdio.eprintln("error: clipboard SHA-256 verification failed")
@@ -899,7 +905,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                 let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"m_$req_seq\",\"ttlMs\":10000,\"session\":\"${json_escape_str(cur_sid)}\",\"args\":{}}}"))
                 req_seq += 1
                 let rm = tls_recv_frame(cur_tls)
-                let rm_s = std.text.from_utf8(rm.payload) catch { std.Malformed { .. } => "" }
+                let rm_s = std.text.from_utf8(rm.payload) ?? ""
                 let (rev, mons) = extract_result_monitors(rm_s)
                 let mon_idx: u64 = 0
                 let mon_id = mons[mon_idx].clone()
@@ -950,10 +956,10 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                             let _ = tls_send_frame(cur_tls, CHAN_TRANSFER, KIND_CLIP_GET, [])
                             let cr = tls_recv_frame(cur_tls)
                             if cr.ok && cr.payload.len() > 64 {
-                                let esha = std.text.from_utf8_slice(cr.payload[0..64]) catch { std.Malformed { .. } => "" }
+                                let esha = std.text.from_utf8_slice(cr.payload[0..64]) ?? ""
                                 let body = cr.payload[64..cr.payload.len()]
                                 if sha256_hex_win(body) == esha {
-                                    let txt = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => "" }
+                                    let txt = std.text.from_utf8_slice(body) ?? ""
                                     let _ = clipboard_write_text(txt)
                                 }
                             }
@@ -961,7 +967,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                             let pbuf = alloc_zero_bytes(1024)
                             let pn = WinShim.ui_pick_file_open(mut pbuf)
                             if pn > 0 {
-                                let fp_sel = std.text.from_utf8_slice(pbuf[0..pn.to_u64()]) catch { std.Malformed { .. } => "" }
+                                let fp_sel = std.text.from_utf8_slice(pbuf[0..pn.to_u64()]) ?? ""
                                 if !fp_sel.is_empty() {
                                     WinShim.viewer_set_title(vw, std.bytes.of_str("Haemo Remote — Sending file ${path_basename_safe(fp_sel)}..."))
                                     let (fok, fst, fbytes, _) = client_send_file_stream(cur_tls, fp_sel)
@@ -1071,7 +1077,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                     }
                     req_seq += 1
                     let _ = tls_send_frame(ntls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"rc_$req_seq\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"))
-                    let rro = std.text.from_utf8(tls_recv_frame(ntls).payload) catch { std.Malformed { .. } => "" }
+                    let rro = std.text.from_utf8(tls_recv_frame(ntls).payload) ?? ""
                     let nsid = extract_result_session(rro)
                     if nsid.is_empty() { WinShim.tls_close(ntls); continue }
                     cur_tls = ntls
@@ -1103,15 +1109,15 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
 
     // Test 1: Closed v1 schema validation & duplicate-key rejection
     let t1_ok = true
-    let ok_open = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
+    let ok_open = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
     if ok_open.is_err() { t1_ok = false }
-    let bad_extra = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}"))
+    let bad_extra = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}"))
     if bad_extra.is_ok() { t1_ok = false }
-    let bad_dup = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"id\":\"a2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
+    let bad_dup = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"id\":\"a2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))
     if bad_dup.is_ok() { t1_ok = false }
-    let bad_fg = validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"b1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
+    let bad_fg = try validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"b1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
     if bad_fg.is_ok() { t1_ok = false }
-    let bad_ttl = validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":30001,\"args\":{\"device\":\"demo\"}}"))
+    let bad_ttl = try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"a1\",\"ttlMs\":30001,\"args\":{\"device\":\"demo\"}}"))
     if bad_ttl.is_ok() { t1_ok = false }
     if t1_ok { passed += 1; print_out("[PASS] 1. v1 closed schema, duplicate-key, TTL & foreground-fallback rejection\n") }
     else { failed += 1; print_out("[FAIL] 1. v1 schema validation\n") }
@@ -1175,22 +1181,22 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                     if ver == 1 {
                         // 1. session.open
                         let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"r1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}}"))
-                        r_open_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) catch { std.Malformed { .. } => "" }
+                        r_open_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) ?? ""
                         // 2. duplicate ID replay must fail with "duplicate"
                         let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"r1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}}"))
-                        r_dup_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) catch { std.Malformed { .. } => "" }
+                        r_dup_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) ?? ""
                         // 3. monitor.list (live Windows monitors!)
                         let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"r2\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{}}}"))
-                        r_mon_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) catch { std.Malformed { .. } => "" }
+                        r_mon_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) ?? ""
                         // 4. key.send: hold Win (0x5B) then attempt L (0x26) -> wait, test Win+L in separate check; test path traversal in file.offer
                         let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"file.offer\",\"params\":{\"version\":\"1\",\"id\":\"r3\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"artifact\":\"safe_doc\",\"direction\":\"send\"}}}"))
-                        r_path_blocked = std.text.from_utf8(tls_recv_frame(tls_c).payload) catch { std.Malformed { .. } => "" }
+                        r_path_blocked = std.text.from_utf8(tls_recv_frame(tls_c).payload) ?? ""
                         // 5. send invalid out-of-range pointer -> rejected
                         let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"pointer.send\",\"params\":{\"version\":\"1\",\"id\":\"r4\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"monitor\":\"mon_0\",\"revision\":0,\"x\":999999,\"y\":0,\"button\":\"move\"}}}"))
-                        r_key_blocked = std.text.from_utf8(tls_recv_frame(tls_c).payload) catch { std.Malformed { .. } => "" }
+                        r_key_blocked = std.text.from_utf8(tls_recv_frame(tls_c).payload) ?? ""
                         // 6. post-revocation request -> must return "denied"
                         let _ = tls_send_frame(tls_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"monitor.list\",\"params\":{\"version\":\"1\",\"id\":\"r5\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{}}}"))
-                        r_rev_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) catch { std.Malformed { .. } => "" }
+                        r_rev_s = std.text.from_utf8(tls_recv_frame(tls_c).payload) ?? ""
                     }
                     WinShim.tls_close(tls_c)
                 } else { tcp_close(cl) }
@@ -1432,7 +1438,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 let fr = tls_recv_frame(tb)
                                 if !fr.ok { break }
                                 if fr.channel == CHAN_TRANSFER && fr.kind == KIND_ARTIFACT_GET {
-                                    let aid = std.text.from_utf8(fr.payload) catch { std.Malformed { .. } => "" }
+                                    let aid = std.text.from_utf8(fr.payload) ?? ""
                                     let fetched = session_fetch_artifact(eng_b.session, aid, std.perf.now_ns())
                                     if fetched is .Some((sha, bytes)) {
                                         let pkg = std.bytes.Bytes.with_capacity(64 + bytes.len())
@@ -1464,11 +1470,11 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                 let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"vo0\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}}"))
                 let _ = tls_recv_frame(ta_c)
                 let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"window.capture\",\"params\":{\"version\":\"1\",\"id\":\"vo1\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
-                let d1 = std.text.from_utf8(tls_recv_frame(ta_c).payload) catch { std.Malformed { .. } => "" }
+                let d1 = std.text.from_utf8(tls_recv_frame(ta_c).payload) ?? ""
                 let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"tree.read\",\"params\":{\"version\":\"1\",\"id\":\"vo2\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
-                let d2 = std.text.from_utf8(tls_recv_frame(ta_c).payload) catch { std.Malformed { .. } => "" }
+                let d2 = std.text.from_utf8(tls_recv_frame(ta_c).payload) ?? ""
                 let _ = tls_send_frame(ta_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"vo3\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
-                let d3 = std.text.from_utf8(tls_recv_frame(ta_c).payload) catch { std.Malformed { .. } => "" }
+                let d3 = std.text.from_utf8(tls_recv_frame(ta_c).payload) ?? ""
                 vo_denied = d1.contains("\"error\":\"denied\"") && d2.contains("\"error\":\"denied\"") && d3.contains("\"error\":\"denied\"")
             }
             if ta_c != 0 { WinShim.tls_close(ta_c) }
@@ -1482,36 +1488,36 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                 let _ = tls_recv_frame(tb_c)
                 // step 1: window.capture
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"window.capture\",\"params\":{\"version\":\"1\",\"id\":\"u1\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
-                let wc_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let wc_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 // step 2: download PNG artifact over CHAN_TRANSFER & verify SHA-256 + PNG magic
                 let _ = tls_send_frame(tb_c, CHAN_TRANSFER, KIND_ARTIFACT_GET, std.bytes.of_str("wcap_1_1"))
                 let af = tls_recv_frame(tb_c)
                 if wc_s.contains("\"mime\":\"image/png\"") && af.ok && af.payload.len() > 72 {
-                    let esha = std.text.from_utf8_slice(af.payload[0..64]) catch { std.Malformed { .. } => "" }
+                    let esha = std.text.from_utf8_slice(af.payload[0..64]) ?? ""
                     let png_raw = af.payload[64..af.payload.len()]
                     art_verified = sha256_hex_win(png_raw) == esha && png_raw[0] == 137 && png_raw[1] == 80 && png_raw[2] == 78 && png_raw[3] == 71
                 }
                 // step 3: tree.read (redacted password)
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"tree.read\",\"params\":{\"version\":\"1\",\"id\":\"u2\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
-                let tr_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let tr_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 tree_redacted = tr_s.contains("Submit") && tr_s.contains("[REDACTED]") && !tr_s.contains("TopSecretPassword123!")
                 // step 4: stale revision rejected
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u3\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":1,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
-                let st_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let st_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 stale_rejected = st_s.contains("\"error\":\"stale\"")
                 // step 5 & 6: background invoke (5001) + toggle (5002) at current rev=2
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u4\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
-                let i_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let i_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u5\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5002\",\"action\":\"toggle\",\"mode\":\"background\"}}}"))
-                let t_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let t_s = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 act_ok = i_s.contains("\"result\":{}") && t_s.contains("\"result\":{}")
                 // step 7, 8, 9: host revoked window 'sample' -> window.capture, tree.read, control.act MUST fail closed!
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"window.capture\",\"params\":{\"version\":\"1\",\"id\":\"u6\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
-                let rv1 = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let rv1 = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"tree.read\",\"params\":{\"version\":\"1\",\"id\":\"u7\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\"}}}"))
-                let rv2 = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let rv2 = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 let _ = tls_send_frame(tb_c, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str("{\"method\":\"control.act\",\"params\":{\"version\":\"1\",\"id\":\"u8\",\"ttlMs\":5000,\"session\":\"demo-1\",\"args\":{\"window\":\"sample\",\"revision\":3,\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"background\"}}}"))
-                let rv3 = std.text.from_utf8(tls_recv_frame(tb_c).payload) catch { std.Malformed { .. } => "" }
+                let rv3 = std.text.from_utf8(tls_recv_frame(tb_c).payload) ?? ""
                 post_revoke_denied = rv1.contains("\"error\":\"denied\"") && rv2.contains("\"error\":\"denied\"") && rv3.contains("\"error\":\"denied\"")
             }
             if tb_c != 0 { WinShim.tls_close(tb_c) }
@@ -1620,7 +1626,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                 let _ = tls_recv_frame(tc9)
                 let _ = tls_send_frame(tc9, CHAN_TRANSFER, KIND_FILE_CHUNK, [1, 2, 3, 4])
                 let _ = tls_send_frame(tc9, CHAN_TRANSFER, KIND_FILE_END, std.bytes.of_str("0000000000000000000000000000000000000000000000000000000000000000"))
-                let ta = std.text.from_utf8(tls_recv_frame(tc9).payload) catch { std.Malformed { .. } => "" }
+                let ta = std.text.from_utf8(tls_recv_frame(tc9).payload) ?? ""
                 tamper_rejected = ta == "hash_mismatch"
                 WinShim.tls_close(tc9)
             }
@@ -1724,62 +1730,62 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
             if tc11 != 0 && tls_handshake_hello_client(tc11, 1, 1) == 1 {
                 // 0. cua.discover
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.discover\",\"params\":{}}"))
-                let s0 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s0 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 disc_ok = s0.contains("\"ok\":true") && s0.contains("\"window\":\"sample\"") && s0.contains("\"resident\":true")
 
                 // 1. cua.observe (tree + PNG screenshot + base64 + redacted password)
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.observe\",\"params\":{\"window\":\"sample\",\"includeTree\":true,\"includeScreenshot\":true}}"))
-                let s1 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s1 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 obs_ok = s1.contains("\"ok\":true") && s1.contains("Submit") && s1.contains("initial-note") &&
                          s1.contains("[REDACTED]") && !s1.contains("TopSecretPassword123!") &&
                          s1.contains("\"mime\":\"image/png\"") && s1.contains("\"base64\":\"iVBOR")
 
                 // 2. cua.observe with diff:true on unchanged tree -> changed:false, elements:null!
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.observe\",\"params\":{\"window\":\"sample\",\"includeTree\":true,\"diff\":true}}"))
-                let s2 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s2 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 diff_ok = s2.contains("\"changed\":false") && s2.contains("\"elements\":null")
 
                 // 3. cua.act background invoke Submit (5001) + built-in verify StatusLabel (5005) contains "Submitted 1"
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"revision\":2,\"element\":\"5001\",\"action\":\"invoke\",\"verifyElement\":\"5005\",\"expectTextContains\":\"Submitted 1\"}}"))
-                let s3 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s3 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 act_inv_ok = s3.contains("\"dispatched\":true") && s3.contains("\"verified\":true") &&
                              s3.contains("\"foregroundChanged\":false") && s3.contains("\"cursorMoved\":false")
 
                 // 4. cua.act background set_value on NoteInput (5004) + built-in verify expectValue="blood-cua-ok"
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5004\",\"action\":\"set_value\",\"value\":\"blood-cua-ok\",\"expectValue\":\"blood-cua-ok\"}}"))
-                let s4 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s4 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 act_val_ok = s4.contains("\"dispatched\":true") && s4.contains("\"verified\":true")
 
                 // 5. cua.act set_value on Password field (5003) -> MUST be DENIED!
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5003\",\"action\":\"set_value\",\"value\":\"hacked\"}}"))
-                let s5 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s5 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 pwd_blk_ok = s5.contains("\"error\":\"denied\"")
 
                 // 6. cua.act mode:foreground WITHOUT lease -> MUST fail closed with lease_required!
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
-                let s6 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s6 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
 
                 // 7. cua.lease acquire (quietMs:0 for test) -> active:true
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.lease\",\"params\":{\"action\":\"acquire\",\"window\":\"sample\",\"leaseMs\":5000,\"quietMs\":0}}"))
-                let s7 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s7 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
 
                 // 8. cua.lease release -> active:false
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.lease\",\"params\":{\"action\":\"release\"}}"))
-                let s8 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s8 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
 
                 // 9. cua.act mode:foreground AFTER release -> MUST fail closed again!
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.act\",\"params\":{\"window\":\"sample\",\"element\":\"5001\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))
-                let s9 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s9 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 lease_gate_ok = s6.contains("\"error\":\"lease_required\"") && s7.contains("\"active\":true") && s8.contains("\"active\":false") && s9.contains("\"error\":\"lease_required\"")
 
                 // 10. cua.verify polling check on NoteInput (5004)
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.verify\",\"params\":{\"window\":\"sample\",\"element\":\"5004\",\"expectValue\":\"blood-cua-ok\",\"timeoutMs\":200}}"))
-                let s10 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s10 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 verify_ok = s10.contains("\"verified\":true")
 
                 // 11. After host live window revoke -> cua.observe MUST fail closed with denied!
                 let _ = tls_send_frame(tc11, CHAN_CONTROL, KIND_CUA_REQ, std.bytes.of_str("{\"method\":\"cua.observe\",\"params\":{\"window\":\"sample\"}}"))
-                let s11 = std.text.from_utf8(tls_recv_frame(tc11).payload) catch { std.Malformed { .. } => "" }
+                let s11 = std.text.from_utf8(tls_recv_frame(tc11).payload) ?? ""
                 rev_blk_ok = s11.contains("\"error\":\"denied\"")
 
                 WinShim.tls_close(tc11)
@@ -1935,7 +1941,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
             if h1_rogue_opt is .Some(h1r) {
                 let req_r = req13.clone()
                 req_r.chain = [h1r, h2.clone()]
-                rogue_ok = authorize_mesh_request(pol13, req_r, 2000, true).code == "issuer_key_mismatch"
+                rogue_ok = decision_code(authorize_mesh_request(pol13, req_r, 2000, true)) == "issuer_key_mismatch"
             }
 
             // Revocation cascade test: revoke lead root grant -> leaf denied immediately!
@@ -1943,9 +1949,9 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
             owner_policy_revoke_grant(mut pol_rev13, "rg-13")
             let dec_rev = authorize_mesh_request(pol_rev13, req13, 2000, true)
 
-            t13_ok = dec_ok.allowed && dec_ok.effective_depth == 2 &&
-                     dec_tamp.code == "invalid_signature" && rogue_ok &&
-                     dec_rev.code == "revoked" && aud13.contains("\"allow\":true")
+            t13_ok = permitted(dec_ok) && decision_depth(dec_ok) == 2 &&
+                     decision_code(dec_tamp) == "invalid_signature" && rogue_ok &&
+                     decision_code(dec_rev) == "revoked" && aud13.contains("\"allow\":true")
         }
     }
     if id_lead13 != 0 { WinShim.identity_destroy(id_lead13) }
@@ -2064,7 +2070,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "lead-a", root_grant_id: "rg-14", chain: [], payload: "{\"content\":\"mesh-v1-verified\"}"
                             })))
                             let r1 = tls_recv_frame(c14a)
-                            let s1 = std.text.from_utf8(r1.payload) catch { std.Malformed { .. } => "" }
+                            let s1 = std.text.from_utf8(r1.payload) ?? ""
                             ok_fs_wr = s1.contains("\"ok\":true") && s1.contains("\"atomic\":true")
 
                             let _ = tls_send_frame(c14a, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(MeshWireRequest {
@@ -2072,7 +2078,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "lead-a", root_grant_id: "rg-14", chain: [], payload: "{}"
                             })))
                             let r2 = tls_recv_frame(c14a)
-                            let s2 = std.text.from_utf8(r2.payload) catch { std.Malformed { .. } => "" }
+                            let s2 = std.text.from_utf8(r2.payload) ?? ""
                             ok_fs_rd = s2.contains("\"ok\":true") && s2.contains("mesh-v1-verified")
 
                             let _ = tls_send_frame(c14a, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(MeshWireRequest {
@@ -2080,7 +2086,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "lead-a", root_grant_id: "rg-14", chain: [], payload: "{}"
                             })))
                             let r3 = tls_recv_frame(c14a)
-                            let s3 = std.text.from_utf8(r3.payload) catch { std.Malformed { .. } => "" }
+                            let s3 = std.text.from_utf8(r3.payload) ?? ""
                             ok_res = s3.contains("\"ok\":true") && s3.contains("\"cpuCores\":") && s3.contains("\"ramTotalMiB\":")
 
                             let _ = tls_send_frame(c14a, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(MeshWireRequest {
@@ -2088,7 +2094,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "lead-a", root_grant_id: "rg-14", chain: [], payload: "{\"profile\":\"workspace-hash\"}"
                             })))
                             let r4 = tls_recv_frame(c14a)
-                            let s4 = std.text.from_utf8(r4.payload) catch { std.Malformed { .. } => "" }
+                            let s4 = std.text.from_utf8(r4.payload) ?? ""
                             ok_cmp = s4.contains("\"ok\":true") && s4.contains("\"manifestSha256\":")
 
                             let _ = tls_send_frame(c14a, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(MeshWireRequest {
@@ -2096,7 +2102,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "lead-a", root_grant_id: "rg-14", chain: [], payload: "{\"prompt\":\"smoke-test\"}"
                             })))
                             let r5 = tls_recv_frame(c14a)
-                            let s5 = std.text.from_utf8(r5.payload) catch { std.Malformed { .. } => "" }
+                            let s5 = std.text.from_utf8(r5.payload) ?? ""
                             ok_agt = s5.contains("\"ok\":true") && s5.contains("MESH_NATIVE_OK")
 
                             let _ = tls_send_frame(c14a, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(MeshWireRequest {
@@ -2104,7 +2110,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "lead-a", root_grant_id: "rg-14", chain: [], payload: "{\"element\":\"5001\",\"action\":\"invoke\",\"verifyElement\":\"5005\",\"expectTextContains\":\"Submitted 1\"}"
                             })))
                             let r6 = tls_recv_frame(c14a)
-                            let s6 = std.text.from_utf8(r6.payload) catch { std.Malformed { .. } => "" }
+                            let s6 = std.text.from_utf8(r6.payload) ?? ""
                             ok_cua = s6.contains("\"ok\":true") && s6.contains("\"verified\":true")
 
                             let _ = tls_send_frame(c14a, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(MeshWireRequest {
@@ -2112,7 +2118,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "lead-a", root_grant_id: "rg-14", chain: [], payload: "{}"
                             })))
                             let r7 = tls_recv_frame(c14a)
-                            let s7 = std.text.from_utf8(r7.payload) catch { std.Malformed { .. } => "" }
+                            let s7 = std.text.from_utf8(r7.payload) ?? ""
                             ok_jea_blk = s7.contains("maintenance_not_enrolled")
 
                             let _ = tls_send_frame(c14a, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("done"))
@@ -2128,7 +2134,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "sub-deepseek", root_grant_id: "rg-14", chain: [sub_link.clone()], payload: "{}"
                             })))
                             let rs1 = tls_recv_frame(c14b)
-                            let ss1 = std.text.from_utf8(rs1.payload) catch { std.Malformed { .. } => "" }
+                            let ss1 = std.text.from_utf8(rs1.payload) ?? ""
                             ok_sub_ok = ss1.contains("\"ok\":true") && ss1.contains("\"effectiveDepth\":1")
 
                             // Outside-scope parent dir rejected!
@@ -2137,7 +2143,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "sub-deepseek", root_grant_id: "rg-14", chain: [sub_link.clone()], payload: "{}"
                             })))
                             let rs2 = tls_recv_frame(c14b)
-                            let ss2 = std.text.from_utf8(rs2.payload) catch { std.Malformed { .. } => "" }
+                            let ss2 = std.text.from_utf8(rs2.payload) ?? ""
                             ok_sub_esc = ss2.contains("scope_denied")
 
                             // Secret .env inside allowed dir rejected!
@@ -2146,7 +2152,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "sub-deepseek", root_grant_id: "rg-14", chain: [sub_link.clone()], payload: "{}"
                             })))
                             let rs3 = tls_recv_frame(c14b)
-                            let ss3 = std.text.from_utf8(rs3.payload) catch { std.Malformed { .. } => "" }
+                            let ss3 = std.text.from_utf8(rs3.payload) ?? ""
                             ok_sub_sec = ss3.contains("secret_path_blocked")
 
                             // Live instant revocation on disk -> next call fails closed immediately without restart!
@@ -2159,7 +2165,7 @@ pub fn run_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.
                                 presenter_actor: "sub-deepseek", root_grant_id: "rg-14", chain: [sub_link.clone()], payload: "{}"
                             })))
                             let rs4 = tls_recv_frame(c14b)
-                            let ss4 = std.text.from_utf8(rs4.payload) catch { std.Malformed { .. } => "" }
+                            let ss4 = std.text.from_utf8(rs4.payload) ?? ""
                             ok_rev = ss4.contains("\"error\":\"revoked\"")
 
                             let _ = tls_send_frame(c14b, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("done"))
@@ -2222,7 +2228,7 @@ pub fn main() -> u8 {
                             if act == 0 { return 0 }
                             let nul_len: u64 = 0
                             while nul_len < cfg_buf.len() && cfg_buf[nul_len] != 0 { nul_len += 1 }
-                            let cfg_s = std.text.from_utf8_slice(cfg_buf[0..nul_len]) catch { std.Malformed { .. } => "" }
+                            let cfg_s = std.text.from_utf8_slice(cfg_buf[0..nul_len]) ?? ""
                             let parts = cfg_s.split("|")
                             if act == 4 && parts.len() >= 6 {
                                 let port_v = (std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16()
@@ -2413,7 +2419,7 @@ pub fn main() -> u8 {
                             }
                             let clen: u64 = 0
                             while clen < cfg_buf.len() && cfg_buf[clen] != 0 { clen += 1 }
-                            let cfg_s = std.text.from_utf8_slice(cfg_buf[0..clen]) catch { std.Malformed { .. } => "" }
+                            let cfg_s = std.text.from_utf8_slice(cfg_buf[0..clen]) ?? ""
                             let parts = cfg_s.split("|")
                             if parts.len() >= 7 {
                                 lead_actor = parts[0].clone()
@@ -2595,7 +2601,7 @@ pub fn main() -> u8 {
                         }
                         let ch_links: Vec<DelegatedLink> = []
                         if !chain_p.is_empty() {
-                            let ctxt = std.sys.Fs.read_text(chain_p) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+                            let ctxt = std.sys.Fs.read_text(chain_p) ?? ""
                             if ctxt.trim().starts_with("[") {
                                 ch_links = std.json.decode<Vec<DelegatedLink>>(ctxt) catch { std.json.Bad { .. } => [] }
                             } else if !ctxt.trim().is_empty() {
@@ -2758,7 +2764,7 @@ pub fn main() -> u8 {
                             print_out("{\"error\":\"invalid_request\"}\n")
                             return 1
                         }
-                        match validate_v1_params(args[1], std.bytes.of_str(args[2])) {
+                        match try validate_v1_params(args[1], std.bytes.of_str(args[2])) {
                             .Ok(_) => {
                                 print_out("{\"method\":\"${json_escape_str(args[1])}\",\"valid\":true}\n")
                                 return 0
@@ -3060,11 +3066,11 @@ pub fn main() -> u8 {
 }
 
 test "v1 protocol rejects duplicate keys, extra fields, foreground fallback and bad ttl" {
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}")).is_ok())
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"id\":\"ok2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}")).is_err())
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}")).is_err())
-    assert(validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":0,\"args\":{\"device\":\"demo\"}}")).is_err())
-    assert(validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}")).is_err())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))).is_ok())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"id\":\"ok2\",\"ttlMs\":5000,\"args\":{\"device\":\"demo\"}}"))).is_err())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":5000,\"admin\":true,\"args\":{\"device\":\"demo\"}}"))).is_err())
+    assert((try validate_v1_params("session.open", std.bytes.of_str("{\"version\":\"1\",\"id\":\"ok1\",\"ttlMs\":0,\"args\":{\"device\":\"demo\"}}"))).is_err())
+    assert((try validate_v1_params("control.act", std.bytes.of_str("{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":5000,\"session\":\"s1\",\"args\":{\"window\":\"w\",\"revision\":1,\"element\":\"e\",\"action\":\"invoke\",\"mode\":\"foreground\"}}"))).is_err())
 }
 
 test "codec HRM1 lossless roundtrip, static skip and PNG signature" {

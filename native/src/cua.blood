@@ -41,7 +41,7 @@ pub fn base64_encode(data: [u8]) -> str {
         out.push_byte(tbl[((v >> 6) & 63).to_u64()])
         out.push_byte(61)
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    out.to_str() ?? ""
 }
 
 priv fn cua_ensure_uia(mut eng: HostEngine) -> u64 needs { WinShim } {
@@ -52,15 +52,7 @@ priv fn cua_ensure_uia(mut eng: HostEngine) -> u64 needs { WinShim } {
 }
 
 priv fn cua_check_banner_and_session(mut eng: HostEngine, req_session: str) -> str needs { std.sys.Fs, WinDll, WinShim } {
-    if eng.require_banner && eng.banner_handle != 0 {
-        if WinShim.banner_is_revoked(eng.banner_handle) != 0 {
-            let _ = flush_all_inputs(mut eng.input)
-            eng.fg_lease_window = ""
-            eng.fg_lease_expires_ns = 0
-            session_revoke(mut eng.session, "host_banner_revoked")
-            return "denied"
-        }
-    }
+    if !require_visibility(mut eng, false) { return "denied" }
     if eng.session.revoked { return "denied" }
     if !eng.session.active {
         // Local stdio MCP auto-opens an authenticated session only if not revoked and no session token demanded
@@ -606,5 +598,5 @@ pub fn cua_mcp_tools_json_fragment() -> str {
     b.push_str("{\"name\":\"cua.act\",\"description\":\"Perform a targeted UIA action (background-first: invoke/toggle/select/set_value/type_text/expand/collapse/scroll_down/scroll_up/bg_click; leased foreground: fg_click/fg_type/fg_key) with optional post-action verify.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"window\",\"element\",\"action\"],\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"revision\":{\"type\":\"integer\"},\"element\":{\"type\":\"string\"},\"action\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"background\",\"foreground\"]},\"verifyAfter\":{\"type\":\"boolean\"},\"verifyElement\":{\"type\":\"string\"},\"expectTextContains\":{\"type\":\"string\"},\"expectValue\":{\"type\":\"string\"},\"expectToggle\":{\"type\":\"integer\"}}}},")
     b.push_str("{\"name\":\"cua.verify\",\"description\":\"Poll a permitted window UIA tree up to timeoutMs until expected text, value, or toggleState matches.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"window\"],\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element\":{\"type\":\"string\"},\"expectTextContains\":{\"type\":\"string\"},\"expectValue\":{\"type\":\"string\"},\"expectToggle\":{\"type\":\"integer\"},\"timeoutMs\":{\"type\":\"integer\"}}}},")
     b.push_str("{\"name\":\"cua.lease\",\"description\":\"Acquire, inspect, or release an explicit time-bounded foreground fallback lease (requires input scope, non-protected window, and quiet user input gap).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"machine\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"acquire\",\"release\",\"status\"]},\"window\":{\"type\":\"string\"},\"leaseMs\":{\"type\":\"integer\"},\"quietMs\":{\"type\":\"integer\"}}}}")
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }

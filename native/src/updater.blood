@@ -107,9 +107,9 @@ priv fn update_audit(audit_path: str, op: str, seq: u64, ver: str, sha: str, out
     let ts = win_now_unix_s()
     let sshort = if sha.len() > 16 { sha[0..16].clone() } else { sha.clone() }
     let line = "{\"ts\":$ts,\"op\":\"$op\",\"seq\":$seq,\"ver\":\"$ver\",\"sha\":\"$sshort\",\"outcome\":\"$outcome\"}\n"
-    let ex = std.sys.Fs.exists(audit_path) catch { std.sys.IoError { .. } => false }
+    let ex = std.sys.Fs.exists(audit_path) ?? return
     let prev = if ex {
-        std.sys.Fs.read_text(audit_path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        std.sys.Fs.read_text(audit_path) ?? return
     } else { "" }
     let next = if prev.len() > 131072 { line } else { "$prev$line" }
     let _ = try std.sys.write_text(audit_path, next)

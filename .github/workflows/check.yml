@@ -24,24 +24,54 @@ jobs:
           git fetch --no-tags --depth=1 "https://github.com/$env:GITHUB_REPOSITORY.git" $env:GITHUB_REF
           if ($LASTEXITCODE -ne 0) { throw "Fetch failed" }
           git checkout --detach $env:GITHUB_SHA
-      - name: Verify Blood 0.0.26
+      - name: Verify pinned Blood
         run: |
-          $file = if ($IsWindows) { 'blood-0.0.26-windows-x86_64.zip' } else { 'blood-0.0.26-linux-x86_64.tar.gz' }
+          $pin = ./scripts/Assert-Blood.ps1 -PinOnly
+          $file = if ($IsWindows) { "blood-$pin-windows-x86_64.zip" } else { "blood-$pin-linux-x86_64.tar.gz" }
           $expected = if ($IsWindows) { '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb' } else { '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6' }
           $dir = Join-Path $env:RUNNER_TEMP compiler
           New-Item -ItemType Directory -Path $dir
           $archive = Join-Path $dir $file
-          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.26/$file" -OutFile $archive
+          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v$pin/$file" -OutFile $archive
           if ((Get-FileHash $archive).Hash -ne $expected) { throw "Checksum mismatch" }
           if ($IsWindows) { Expand-Archive $archive -DestinationPath $dir }
           else { tar -xf $archive -C $dir }
           $name = if ($IsWindows) { 'blood.exe' } else { 'blood' }
           $compiler = Get-ChildItem -LiteralPath $dir -Recurse -File -Filter $name | Select-Object -First 1
           if (!$compiler) { throw "Compiler missing from archive" }
+          ./scripts/Assert-Blood.ps1 -Compiler $compiler.FullName
+          "BLOOD_PKG_CACHE=$env:RUNNER_TEMP/blood-pkg" | Out-File $env:GITHUB_ENV -Append
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP/blood-cache" | Out-File $env:GITHUB_ENV -Append
           $compiler.DirectoryName | Out-File $env:GITHUB_PATH -Append
+      - name: Cache Blood build inputs outside the checkout
+        uses: actions/cache@v4
+        with:
+          key: blood-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ hashFiles('**/workspace.blood', '**/package.blood', '**/package.lock') }}
+          path: |
+            ${{ runner.temp }}/blood-pkg
+            ${{ runner.temp }}/blood-cache/objs
       - name: Build and test
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/Assert-Blood.ps1
+          if ($IsWindows) {
+            foreach ($pkg in "installer", "runner", "tools/enroll-raider") {
+              Push-Location $pkg
+              try {
+                blood --frozen check
+                if ($pkg -eq "installer") { blood --frozen test }
+              } finally { Pop-Location }
+            }
+            Push-Location native
+            try {
+              blood pkg fetch
+              blood --frozen check
+              blood --frozen test
+              blood --frozen lint
+              blood --frozen build -o "$env:RUNNER_TEMP/haemo.exe"
+            } finally { Pop-Location }
+            ./scripts/test-consent.ps1 -HostExe "$env:RUNNER_TEMP/haemo.exe"
+          }
           $version = (Get-Content VERSION -Raw).Trim()
           if ($version -notmatch '^\d+\.\d+\.\d+-alpha\.\d+$') { throw "Expected alpha" }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Tag mismatch" }
@@ -49,10 +79,10 @@ jobs:
           $exe = if ($IsWindows) { 'haemo-kit.exe' } else { 'haemo-kit' }
           Set-Location kit
           blood load .
-          blood check
+          blood --frozen check
           blood lint
-          blood build -o "../$exe"
-          blood test
+          blood --frozen build -o "../$exe"
+          blood --frozen test
           Set-Location ..
           $hash = & "./$exe" pack
           if ($hash -ne (& "./$exe" pack) -or $hash -ne (Get-FileHash dist/kit.json).Hash) { throw "Bundle mismatch" }

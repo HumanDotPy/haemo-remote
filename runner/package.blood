@@ -1,4 +1,5 @@
 Package {
+    toolchain: "0.0.26"
     name: "haemo_runner"
     entry: "haemo_runner.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Net, .Random, .Scheduler]

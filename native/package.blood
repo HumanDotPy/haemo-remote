@@ -1,4 +1,5 @@
 Package {
+    toolchain: "0.0.26"
     name: "haemo"
     version: "0.2.0-alpha.1"
     entry: "haemo.main"
@@ -119,6 +120,7 @@ Package {
             "haemo_ui_banner_start",
             "haemo_ui_banner_is_revoked",
             "haemo_ui_banner_poll_window",
+            "haemo_ui_banner_watch",
             "haemo_ui_banner_stop",
             "haemo_viewer_open",
             "haemo_viewer_present",
