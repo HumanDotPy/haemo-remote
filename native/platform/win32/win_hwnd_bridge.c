@@ -346,6 +346,7 @@ void haemo_ui_banner_stop(uint64_t h) {
 #define IDM_SESS_TOGGLE_IN  7001
 #define IDM_SESS_FLUSH_KEYS 7002
 #define IDM_SESS_DISCONNECT 7003
+#define IDM_SESS_CLICK_MODE 7004
 #define IDM_VIEW_NEXT_MON   7010
 #define IDM_VIEW_FIT_TOGGLE 7011
 #define IDM_CODEC_AUTO      7020
@@ -423,10 +424,21 @@ static void viewer_map_xy(HaemoViewer *v, HWND hwnd, int32_t mx, int32_t my, int
     if (rh > 0 && *oy >= rh) *oy = rh - 1;
 }
 
+// Some accessibility keyboards supply a virtual key without an OEM scan code.
+// Never forward a missing scan or interpret a Unicode packet as a hardware key.
+static int32_t viewer_scan(WPARAM key, LPARAM flags) {
+    if (key == VK_PACKET || key == VK_PROCESSKEY) return 0;
+    UINT scan = (UINT)((flags >> 16) & 0xff);
+    if (!scan) scan = MapVirtualKeyW((UINT)key, MAPVK_VK_TO_VSC);
+    if (!scan || scan > 0xff) return 0;
+    return (int32_t)(scan | ((flags & (1 << 24)) ? 0xe000 : 0));
+}
+
 static HMENU create_viewer_menu(void) {
     HMENU bar = CreateMenu();
     HMENU m_sess = CreatePopupMenu();
     AppendMenuW(m_sess, MF_STRING, IDM_SESS_TOGGLE_IN, L"Toggle Input Control\tF8");
+    AppendMenuW(m_sess, MF_STRING, IDM_SESS_CLICK_MODE, L"Toggle Click Compatibility");
     AppendMenuW(m_sess, MF_STRING, IDM_SESS_FLUSH_KEYS, L"Release Stuck Keys/Buttons");
     AppendMenuW(m_sess, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_sess, MF_STRING, IDM_SESS_DISCONNECT, L"Disconnect");
@@ -466,6 +478,7 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!v) return 0;
             switch (LOWORD(wp)) {
                 case IDM_SESS_TOGGLE_IN: viewer_push_evt(v, 21, 0, 0); break;
+                case IDM_SESS_CLICK_MODE: viewer_push_evt(v, 27, 0, 0); break;
                 case IDM_SESS_FLUSH_KEYS: viewer_push_evt(v, 22, 0, 0); break;
                 case IDM_SESS_DISCONNECT: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
                 case IDM_VIEW_NEXT_MON: viewer_push_evt(v, 6, 0, 0); break;
@@ -492,16 +505,14 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (wp == VK_F8) { viewer_push_evt(v, 21, 0, 0); }
             else if (wp == VK_F7) { viewer_push_evt(v, 26, 0, 0); }
             else {
-                int32_t sc = (int32_t)((lp >> 16) & 0xFF);
-                if (lp & (1 << 24)) sc |= 0xE000;
-                viewer_push_evt(v, 4, sc, 0);
+                int32_t sc = viewer_scan(wp, lp);
+                if (sc) viewer_push_evt(v, 4, sc, 0);
             }
             return 0;
         case WM_KEYUP:
             if (v && wp != VK_F11 && wp != VK_F10 && wp != VK_F9 && wp != VK_F8 && wp != VK_F7) {
-                int32_t sc = (int32_t)((lp >> 16) & 0xFF);
-                if (lp & (1 << 24)) sc |= 0xE000;
-                viewer_push_evt(v, 5, sc, 0);
+                int32_t sc = viewer_scan(wp, lp);
+                if (sc) viewer_push_evt(v, 5, sc, 0);
             }
             return 0;
         case WM_LBUTTONDOWN:

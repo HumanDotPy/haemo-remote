@@ -857,7 +857,14 @@ pub fn extract_result_mon_rev(resp: str) -> (i64, str) {
     (rev, list[0].clone())
 }
 
-pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input_init: bool, codec_mode_init: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool, send_file_path: str, audio_init: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
+priv fn viewer_click_button(press: i32, release: i32, stationary: bool) -> str {
+    if !stationary { return "" }
+    if press == 2 && release == 3 { return "left" }
+    if press == 7 && release == 8 { return "right" }
+    ""
+}
+
+pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input_init: bool, codec_mode_init: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool, send_file_path: str, audio_init: bool, click_only_init: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
     let pinned_fp = normalize_spki_pin(expected_fp)
     if pinned_fp.is_empty() {
         std.sys.Stdio.eprintln("error: valid 64-hex --pin SPKI fingerprint is required (refusing unpinned connection)")
@@ -980,6 +987,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
     // Live interactive Viewer streaming loop (aspect-fit, menu bar, drag/wheel input, live codec/monitor/audio/file/clipboard, auto-reconnect!)
     if open_viewer {
         let cur_codec = codec_mode_init.clone()
+        let click_only = click_only_init
         let allow_input = allow_input_init
         let audio_on = audio_init
         let audio_play: u64 = if audio_on { WinShim.audio_play_open() } else { 0 }
@@ -1016,6 +1024,9 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                 req_seq += 1
                 let _ = tls_recv_frame(cur_tls)
 
+                let press: i32 = 0
+                let start_x: i32 = 0
+                let start_y: i32 = 0
                 let hud_t0 = std.perf.now_ns()
                 let hud_frames: u64 = 0
                 let hud_bytes: u64 = 0
@@ -1027,6 +1038,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                         if WinShim.viewer_poll_event(vw, mut ev3) == 0 { break }
                         req_seq += 1
                         let ek = ev3[0]
+                        if ek >= 4 && ek != 7 && ek != 8 { press = 0 }
                         if ek == 6 && mons.len() > 1 {
                             mon_idx = (mon_idx + 1) % mons.len()
                             mon_id = mons[mon_idx].clone()
@@ -1042,6 +1054,10 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                             else { cur_codec = "auto" }
                         } else if ek == 21 {
                             allow_input = !allow_input
+                        } else if ek == 27 {
+                            click_only = !click_only
+                            let fl = encode_interactive_input(10, mon_idx.to_i32(), rev.to_i32(), 0, 0, 0)
+                            if allow_input && !tls_send_frame(cur_tls, CHAN_CONTROL, KIND_INTERACTIVE_INPUT, fl) { dropped = true; break }
                         } else if ek == 22 {
                             let fl = encode_interactive_input(10, mon_idx.to_i32(), rev.to_i32(), 0, 0, 0)
                             let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_INTERACTIVE_INPUT, fl)
@@ -1081,6 +1097,28 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                             audio_on = !audio_on
                             if audio_on && audio_play == 0 { audio_play = WinShim.audio_play_open() }
                             else if !audio_on && audio_play != 0 { WinShim.audio_play_close(audio_play); audio_play = 0 }
+                        } else if allow_input && click_only && (ek == 1 || ek == 2 || ek == 3 || ek == 7 || ek == 8) {
+                            // Old hosts count injected mouse movement as recent local activity.
+                            // Use the existing atomic click request, never retry a denied event.
+                            let x = ev3[1]
+                            let y = ev3[2]
+                            if ek == 2 || ek == 7 {
+                                press = ek
+                                start_x = x
+                                start_y = y
+                            } else if ek == 1 {
+                                if x != start_x || y != start_y { press = 0 }
+                            } else {
+                                let button = viewer_click_button(press, ek, x == start_x && y == start_y)
+                                press = 0
+                                if !button.is_empty() {
+                                    let req = "{\"method\":\"pointer.send\",\"params\":{\"version\":\"1\",\"id\":\"click_$req_seq\",\"ttlMs\":2000,\"session\":\"${json_escape_str(cur_sid)}\",\"args\":{\"monitor\":\"$mon_id\",\"revision\":$rev,\"x\":$x,\"y\":$y,\"button\":\"$button\"}}}"
+                                    if !tls_send_frame(cur_tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req)) { dropped = true; break }
+                                    let reply = tls_recv_frame(cur_tls)
+                                    if !reply.ok || reply.kind != KIND_RESPONSE { dropped = true; break }
+                                    if !(std.text.from_utf8(reply.payload) ?? "").contains("\"result\"") { print_out("Click declined by host\n") }
+                                }
+                            }
                         } else if allow_input && ((ek >= 1 && ek <= 3) || (ek >= 7 && ek <= 12)) {
                             let act: u8 = if ek == 1 { 1 }
                                 else if ek == 2 { 2 } else if ek == 3 { 3 }
@@ -1095,10 +1133,20 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                         } else if allow_input && (ek == 4 || ek == 5) {
                             let edge = if ek == 4 { "down" } else { "up" }
                             let k_req = "{\"method\":\"key.send\",\"params\":{\"version\":\"1\",\"id\":\"in_$req_seq\",\"ttlMs\":2000,\"session\":\"${json_escape_str(cur_sid)}\",\"args\":{\"scan\":${ev3[1]},\"edge\":\"$edge\"}}}"
-                            let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(k_req))
-                            let _ = tls_recv_frame(cur_tls)
+                            if !tls_send_frame(cur_tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(k_req)) { dropped = true; break }
+                            let key_reply = tls_recv_frame(cur_tls)
+                            if !key_reply.ok || key_reply.kind != KIND_RESPONSE { dropped = true; break }
+                            if !(std.text.from_utf8(key_reply.payload) ?? "").contains("\"result\"") {
+                                print_out("Key event declined by host\n")
+                                if ek == 5 {
+                                    // Release tracked input if the host yielded between down and up.
+                                    let fl = encode_interactive_input(10, mon_idx.to_i32(), rev.to_i32(), 0, 0, 0)
+                                    let _ = tls_send_frame(cur_tls, CHAN_CONTROL, KIND_INTERACTIVE_INPUT, fl)
+                                }
+                            }
                         }
                     }
+                    if dropped { break }
                     let pull_kind = if cur_codec == "auto" { KIND_FRAME_PULL_AUTO } else if cur_codec == "h264" { KIND_FRAME_PULL_H264 } else { KIND_FRAME_PULL }
                     let tf0 = std.perf.now_ns()
                     if !tls_send_frame(cur_tls, CHAN_MEDIA, pull_kind, pull_msg) { dropped = true; break }
@@ -1152,7 +1200,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
                             let dt_ms = (tf1 - hud_t0) / 1000000
                             let fps = (hud_frames * 1000) / dt_ms
                             let kibs = (hud_bytes * 1000) / (dt_ms * 1024)
-                            let mode_s = if allow_input { "Control" } else { "View-Only" }
+                            let mode_s = if !allow_input { "View-Only" } else if click_only { "Control (click compatibility)" } else { "Control" }
                             let aud_s = if audio_on { "Audio:ON" } else { "Audio:OFF" }
                             let title = "Haemo Remote — $device_name [$cur_codec | $mon_id | $mode_s | $aud_s | $fps fps | $kibs KiB/s | ${last_rtt_ms}ms]"
                             WinShim.viewer_set_title(vw, std.bytes.of_str(title))
@@ -2529,7 +2577,7 @@ pub fn main() -> u8 {
                             if act == 1 {
                                 return run_host_server(ip, port, dev, true, false, trust_p, audit_p, 0, false, "", false, "")
                             } else {
-                                return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, codec, "", "", "", "", false, "", want_aud)
+                                return run_connect_client(ip, port, "haemo-local", dev, pin, true, act == 3, codec, "", "", "", "", false, "", want_aud, false)
                             }
                         }
                     }
@@ -3196,6 +3244,7 @@ pub fn main() -> u8 {
                         let req_mode = ""
                         let req_scopes = ""
                         let view = false
+                        let click_only = false
                         let allow_in = false
                         let codec_mode = "auto"
                         let c_method = ""
@@ -3242,6 +3291,7 @@ pub fn main() -> u8 {
                             else if args[i] == "--device" && i + 1 < args.len() { dev_name = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--pin" && i + 1 < args.len() { pin = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--view" { view = true; i += 1 }
+                            else if args[i] == "--click-only" { click_only = true; i += 1 }
                             else if args[i] == "--input" { allow_in = true; i += 1 }
                             else if args[i] == "--audio" { want_aud = true; i += 1 }
                             else if args[i] == "--codec" && i + 1 < args.len() { codec_mode = args[i + 1].clone(); i += 2 }
@@ -3259,7 +3309,7 @@ pub fn main() -> u8 {
                             std.sys.Stdio.eprintln("error: missing host IP/port (pass <IP> <PORT> --pin <FP>, --invite haemo://..., or --support <LINK_OR_CODE>)")
                             return 2
                         }
-                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, codec_mode, c_method, c_args, save_cap, clip_send, clip_get, send_file, want_aud)
+                        return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, codec_mode, c_method, c_args, save_cap, clip_send, clip_get, send_file, want_aud, click_only)
                     }
                     if cmd == "bench-remote" {
                         if args.len() < 3 {
@@ -3514,9 +3564,9 @@ test "L2-01 SPKI pin validation blocks empty, short, non-hex pins across all ent
         provide { std.Unsafe } {
             provide { WinDll } {
                 provide { WinShim } {
-                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", "", false, false, "auto", "", "{}", "", "", false, "", false) == 2)
-                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", "deadbeef", false, false, "auto", "", "{}", "", "", false, "", false) == 2)
-                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", non_hex_64.clone(), false, false, "auto", "", "{}", "", "", false, "", false) == 2)
+                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", "", false, false, "auto", "", "{}", "", "", false, "", false, false) == 2)
+                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", "deadbeef", false, false, "auto", "", "{}", "", "", false, "", false, false) == 2)
+                    assert(run_connect_client("127.0.0.1", 7443, "c", "d", non_hex_64.clone(), false, false, "auto", "", "{}", "", "", false, "", false, false) == 2)
                     assert(run_mcp_remote("127.0.0.1", 7443, "c", "") == 2)
                     assert(run_mcp_remote("127.0.0.1", 7443, "c", "deadbeef") == 2)
                     assert(run_mcp_remote("127.0.0.1", 7443, "c", non_hex_64.clone()) == 2)
@@ -3600,4 +3650,12 @@ test "L2-01 live mTLS loopback rejects rogue host and reconnect pin rotation bef
             }
         }
     }
+}
+
+test "Click-only input needs a stationary matched press and release" {
+    assert(viewer_click_button(2, 3, true) == "left")
+    assert(viewer_click_button(7, 8, true) == "right")
+    assert(viewer_click_button(0, 3, true).is_empty())
+    assert(viewer_click_button(2, 8, true).is_empty())
+    assert(viewer_click_button(2, 3, false).is_empty())
 }

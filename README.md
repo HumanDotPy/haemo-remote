@@ -23,6 +23,12 @@ cd ..
 
 Building the app needs no publisher key. The [installer build](deploy/Build-HaemoInstaller.ps1) additionally requires the publisher's existing CNG key. The preview does not enable an update feed or grant remote access.
 
+## Connecting to an older host
+
+Desktop Viewer and the computer-use window list use different permissions. A mesh grant for one test window does not describe which desktop sessions the host has separately approved. A Dev Runner can also use a separate trust store from the installed app.
+
+For a host that already allows input, open the pinned Viewer and choose **Session → Toggle Click Compatibility**. The title shows **Control (click compatibility)**. In this mode, stationary left and right clicks use the v1 `pointer.send` request. The viewer discards movement and drag gestures so a move cannot consume the host's local-input quiet interval. Switch back for drags. A denied click is never replayed. From the CLI, add `--click-only` alongside `--view --input`. It grants no new permissions.
+
 ## Build the kit
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. From the repository root on Windows run
