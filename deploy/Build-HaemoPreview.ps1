@@ -34,7 +34,16 @@ try {
 
 $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10'
 $tools = "$sdk/bin/10.0.26100.0/x64"
-$cppwinrt = "$sdk/Include/10.0.26100.0/cppwinrt"
+# Use the compiler paired with the installed STL, independent of the runner's LLVM.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (!$vs) { throw 'MSVC x64 build tools are required.' }
+$vcVersion = (Get-Content -Raw -LiteralPath "$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt").Trim()
+$vc = "$vs/VC/Tools/MSVC/$vcVersion"
+$inc = "$sdk/Include/10.0.26100.0"
+$lib = "$sdk/Lib/10.0.26100.0"
+$includes = @("$vc/include", "$inc/ucrt", "$inc/shared", "$inc/um", "$inc/winrt", "$inc/cppwinrt") |
+    ForEach-Object { "/external:I$_" }
 $out = (New-Item -ItemType Directory -Path $OutDir).FullName
 $tmp = [IO.Directory]::CreateTempSubdirectory('haemo-msix-').FullName
 try {
@@ -55,8 +64,9 @@ try {
     Set-Content -LiteralPath "$tmp/HaemoFeed.h" -Encoding ascii -Value ('constexpr wchar_t previewFeed[] = L"' + $feed + '";')
     Push-Location $tmp
     try {
-        clang-cl -nologo -std:c++20 -EHsc -MT -O1 -W4 -WX "-I$tmp" "-imsvc$cppwinrt" `
-            "-Fe$layout/bin/HaemoUpdate.exe" "$PSScriptRoot/HaemoUpdate.cpp" -link -subsystem:windows windowsapp.lib user32.lib
+        & "$vc/bin/Hostx64/x64/cl.exe" /nologo /std:c++20 /EHsc /permissive- /MT /O1 /W4 /WX /external:W0 @includes `
+            "/I$tmp" "/Fe:$layout/bin/HaemoUpdate.exe" "$PSScriptRoot/HaemoUpdate.cpp" /link /subsystem:windows `
+            "/libpath:$vc/lib/x64" "/libpath:$lib/ucrt/x64" "/libpath:$lib/um/x64" windowsapp.lib user32.lib
     } finally { Pop-Location }
     & "$tools/makeappx.exe" pack /d $layout /p "$tmp/$name" /h SHA256
     if (!$OfflineTest) {

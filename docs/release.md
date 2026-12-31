@@ -28,7 +28,7 @@ The packaged companion matches the installed identity and registered App Install
 
 ### Offline verification
 
-With the pinned native x64 build, PowerShell 7.4+, clang-cl, MSVC tools and Windows SDK 10.0.26100.0, run `./deploy/Test-HaemoPreview.ps1 -Application ./haemo.exe`. This packs an isolated fixture on a reserved .invalid URL, checks the extracted payload and descriptor, and signs it with a temporary, untrusted key to verify the embedded CMS signature. The fixture is deleted. CI never installs a certificate or package.
+With the pinned native x64 build, PowerShell 7.4+, MSVC x64 build tools and Windows SDK 10.0.26100.0, run `./deploy/Test-HaemoPreview.ps1 -Application ./haemo.exe`. This packs an isolated fixture on a reserved .invalid URL, checks the extracted payload and descriptor, and signs it with a temporary, untrusted key to verify the embedded CMS signature. The fixture is deleted. CI never installs a certificate or package.
 
 ### Private trial prerequisites
 
