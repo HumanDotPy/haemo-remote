@@ -13,7 +13,7 @@
 namespace haemo;
 
 priv fn print_out(s: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+    let _ = try std.sys.Stdio.write_out(s)
 }
 
 priv fn find_window_by_title_substr(substr: str) -> (u64, str) needs { WinShim } {
@@ -173,7 +173,7 @@ priv fn handle_one_host_connection(
     }
 
     if !approved {
-        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("consent_denied"))
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "consent_denied")
         WinShim.tls_close(tls)
         return
     }
@@ -265,7 +265,7 @@ priv fn handle_one_host_connection(
         if f.channel == CHAN_CONTROL && f.kind == KIND_REQUEST {
             let resp = engine_dispatch_envelope(mut eng, f.payload)
             mesh_mu.with { mut rt => desktop_route(mut rt, tls, peer_fp, eng.session, "desktop") }
-            if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, std.bytes.of_str(resp)) { break }
+            if !tls_send_frame(tls, CHAN_CONTROL, KIND_RESPONSE, resp) { break }
         } else if f.channel == CHAN_CONTROL && f.kind == KIND_CUA_REQ {
             let mpol_cua = mesh_policy_load(eff_mesh_pol, device_name)
             let (mesh_cua_ok, mgen) = sync_mesh_cua_grant_windows(mut eng, mpol_cua, peer_fp, device_name, mut mesh_synth_h, win_now_unix_s())
@@ -280,10 +280,10 @@ priv fn handle_one_host_connection(
                 let audit_ln = "{\"ts\":$ts_u,\"machine\":\"${json_escape_str(device_name)}\",\"mode\":\"owner_agent_mesh\",\"gen\":$mgen,\"peer\":\"$pshort\",\"service\":\"cua\",\"resource\":\"window:Haemo Synthetic Target\",\"action\":\"${json_escape_str(cmethod)}\",\"outcome\":\"$out_s\"}"
                 mesh_audit_append(eff_mesh_aud, audit_ln)
             }
-            if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_RESP, std.bytes.of_str(resp)) { break }
+            if !tls_send_frame(tls, CHAN_CONTROL, KIND_CUA_RESP, resp) { break }
         } else if f.channel == CHAN_MESH && f.kind == KIND_MESH_REQ {
             let resp = mesh_mu.with { mut rt => mesh_dispatch_wire(mut rt, mut eng, tls, peer_fp, f.payload) }
-            if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_RESP, std.bytes.of_str(resp)) { break }
+            if !tls_send_frame(tls, CHAN_MESH, KIND_MESH_RESP, resp) { break }
             } else if f.channel == CHAN_CONTROL && f.kind == KIND_INTERACTIVE_INPUT {
                 // Scoped rich interactive pointer (down/up drag, middle click, scroll wheel, flush)
                 if session_has_scope(eng.session, "input") {
@@ -299,12 +299,12 @@ priv fn handle_one_host_connection(
                 }
             } else if f.channel == CHAN_TRANSFER && f.kind == KIND_FILE_BEGIN {
                 let st_ack = file_recv_begin(mut file_rx, f.payload, peer_fp, audit_path, session_has_scope(eng.session, "file"), auto_approve)
-                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_ACK, std.bytes.of_str(st_ack)) { break }
+                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_ACK, st_ack) { break }
             } else if f.channel == CHAN_TRANSFER && f.kind == KIND_FILE_CHUNK {
                 let _ = file_recv_chunk(mut file_rx, f.payload)
             } else if f.channel == CHAN_TRANSFER && f.kind == KIND_FILE_END {
                 let st_ack = file_recv_end(mut file_rx, f.payload, peer_fp, audit_path)
-                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_ACK, std.bytes.of_str(st_ack)) { break }
+                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_FILE_ACK, st_ack) { break }
             } else if f.channel == CHAN_AUDIO && f.kind == KIND_AUDIO_PULL {
                 // Explicitly audio-scoped WASAPI loopback capture -> 4:1 pure-Blood HRA1 ADPCM (0 B when silent!)
                 if session_has_scope(eng.session, "audio") || auto_approve {
@@ -364,7 +364,7 @@ priv fn handle_one_host_connection(
                         }
                     }
                 }
-                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_BLOB, std.bytes.of_str(status)) { break }
+                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_BLOB, status) { break }
             } else if f.channel == CHAN_TRANSFER && f.kind == KIND_CLIP_SEND {
                 // Consented inbound clipboard write: payload = "<64-hex-sha256><utf8 text>" (<= 64 KiB)
                 let status = "denied"
@@ -383,7 +383,7 @@ priv fn handle_one_host_connection(
                         }
                     } else { status = "invalid_request" }
                 }
-                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_CLIP_SEND, std.bytes.of_str(status)) { break }
+                if !tls_send_frame(tls, CHAN_TRANSFER, KIND_CLIP_SEND, status) { break }
             } else if f.channel == CHAN_TRANSFER && f.kind == KIND_CLIP_GET {
                 // Consented outbound clipboard read (never leaks clipboard without explicit local approval!)
                 let sent_clip = false
@@ -408,7 +408,7 @@ priv fn handle_one_host_connection(
                 }
             } else if f.channel == CHAN_MEDIA && (f.kind == KIND_FRAME_PULL_H264 || f.kind == KIND_FRAME_PULL_AUTO) {
                 if !session_has_scope(eng.session, "view") || eng.active_stream_mon < 0 {
-                    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("denied"))
+                    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "denied")
                     break
                 }
                 let is_auto = f.kind == KIND_FRAME_PULL_AUTO
@@ -490,7 +490,7 @@ priv fn handle_one_host_connection(
                 }
             } else if f.channel == CHAN_MEDIA && f.kind == KIND_FRAME_PULL {
                 if !session_has_scope(eng.session, "view") || eng.active_stream_mon < 0 {
-                    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("denied"))
+                    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "denied")
                     break
                 }
                 if dxgi == 0 || dxgi_mon != eng.active_stream_mon {
@@ -568,7 +568,7 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
         std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
         return 1
     }
-    let id = WinShim.identity_create(std.bytes.of_str(device_name), if persisted { 1 } else { 0 })
+    let id = WinShim.identity_create(device_name, if persisted { 1 } else { 0 })
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to create CNG host identity")
         return 1
@@ -638,7 +638,7 @@ pub fn fleet_request(job: FleetJob, local_name: str) -> PeerTelemetryEntry needs
         return probe_error("invalid ip or 64-hex pin")
     }
     let t0 = std.perf.now_ns()
-    let id = WinShim.identity_create(std.bytes.of_str(local_name), 1)
+    let id = WinShim.identity_create(local_name, 1)
     if id == 0 { return probe_error("identity error") }
     let sock = tcp_connect_ipv4(ip, port)
     if sock == 0 { WinShim.identity_destroy(id); return probe_error("offline / unreachable") }
@@ -668,9 +668,9 @@ pub fn fleet_request(job: FleetJob, local_name: str) -> PeerTelemetryEntry needs
             "{\"includeScreenshot\":true,\"includeTree\":true,\"includeBase64\":true,\"maxElements\":128}"
         }
     }
-    let ok_s = tls_send_frame(tls, CHAN_MESH, KIND_MESH_REQ, std.bytes.of_str(std.json.encode(env)))
+    let ok_s = tls_send_frame(tls, CHAN_MESH, KIND_MESH_REQ, std.json.encode(env))
     let resp_f = if ok_s { tls_recv_frame(tls) } else { WireFrame { ok: false, channel: 0, kind: 0, payload: [] } }
-    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("probe_done"))
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, "probe_done")
     WinShim.tls_close(tls)
     WinShim.identity_destroy(id)
     let rtt_ms = ((std.perf.now_ns() - t0) / 1000000).to_i64()
@@ -708,14 +708,14 @@ pub fn parse_capacity(body: [u8], req_id: str, rtt: i64) -> PeerTelemetryEntry {
 }
 
 priv fn extract_json_str_field(json_s: str, key: str) -> str {
-    let cur = std.json.Cursor.new(std.bytes.of_str(json_s))
+    let cur = std.json.Cursor.new(json_s)
     let f = cur.get_field(key) catch { std.json.Bad { .. } => return "" }
     let .Some(v) = f else { return "" }
     v.as_str() catch { std.json.Bad { .. } => "" }
 }
 
 pub fn extract_result_session(resp: str) -> str {
-    let cur = std.json.Cursor.new(std.bytes.of_str(resp))
+    let cur = std.json.Cursor.new(resp)
     let r = cur.get_field("result") catch { std.json.Bad { .. } => return "" }
     let .Some(rv) = r else { return "" }
     let sf = rv.get_field("session") catch { std.json.Bad { .. } => return "" }
@@ -724,7 +724,7 @@ pub fn extract_result_session(resp: str) -> str {
 }
 
 pub fn extract_result_monitors(resp: str) -> (i64, Vec<str>) {
-    let cur = std.json.Cursor.new(std.bytes.of_str(resp))
+    let cur = std.json.Cursor.new(resp)
     let r = cur.get_field("result") catch { std.json.Bad { .. } => return (0, ["mon_0"]) }
     let .Some(rv) = r else { return (0, ["mon_0"]) }
     let revf = rv.get_field("revision") catch { std.json.Bad { .. } => return (0, ["mon_0"]) }
@@ -750,7 +750,7 @@ pub fn extract_result_mon_rev(resp: str) -> (i64, str) {
 }
 
 pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name: str, expected_fp: str, open_viewer: bool, allow_input_init: bool, codec_mode_init: str, cmd_method: str, cmd_args: str, save_capture: str, clip_send: str, clip_get: bool, send_file_path: str, audio_init: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, WinDll, WinShim, std.Unsafe } {
-    let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
+    let id = WinShim.identity_create(client_name, 1)
     if id == 0 {
         std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
         return 1
@@ -785,7 +785,7 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
 
     // 1. session.open
     let req_open = "{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"c1\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(device_name)}\"}}}"
-    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req_open))
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, req_open)
     let r1 = tls_recv_frame(tls)
     let r1_s = std.text.from_utf8(r1.payload) catch { std.Malformed { .. } => "" }
     print_out("session.open -> $r1_s\n")
@@ -3080,8 +3080,34 @@ test "codec HRM1 lossless roundtrip, static skip and PNG signature" {
     assert(compute_ssim_bgra(f1, dec, 64, 64) > 0.9999)
     let (ws, ss) = encode_frame_hrm1(f1, f1, 64, 64, 3, 0, false, [])
     assert(ss.is_static_skip && ws.len() == 32)
+    // Odd non-tile-multiple dimensions (77x53) single-buffer HRM1 + PNG round-trip
+    let fodd = alloc_zero_bytes(77 * 53 * 4)
+    for pi in 0..(77 * 53) {
+        let o = pi * 4
+        fodd[o] = ((pi * 3) & 255).to_u8()
+        fodd[o + 1] = ((pi * 7) & 255).to_u8()
+        fodd[o + 2] = ((pi * 11) & 255).to_u8()
+        fodd[o + 3] = 255
+    }
+    let (wodd, sodd) = encode_frame_hrm1(fodd, [], 77, 53, 4, 0, true, [])
+    let dec_odd = alloc_zero_bytes(77 * 53 * 4)
+    let (ok_odd, dw, dh, dfid, _) = decode_frame_hrm1(wodd, mut dec_odd)
+    assert(ok_odd && dw == 77 && dh == 53 && dfid == 4 && sodd.wire_bytes == wodd.len())
+    assert(compute_ssim_bgra(fodd, dec_odd, 77, 53) > 0.9999)
     let png = encode_bgra_to_png(f1, 64, 64)
     assert(png.len() > 64 && png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71)
+    // B3-05 RFC 4648 base64 + hex parity vectors
+    assert(base64_encode("") == "")
+    assert(base64_encode("f") == "Zg==")
+    assert(base64_encode("fo") == "Zm8=")
+    assert(base64_encode("foo") == "Zm9v")
+    assert(base64_encode("foob") == "Zm9vYg==")
+    assert(base64_encode("fooba") == "Zm9vYmE=")
+    assert(base64_encode("foobar") == "Zm9vYmFy")
+    let all256 = Vec.with_capacity<u8>(256)
+    for b in 0..256 { all256.push(b.to_u8()) }
+    let hex256 = hex_encode(all256)
+    assert(hex256.len() == 512 && hex256.starts_with("00010203") && hex256.ends_with("fcfdfeff"))
 }
 
 test "security guards block restricted combos, path traversal and revoked peers" {

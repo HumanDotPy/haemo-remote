@@ -14,34 +14,9 @@
 
 namespace haemo;
 
-// Pure Blood canonical Base64 encoder (for compact inline screenshot delivery in MCP/CUA)
+// Pure Blood canonical Base64 encoder via std.enc (B3-05)
 pub fn base64_encode(data: [u8]) -> str {
-    let tbl = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4)
-    let i: u64 = 0
-    while i + 3 <= data.len() {
-        let v = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i + 2].to_u32()
-        out.push_byte(tbl[((v >> 18) & 63).to_u64()])
-        out.push_byte(tbl[((v >> 12) & 63).to_u64()])
-        out.push_byte(tbl[((v >> 6) & 63).to_u64()])
-        out.push_byte(tbl[(v & 63).to_u64()])
-        i += 3
-    }
-    let rem = data.len() - i
-    if rem == 1 {
-        let v = data[i].to_u32() << 16
-        out.push_byte(tbl[((v >> 18) & 63).to_u64()])
-        out.push_byte(tbl[((v >> 12) & 63).to_u64()])
-        out.push_byte(61)
-        out.push_byte(61)
-    } else if rem == 2 {
-        let v = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8)
-        out.push_byte(tbl[((v >> 18) & 63).to_u64()])
-        out.push_byte(tbl[((v >> 12) & 63).to_u64()])
-        out.push_byte(tbl[((v >> 6) & 63).to_u64()])
-        out.push_byte(61)
-    }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.enc.base64_str(data, .Standard)
 }
 
 priv fn cua_ensure_uia(mut eng: HostEngine) -> u64 needs { WinShim } {
@@ -143,7 +118,7 @@ priv fn ascii_lower_str(s: str) -> str {
 
 priv fn cua_filter_elements_json(elems_json: str, q_low: str, role_low: str) -> (str, i32) {
     if q_low.is_empty() && role_low.is_empty() { return (elems_json.clone(), -1) }
-    let src = std.bytes.of_str(elems_json)
+    let src: [u8] = elems_json
     let cur = std.json.Cursor.new(src)
     let b = std.bytes.Bytes.with_capacity(1024)
     b.push_byte(91)
@@ -354,7 +329,7 @@ pub fn cua_observe(mut eng: HostEngine, args_json: [u8]) -> str needs { std.sys.
 // Evaluate compact post-action verification predicates against the observed UIA JSON elements
 priv fn cua_eval_verify(elems_json: str, target_el: str, exp_text: str, exp_val: str, exp_tog: i64) -> bool {
     // Parse element list via Cursor and inspect matching element (or whole tree if target_el empty)
-    let cur = std.json.Cursor.new(std.bytes.of_str(elems_json))
+    let cur = std.json.Cursor.new(elems_json)
     let matched_any = false
     loop () {
         let el_opt = cur.next_elem() catch { std.json.Bad { .. } => break }
@@ -456,7 +431,7 @@ pub fn cua_act(mut eng: HostEngine, args_json: [u8]) -> str needs { std.sys.Fs, 
     let (cx0, cy0) = get_cursor_xy()
     let rc: i32 = if eng.synthetic_mode { 0 } else {
         let uia = cua_ensure_uia(mut eng)
-        WinShim.uia_act_v2(uia, hwnd, std.bytes.of_str(elem), akind, std.bytes.of_str(val_arg))
+        WinShim.uia_act_v2(uia, hwnd, elem, akind, val_arg)
     }
     if rc == -20 { return cua_err("denied", "protected window") }
     if rc == -21 { return cua_err("locked", "desktop locked or secure desktop") }

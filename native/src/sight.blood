@@ -117,7 +117,7 @@ test "Agent Sight only draws non-redacted window-relative rectangles and bounds 
     let body = """
         {"elements":[{"bounds":[2,3,5,6],"redacted":false},{"bounds":[0,0,5,5],"redacted":true},{"bounds":[-1,0,5,5],"redacted":false},{"bounds":[3,2,9,7],"redacted":false}]}
         """
-    let boxes = sight_boxes(std.json.Cursor.new(std.bytes.of_str(body)), 10, 10)
+    let boxes = sight_boxes(std.json.Cursor.new(body), 10, 10)
     assert(boxes.len() == 1 && boxes[0].right == 7 && boxes[0].bottom == 9)
     let png = encode_bgra_to_png([1,2,3,255], 1, 1)
     let bytes = sight_bytes(base64_encode(png))

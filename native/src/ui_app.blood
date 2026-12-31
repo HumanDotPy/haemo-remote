@@ -1576,7 +1576,7 @@ pub fn run_blood_desktop_ui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
 
 pub fn run_blood_desktop_ui_with_url(initial_url: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe, std.tasks.Tasks, ui.WindowHost } {
     let dev = std.sys.Env.var("COMPUTERNAME") ?? "haemo-local"
-    let lid = WinShim.identity_create(std.bytes.of_str("haemo-local"), 1)
+    let lid = WinShim.identity_create("haemo-local", 1)
     let lfp = if lid != 0 { identity_fp_str(lid) } else { "" }
     if lid != 0 { WinShim.identity_destroy(lid) }
     let pref_ip = detect_preferred_bind_ipv4()
@@ -1790,9 +1790,9 @@ test "fleet capacity requires a matching successful sample" {
     let body = """
         {"requestId":"q","contractVersion":"$MESH_CONTRACT_VERSION","service":"resource","action":"sample","policyGeneration":7,"ok":true,"data":{"cpuCores":8,"cpuFreeSlots":3,"ramTotalMiB":8192,"ramAvailMiB":4096,"diskFreeMiB":3000}}
         """
-    let entry = parse_capacity(std.bytes.of_str(body), "q", 13)
+    let entry = parse_capacity(body, "q", 13)
     assert(entry.ok && entry.sample.rtt == 13 && entry.sample.slots == 3)
-    assert(!parse_capacity(std.bytes.of_str(body), "other", 13).ok)
-    assert(!parse_capacity(std.bytes.of_str(body.replace("4096", "9999")), "q", 13).ok)
-    assert(!parse_capacity(std.bytes.of_str(body.replace("true", "false")), "q", 13).ok)
+    assert(!parse_capacity(body, "other", 13).ok)
+    assert(!parse_capacity(body.replace("4096", "9999"), "q", 13).ok)
+    assert(!parse_capacity(body.replace("true", "false"), "q", 13).ok)
 }

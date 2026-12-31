@@ -141,11 +141,11 @@ pub fn format_short_code_display(norm: str) -> str {
 }
 
 pub fn support_code_hash(norm_code: str) -> str needs { WinDll } {
-    sha256_hex_win(std.bytes.of_str("haemo-code-v2|$norm_code"))
+    sha256_hex_win("haemo-code-v2|$norm_code")
 }
 
 pub fn compute_invite_binding_mac(invite_id: str, norm_code: str, host_fp: str, viewer_fp: str) -> str needs { WinDll } {
-    sha256_hex_win(std.bytes.of_str("haemo-bind-v2|$invite_id|$norm_code|$host_fp|$viewer_fp"))
+    sha256_hex_win("haemo-bind-v2|$invite_id|$norm_code|$host_fp|$viewer_fp")
 }
 
 pub fn create_support_invite(
