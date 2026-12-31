@@ -301,7 +301,7 @@ pub fn format_support_invite_link(inv: SupportInvite) -> str {
     if !inv.rendezvous_host.is_empty() && inv.rendezvous_port > 0 {
         b.push_str("&rv=${inv.rendezvous_host}:${inv.rendezvous_port}")
     }
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }
 
 priv fn parse_ip_port(raw: str) -> (str, u16) {
@@ -615,7 +615,7 @@ pub fn support_store_revoke_session(mut st: SupportInviteStore, session_id: str)
     true
 }
 
-pub fn support_store_session_active(st: SupportInviteStore, session_id: str, now_s: u64) -> bool {
+priv fn support_store_session_active(st: SupportInviteStore, session_id: str, now_s: u64) -> bool {
     let .Some(s) = st.sessions.lookup(session_id) else { return false }
     !s.revoked && s.expires_unix_s > now_s
 }

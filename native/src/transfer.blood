@@ -122,7 +122,7 @@ pub fn file_recv_chunk(mut st: FileRecvState, chunk: [u8]) -> bool needs { WinDl
 // Host handles KIND_FILE_END: verifies byte count + BCrypt SHA-256, then atomically commits .part -> final!
 pub fn file_recv_end(mut st: FileRecvState, payload: [u8], peer_fp: str, audit_path: str) -> str needs { std.sys.Fs, WinDll } {
     if !st.active { return "invalid_request" }
-    let exp_sha = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
+    let exp_sha = std.text.from_utf8_slice(payload) ?? ""
     if st.fh != 0 && st.fh != std.u64.MAX {
         let _ = WinDll.close_handle(st.fh)
         st.fh = 0
@@ -187,7 +187,7 @@ pub fn client_send_file_stream(tls: u64, local_path: str) -> (bool, str, u64, st
         return (false, "send_failed", 0, "")
     }
     let ack1 = tls_recv_frame(tls)
-    let ack1_s = if ack1.ok { std.text.from_utf8(ack1.payload) catch { std.Malformed { .. } => "" } } else { "closed" }
+    let ack1_s = if ack1.ok { std.text.from_utf8(ack1.payload) ?? "" } else { "closed" }
     if ack1_s != "ok" {
         let _ = WinDll.close_handle(fh)
         return (false, ack1_s, 0, "")
@@ -223,7 +223,7 @@ pub fn client_send_file_stream(tls: u64, local_path: str) -> (bool, str, u64, st
         return (false, "send_end_failed", sent_total, sha)
     }
     let ack2 = tls_recv_frame(tls)
-    let ack2_s = if ack2.ok { std.text.from_utf8(ack2.payload) catch { std.Malformed { .. } => "" } } else { "closed" }
+    let ack2_s = if ack2.ok { std.text.from_utf8(ack2.payload) ?? "" } else { "closed" }
     (ack2_s == "ok", ack2_s, sent_total, sha)
 }
 

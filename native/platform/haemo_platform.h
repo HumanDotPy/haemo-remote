@@ -101,6 +101,7 @@ void     haemo_audio_play_close(uint64_t h);
 uint64_t haemo_ui_banner_start(const uint8_t *status_text, size_t len);
 int32_t  haemo_ui_banner_is_revoked(uint64_t h);
 int32_t  haemo_ui_banner_poll_window(uint64_t h, uint64_t *out_win1, size_t cap);
+void     haemo_ui_banner_watch(uint64_t h, uint64_t peer);
 void     haemo_ui_banner_stop(uint64_t h);
 
 #ifdef __cplusplus

@@ -142,7 +142,7 @@ pub fn address_book_to_ui_lines(book: AddressBook) -> str {
         let ai = if p.allow_input { "1" } else { "0" }
         b.push_str("${p.name}|${p.ip}|${p.port}|${p.pin}|${p.codec}|$ai\n")
     }
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }
 
 // Serialize trust store into compact newline records for the Win32 Trust Manager:
@@ -155,7 +155,7 @@ pub fn trust_store_to_ui_lines(store: TrustStore) -> str {
         let sc = std.text.join(p.scopes.clone(), ",")
         b.push_str("${p.actor}|${p.peer_fp}|$rev|$sc\n")
     }
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }
 
 // Derive a human-friendly 6-digit visual pairing verification code ("XXX-YYY") from a 64-hex SPKI SHA-256

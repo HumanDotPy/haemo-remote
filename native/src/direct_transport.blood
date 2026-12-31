@@ -285,7 +285,7 @@ pub fn rendezvous_offer_canonical(o: RendezvousOffer) -> str {
     for c in o.candidates {
         b.push_str("${c.kind}:${c.ip}:${c.port}:${c.priority};")
     }
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }
 
 pub fn sign_rendezvous_offer(host_id: u64, move o: RendezvousOffer) -> Option<RendezvousOffer> needs { WinDll, WinShim } {

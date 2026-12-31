@@ -9,6 +9,7 @@
 #define _UNICODE
 #define _CRT_SECURE_NO_WARNINGS
 
+#include <winsock2.h>
 #include <windows.h>
 #include <commdlg.h>
 #include <stdint.h>
@@ -146,11 +147,40 @@ typedef struct HaemoHostBanner {
     HANDLE        thread;
     HANDLE        ready_evt;
     volatile LONG revoked;
+    volatile LONG refs;
+    SOCKET peer;
+    HWND stop;
     CRITICAL_SECTION cs;
     int32_t       win_change; // 0 = none, 1 = grant shared_hwnd, -1 = revoke shared window
     uint64_t      shared_hwnd;
     wchar_t       label[256];
 } HaemoHostBanner;
+
+// The host owns the socket. Serialize cancellation with detach so a late
+// window message cannot shut down a recycled socket descriptor.
+static void banner_revoke(HaemoHostBanner *b) {
+    EnterCriticalSection(&b->cs);
+    if (!InterlockedExchange(&b->revoked, 1) && b->peer != INVALID_SOCKET) {
+        // shutdown prevents the next read. Cancel a read already pending in Winsock.
+        shutdown(b->peer, SD_RECEIVE);
+        CancelIoEx((HANDLE)b->peer, NULL);
+    }
+    LeaveCriticalSection(&b->cs);
+}
+
+static int banner_live(HaemoHostBanner *b) {
+    return !InterlockedCompareExchange(&b->revoked, 0, 0) &&
+        IsWindowVisible(b->hwnd) && !IsIconic(b->hwnd) && IsWindowEnabled(b->hwnd) &&
+        b->stop && GetParent(b->stop) == b->hwnd &&
+        IsWindowVisible(b->stop) && IsWindowEnabled(b->stop);
+}
+
+static void banner_release(HaemoHostBanner *b) {
+    if (InterlockedDecrement(&b->refs)) return;
+    if (b->ready_evt) CloseHandle(b->ready_evt);
+    DeleteCriticalSection(&b->cs);
+    free(b);
+}
 
 static LRESULT CALLBACK banner_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -166,14 +196,21 @@ static LRESULT CALLBACK banner_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CreateWindowExW(0, L"BUTTON", L"Unshare",
                             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
                             422, 6, 78, 30, hwnd, (HMENU)(uintptr_t)ID_BTN_UNSHARE_WIN, NULL, NULL);
-            CreateWindowExW(0, L"BUTTON", L"STOP / REVOKE (Ctrl+Alt+Shift+End)",
+            b->stop = CreateWindowExW(0, L"BUTTON", L"STOP / REVOKE (Ctrl+Alt+Shift+End)",
                             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
                             506, 6, 256, 30, hwnd, (HMENU)(uintptr_t)ID_BTN_STOP_REVOKE, NULL, NULL);
+            if (!b->stop || !SetTimer(hwnd, 1, 100, NULL)) return -1;
             RegisterHotKey(hwnd, HOTKEY_REVOKE_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_END);
             return 0;
         }
+        case WM_TIMER:
+            if (b && wp == 1 && !banner_live(b)) {
+                banner_revoke(b);
+                DestroyWindow(hwnd);
+            }
+            return 0;
         case WM_COMMAND:
-            if (LOWORD(wp) == ID_BTN_STOP_REVOKE && b) { InterlockedExchange(&b->revoked, 1); DestroyWindow(hwnd); }
+            if (LOWORD(wp) == ID_BTN_STOP_REVOKE && b) { banner_revoke(b); DestroyWindow(hwnd); }
             else if (LOWORD(wp) == ID_BTN_PICK_WINDOW && b) {
                 HWND chosen = run_modal_window_picker(hwnd);
                 if (chosen) {
@@ -190,13 +227,15 @@ static LRESULT CALLBACK banner_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_HOTKEY:
-            if (wp == HOTKEY_REVOKE_ID && b) { InterlockedExchange(&b->revoked, 1); DestroyWindow(hwnd); }
+            if (wp == HOTKEY_REVOKE_ID && b) { banner_revoke(b); DestroyWindow(hwnd); }
             return 0;
         case WM_CLOSE:
-            if (b) InterlockedExchange(&b->revoked, 1);
+            if (b) banner_revoke(b);
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            if (b) banner_revoke(b);
+            KillTimer(hwnd, 1);
             UnregisterHotKey(hwnd, HOTKEY_REVOKE_ID);
             PostQuitMessage(0);
             return 0;
@@ -228,7 +267,13 @@ static DWORD WINAPI banner_thread(LPVOID p) {
                               (sx - w) / 2, 8, w, h, NULL, NULL, wc.hInstance, b);
     SetEvent(b->ready_evt);
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    while (banner_live(b) && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    banner_revoke(b);
+    if (IsWindow(b->hwnd)) DestroyWindow(b->hwnd);
+    banner_release(b);
     return 0;
 }
 
@@ -236,20 +281,40 @@ uint64_t haemo_ui_banner_start(const uint8_t *status_text, size_t len) {
     HaemoHostBanner *b = (HaemoHostBanner *)calloc(1, sizeof(HaemoHostBanner));
     if (!b) return 0;
     InitializeCriticalSection(&b->cs);
+    b->peer = INVALID_SOCKET;
+    b->refs = 1;
     b->ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!b->ready_evt) { banner_release(b); return 0; }
     if (status_text && len > 0) {
         int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)status_text, (int)len, b->label, 255);
         b->label[n > 0 ? n : 0] = 0;
     } else wcscpy(b->label, L"Haemo Remote: Active Session");
+    InterlockedIncrement(&b->refs);
     b->thread = CreateThread(NULL, 0, banner_thread, b, 0, NULL);
-    if (b->thread) WaitForSingleObject(b->ready_evt, 2000);
+    if (!b->thread) { banner_release(b); banner_release(b); return 0; }
+    if (WaitForSingleObject(b->ready_evt, 2000) != WAIT_OBJECT_0 || !banner_live(b)) {
+        banner_revoke(b);
+        CloseHandle(b->thread);
+        banner_release(b);
+        return 0;
+    }
     return (uint64_t)(uintptr_t)b;
 }
 
 int32_t haemo_ui_banner_is_revoked(uint64_t h) {
     HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)h;
-    if (!b || !b->hwnd || !IsWindow(b->hwnd)) return 1;
-    return InterlockedCompareExchange(&b->revoked, 0, 0) ? 1 : 0;
+    if (!b) return 1;
+    if (!banner_live(b)) banner_revoke(b);
+    return InterlockedCompareExchange(&b->revoked, 0, 0);
+}
+
+void haemo_ui_banner_watch(uint64_t h, uint64_t peer) {
+    HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)h;
+    if (!b) return;
+    EnterCriticalSection(&b->cs);
+    b->peer = (SOCKET)peer;
+    if (InterlockedCompareExchange(&b->revoked, 0, 0)) shutdown(b->peer, SD_RECEIVE);
+    LeaveCriticalSection(&b->cs);
 }
 
 int32_t haemo_ui_banner_poll_window(uint64_t h, uint64_t *out_hwnd1, size_t len) {
@@ -267,11 +332,15 @@ int32_t haemo_ui_banner_poll_window(uint64_t h, uint64_t *out_hwnd1, size_t len)
 void haemo_ui_banner_stop(uint64_t h) {
     HaemoHostBanner *b = (HaemoHostBanner *)(uintptr_t)h;
     if (!b) return;
-    if (b->hwnd && IsWindow(b->hwnd)) PostMessageW(b->hwnd, WM_CLOSE, 0, 0);
-    if (b->thread) { WaitForSingleObject(b->thread, 2000); CloseHandle(b->thread); }
-    if (b->ready_evt) CloseHandle(b->ready_evt);
-    DeleteCriticalSection(&b->cs);
-    free(b);
+    EnterCriticalSection(&b->cs);
+    b->peer = INVALID_SOCKET;
+    LeaveCriticalSection(&b->cs);
+    if (IsWindow(b->hwnd) && (HaemoHostBanner *)GetWindowLongPtrW(b->hwnd, GWLP_USERDATA) == b)
+        PostMessageW(b->hwnd, WM_CLOSE, 0, 0);
+    // The GUI thread keeps its own reference until its final message returns.
+    WaitForSingleObject(b->thread, 2000);
+    CloseHandle(b->thread);
+    banner_release(b);
 }
 
 #define IDM_SESS_TOGGLE_IN  7001

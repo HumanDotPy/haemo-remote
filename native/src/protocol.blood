@@ -103,7 +103,7 @@ priv fn cursor_strict_str(c: std.json.Cursor) -> Option<str> {
 priv fn check_keys(obj: std.json.Cursor, count: u64, top: bool) fails { InvalidRequest } {
     let kind = obj.kind() ?? fail InvalidRequest {}
     if kind != std.json.Kind.Object { fail InvalidRequest {} }
-    let cur = obj.clone()
+    let cur = obj
     let seen = Set.new<str>()
     loop () {
         let nf = cur.next_field() catch { std.json.Bad { .. } => fail InvalidRequest {} }
@@ -247,7 +247,7 @@ pub fn json_escape_str(s: str) -> str {
         else if c == 9 { out.push_str("\\t") }
         else if c >= 32 { out.push_byte(c) }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    out.to_str() ?? ""
 }
 
 pub fn ok_response_json(id: str, result_raw_json: str) -> str {

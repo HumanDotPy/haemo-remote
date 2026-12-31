@@ -253,10 +253,7 @@ priv fn load_recent_audit_lines(audit_p: str, mesh_audit_p: str) -> Vec<str> nee
         let p = paths[pi]
         let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
         if !ex { continue }
-        let txt = std.sys.Fs.read_text(p) catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => ""
-        }
+        let txt = std.sys.Fs.read_text(p) ?? continue
         let lines = txt.lines()
         let start = if lines.len() > 8 { lines.len() - 8 } else { 0 }
         let tag = if pi == 0 { "[MESH] " } else { "[SESS] " }
