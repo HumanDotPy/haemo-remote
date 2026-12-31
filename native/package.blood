@@ -120,6 +120,7 @@ Package {
             "haemo_ui_banner_start",
             "haemo_ui_banner_is_revoked",
             "haemo_ui_banner_poll_window",
+            "haemo_ui_banner_watch",
             "haemo_ui_banner_stop",
             "haemo_viewer_open",
             "haemo_viewer_present",

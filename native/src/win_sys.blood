@@ -224,6 +224,7 @@ pub shareable extern service WinShim {
     fn banner_start(status_text: [u8]) -> u64 = "haemo_ui_banner_start";
     fn banner_is_revoked(h: u64) -> i32 = "haemo_ui_banner_is_revoked";
     fn banner_poll_window(h: u64, mut out_hwnd1: [u64]) -> i32 = "haemo_ui_banner_poll_window";
+    fn banner_watch(h: u64, peer: u64) = "haemo_ui_banner_watch";
     fn banner_stop(h: u64) = "haemo_ui_banner_stop";
 
     fn viewer_open(title: [u8]) -> u64 = "haemo_viewer_open";

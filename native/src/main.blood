@@ -204,6 +204,7 @@ priv fn handle_one_host_connection(
     let banner: u64 = if !is_enrolled && !mesh_mode_on {
         WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
     } else { 0 }
+    if banner != 0 { WinShim.banner_watch(banner, cs) }
     eng.banner = if is_enrolled || mesh_mode_on { BannerPolicy.MeshOnly } else { BannerPolicy.Attended { handle: banner } }
     eng.yield_local_ms = 250
     let win_poll_out: Vec<u64> = [0]
@@ -247,6 +248,11 @@ priv fn handle_one_host_connection(
             }
         }
         let f = tls_recv_frame(tls)
+        // A STOP while blocked can wake recv with EOF. Revoke and audit first.
+        if !require_visibility(mut eng, true) {
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("revoked"))
+            break
+        }
         if !f.ok { break }
         if f.channel == CHAN_CONTROL && f.kind == KIND_REVOKE {
             file_recv_abort(mut file_rx)
@@ -256,6 +262,7 @@ priv fn handle_one_host_connection(
         }
         if f.channel != CHAN_MESH && eng.banner is .MeshOnly {
             banner = WinShim.banner_start(std.bytes.of_str("Haemo Host Active | Peer: $short_fp..."))
+            if banner != 0 { WinShim.banner_watch(banner, cs) }
             eng.banner = .Attended { handle: banner }
         }
         // Receive may have blocked while the user pressed STOP.
