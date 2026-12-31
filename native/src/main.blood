@@ -129,7 +129,8 @@ priv fn sync_mesh_cua_grant_windows(mut eng: HostEngine, mpol: OwnerPolicy, peer
 priv fn handle_one_host_connection(
     cs: u64, id: u64, device_name: str, auto_approve: bool, trust_path: str, audit_path: str,
     synth_hwnd: u64, allow_win_title: str, allow_all_wins: bool,
-    eff_mesh_pol: str, eff_mesh_aud: str, mesh_mu: std.sync.Mutex<MeshRuntime>
+    eff_mesh_pol: str, eff_mesh_aud: str, mesh_mu: std.sync.Mutex<MeshRuntime>,
+    support_store_path: str, support_mu: std.sync.Mutex<i32>, test_consent_mode: str
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, WinDll, WinShim, std.Unsafe } {
     let tls = WinShim.tls_accept(cs, id, 15000)
     if tls == 0 {
@@ -137,7 +138,7 @@ priv fn handle_one_host_connection(
         return
     }
     let peer_fp = tls_peer_fp_str(tls)
-    let ver = tls_handshake_hello_server(tls)
+    let (ver, wants_support) = tls_handshake_hello_server_ex(tls)
     if ver != 1 {
         WinShim.tls_close(tls)
         return
@@ -151,7 +152,86 @@ priv fn handle_one_host_connection(
     let enrolled = trust_lookup_active(trust, peer_fp, 0)
     let is_enrolled = enrolled.is_some()
     let approved = false
-    if enrolled is .Some(ep) {
+    if wants_support {
+        // One-time remote support invite path (L2-03):
+        // Strictly separated from durable Remote Veins / mesh enrollment; ALWAYS enforces
+        // cryptographic binding, single-use replay protection, expiry, disallowed scopes,
+        // and explicit visible host approval (code alone NEVER authorizes control).
+        is_enrolled = false
+        mesh_mode_on = false
+        let host_fp = identity_fp_str(id)
+        let rf = tls_recv_frame(tls)
+        if !rf.ok || rf.channel != CHAN_CONTROL || rf.kind != KIND_INVITE_REDEEM {
+            let err_r = InviteRedeemResponse {
+                ok: false, error: "expected_invite_redeem", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+                granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+            }
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(err_r)))
+            audit_record(audit_path, peer_fp, "support-viewer", "deny_support_invite", "invite.redeem", "expected_invite_redeem")
+            WinShim.tls_close(tls)
+            return
+        }
+        let req_opt = try std.json.decode_bytes<InviteRedeemRequest>(rf.payload)
+        let .Ok(req) = req_opt else {
+            let err_r = InviteRedeemResponse {
+                ok: false, error: "malformed_invite_redeem", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+                granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+            }
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(err_r)))
+            audit_record(audit_path, peer_fp, "support-viewer", "deny_support_invite", "invite.redeem", "malformed_invite_redeem")
+            WinShim.tls_close(tls)
+            return
+        }
+        let now_s = win_now_unix_s()
+        let pre_ok = false
+        let pre_code = ""
+        let pre_resp = InviteRedeemResponse {
+            ok: false, error: "invite_not_found", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+        support_mu.with { mut _guard =>
+            let st = support_store_load(support_store_path, 20)
+            let (ok_p, _, sc) = support_store_precheck(st, req, host_fp, peer_fp, now_s)
+            if ok_p {
+                pre_ok = true
+                pre_code = sc
+            } else {
+                pre_resp = support_store_redeem(mut st, req, host_fp, peer_fp, false, now_s)
+                let _ = support_store_save(support_store_path, st)
+            }
+        }
+        if !pre_ok {
+            let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(pre_resp)))
+            audit_record(audit_path, peer_fp, req.viewer_name, "deny_support_invite", "invite.redeem", pre_resp.error)
+            WinShim.tls_close(tls)
+            return
+        }
+        let user_approved = if test_consent_mode == "approve" {
+            true
+        } else if test_consent_mode == "deny" {
+            false
+        } else {
+            prompt_support_invite_consent(pre_code, peer_fp, req.viewer_name)
+        }
+        let final_resp = InviteRedeemResponse {
+            ok: false, error: "host_approval_required_or_denied", session_id: "", mode: PRODUCT_MODE_ATTENDED,
+            granted_scopes: [], durable_enrollment: false, expires_unix_s: 0
+        }
+        support_mu.with { mut _guard =>
+            let st = support_store_load(support_store_path, 20)
+            final_resp = support_store_redeem(mut st, req, host_fp, peer_fp, user_approved, win_now_unix_s())
+            let _ = support_store_save(support_store_path, st)
+        }
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_INVITE_RESULT, std.bytes.of_str(std.json.encode(final_resp)))
+        if !final_resp.ok {
+            audit_record(audit_path, peer_fp, req.viewer_name, "deny_support_invite", "invite.redeem", final_resp.error)
+            WinShim.tls_close(tls)
+            return
+        }
+        approved = true
+        granted_scopes = ["connect", "view"]
+        audit_record(audit_path, peer_fp, req.viewer_name, "allow_support_invite", "invite.redeem", "view_only")
+    } else if enrolled is .Some(ep) {
         approved = true
         granted_scopes = ep.scopes
         audit_record(audit_path, peer_fp, ep.actor, "allow_enrolled", "session.consent", "ok")
@@ -564,6 +644,16 @@ priv fn handle_one_host_connection(
 }
 
 pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool, trust_path: str, audit_path: str, max_conns: u64, demo_target: bool, allow_win_title: str, allow_all_wins: bool, mesh_policy_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinDll, WinShim, std.Unsafe } {
+    run_host_server_ex(bind_ip, port, device_name, persisted, auto_approve, trust_path, audit_path, max_conns, demo_target, allow_win_title, allow_all_wins, mesh_policy_path, "", "", 0, "", "")
+}
+
+pub fn run_host_server_ex(
+    bind_ip: str, port: u16, device_name: str, persisted: bool, auto_approve: bool,
+    trust_path: str, audit_path: str, max_conns: u64, demo_target: bool,
+    allow_win_title: str, allow_all_wins: bool, mesh_policy_path: str,
+    support_store_path: str, relay_rv_host: str, relay_rv_port: u16, relay_token: str,
+    test_consent_mode: str
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinDll, WinShim, std.Unsafe } {
     if !is_safe_bind_ipv4(bind_ip) {
         std.sys.Stdio.eprintln("error: refusing unsafe bind IP '$bind_ip' (only loopback, Tailscale 100.64.0.0/10, or private LAN allowed)")
         return 1
@@ -588,12 +678,25 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
 
     let eff_mesh_pol = if mesh_policy_path.is_empty() { default_mesh_policy_path() } else { mesh_policy_path.clone() }
     let eff_mesh_aud = default_mesh_audit_path()
+    let eff_sup_store = if support_store_path.is_empty() { default_support_store_path() } else { support_store_path.clone() }
     let mesh_mu = std.sync.Mutex.new(mesh_runtime_new(device_name.clone(), eff_mesh_pol.clone(), eff_mesh_aud.clone()))
+    let support_mu = std.sync.Mutex.new(0i32)
 
     scope(max_concurrency = 16) {
         let active = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Optional blind-relay host listener task for cross-network support invites
+        if !relay_rv_host.is_empty() && relay_rv_port > 0 && !relay_token.is_empty() {
+            let rtk = fork {
+                let rs = rdv_dial_relay_socket(relay_rv_host, relay_rv_port, relay_token, "host", 15000)
+                if rs != 0 {
+                    handle_one_host_connection(rs, id, device_name, auto_approve, trust_path, audit_path, synth_hwnd, allow_win_title, allow_all_wins, eff_mesh_pol, eff_mesh_aud, mesh_mu, eff_sup_store, support_mu, test_consent_mode)
+                }
+            }
+            active.push_linear(move rtk)
+        }
         let served: u64 = 0
-        while max_conns == 0 || served < max_conns {
+        let skip_direct = !relay_rv_host.is_empty() && relay_rv_port > 0 && !relay_token.is_empty() && max_conns == 1
+        while !skip_direct && (max_conns == 0 || served < max_conns) {
             let cs = tcp_accept_one(lsock)
             if cs == 0 { break }
             served += 1
@@ -613,12 +716,13 @@ pub fn run_host_server(bind_ip: str, port: u16, device_name: str, persisted: boo
             }
             still.drain_with { move t => std.tasks.Task.join_ok(move t) }
             let tk = fork {
-                handle_one_host_connection(cs, id, device_name, auto_approve, trust_path, audit_path, synth_hwnd, allow_win_title, allow_all_wins, eff_mesh_pol, eff_mesh_aud, mesh_mu)
+                handle_one_host_connection(cs, id, device_name, auto_approve, trust_path, audit_path, synth_hwnd, allow_win_title, allow_all_wins, eff_mesh_pol, eff_mesh_aud, mesh_mu, eff_sup_store, support_mu, test_consent_mode)
             }
             active.push_linear(move tk)
         }
         active.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
+    let _ = std.sync.Mutex.into_inner(move support_mu)
     let _ = std.sync.Mutex.into_inner(move mesh_mu)
 
     if synth_h != 0 { WinShim.synth_close(synth_h) }
@@ -1090,6 +1194,165 @@ pub fn run_connect_client(host_ip: str, port: u16, client_name: str, device_name
         let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("client_done"))
         WinShim.tls_close(tls)
     }
+    WinShim.identity_destroy(id)
+    0
+}
+
+// Production one-time remote support client (L2-03):
+// Accepts a clickable `haemo://support/...` link OR a bare `XXX-XXX-XXX` short code,
+// verifies expiry, resolves signed RendezvousOffer (when configured), dials direct-first
+// with blind-relay fallback over pinned Schannel mTLS 1.3, redeems via KIND_INVITE_REDEEM,
+// and opens a view-only attended_support session ONLY after explicit host approval.
+pub fn run_connect_support(
+    raw_input: str, client_name: str, rv_override_host: str, rv_override_port: u16,
+    transport_mode_override: str, req_mode_override: str, req_scopes_csv: str,
+    cmd_method: str, cmd_args: str, pin_override: str
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, WinDll, WinShim } {
+    let parsed = parse_any_connect_input(raw_input)
+    if !parsed.ok || !parsed.is_v2_support {
+        std.sys.Stdio.eprintln("error: invalid support link or code: ${parsed.error}")
+        return 2
+    }
+    let now_s = win_now_unix_s()
+    if is_parsed_support_expired(parsed, now_s) {
+        std.sys.Stdio.eprintln("error: support invite expired (exp=${parsed.expires_unix_s}, now=$now_s)")
+        return 2
+    }
+    let .Some(norm_code) = normalize_support_code(parsed.short_code) else {
+        std.sys.Stdio.eprintln("error: invalid short support code")
+        return 2
+    }
+    let code_hash = support_code_hash(norm_code)
+    let cfg = transport_settings_load(default_settings_path())
+    if !transport_mode_override.is_empty() { cfg.transport_mode = transport_mode_override.clone() }
+    let eff_rv_host = if !rv_override_host.is_empty() { rv_override_host.clone() }
+        else if !parsed.rendezvous_host.is_empty() { parsed.rendezvous_host.clone() }
+        else { cfg.rendezvous_host.clone() }
+    let eff_rv_port = if rv_override_port > 0 { rv_override_port }
+        else if parsed.rendezvous_port > 0 { parsed.rendezvous_port }
+        else { cfg.rendezvous_port }
+
+    let offer = RendezvousOffer {
+        session_id: parsed.invite_id.clone(),
+        code_hash: code_hash.clone(),
+        host_name: parsed.host_name.clone(),
+        host_fp: parsed.host_fp.clone(),
+        host_pub_hex: "",
+        candidates: [],
+        relay_host: "",
+        relay_port: 0,
+        relay_token: "",
+        expires_unix_s: if parsed.expires_unix_s > 0 { parsed.expires_unix_s } else { now_s + 300 },
+        single_use: true,
+        sig_hex: ""
+    }
+    if !eff_rv_host.is_empty() && eff_rv_port > 0 {
+        let lookup_key = if !parsed.invite_id.is_empty() { parsed.invite_id.clone() } else { code_hash.clone() }
+        let (lk_opt, lk_err) = rdv_client_lookup(eff_rv_host, eff_rv_port, lookup_key, parsed.host_fp)
+        if lk_opt is .Some(found_offer) {
+            offer = found_offer
+        } else if !parsed.direct_ip.is_empty() && parsed.direct_port > 0 && is_valid_spki_pin(parsed.host_fp) && cfg.transport_mode != "relay_only" {
+            // Link carried a direct candidate + 64-hex pin; fall back to direct candidate if rendezvous was unreachable
+            offer.candidates.push(IceCandidate { kind: "host", ip: parsed.direct_ip.clone(), port: parsed.direct_port, priority: 120 })
+        } else {
+            std.sys.Stdio.eprintln("error: rendezvous lookup failed ($lk_err)")
+            return 1
+        }
+    } else if !parsed.direct_ip.is_empty() && parsed.direct_port > 0 && is_valid_spki_pin(parsed.host_fp) {
+        offer.candidates.push(IceCandidate { kind: "host", ip: parsed.direct_ip.clone(), port: parsed.direct_port, priority: 120 })
+    } else {
+        std.sys.Stdio.eprintln("error: short code requires a configured rendezvous server (--rv-host/--rv-port or settings.json)")
+        return 2
+    }
+
+    let expected_fp = if !pin_override.is_empty() { normalize_spki_pin(pin_override) }
+        else if !parsed.host_fp.is_empty() { normalize_spki_pin(parsed.host_fp) }
+        else { normalize_spki_pin(offer.host_fp) }
+    if expected_fp.is_empty() {
+        std.sys.Stdio.eprintln("error: missing valid 64-hex host SPKI pin after offer resolution")
+        return 2
+    }
+    let id = WinShim.identity_create(std.bytes.of_str(client_name), 1)
+    if id == 0 {
+        std.sys.Stdio.eprintln("error: failed to load/create CNG identity '$client_name'")
+        return 1
+    }
+    let viewer_fp = identity_fp_str(id)
+    let conn = dial_cross_network_mtls(offer, cfg, id, expected_fp)
+    if !conn.ok || conn.tls == 0 {
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: support dial failed (${conn.error})")
+        return 1
+    }
+    let tls = conn.tls
+    if !tls_handshake_hello_client_support(tls) {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: host does not support support_invite handshake")
+        return 1
+    }
+
+    let eff_iid = if !offer.session_id.is_empty() { offer.session_id.clone() } else { parsed.invite_id.clone() }
+    let eff_mode = if req_mode_override.is_empty() { PRODUCT_MODE_ATTENDED } else { req_mode_override.clone() }
+    let req_scopes: Vec<str> = if req_scopes_csv.is_empty() { ["connect", "view"] } else { req_scopes_csv.split(",") }
+    let bmac = compute_invite_binding_mac(eff_iid, norm_code, conn.peer_fp, viewer_fp)
+    let redeem_req = InviteRedeemRequest {
+        invite_id: eff_iid,
+        code_hash,
+        viewer_name: client_name.clone(),
+        viewer_fp: viewer_fp.clone(),
+        binding_mac: bmac,
+        requested_mode: eff_mode,
+        requested_scopes: req_scopes
+    }
+    if !tls_send_frame(tls, CHAN_CONTROL, KIND_INVITE_REDEEM, std.bytes.of_str(std.json.encode(redeem_req))) {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: failed to send invite redeem request")
+        return 1
+    }
+    let rr = tls_recv_frame(tls)
+    if !rr.ok || rr.channel != CHAN_CONTROL || rr.kind != KIND_INVITE_RESULT {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: missing invite redeem response from host")
+        return 1
+    }
+    let r_res = try std.json.decode_bytes<InviteRedeemResponse>(rr.payload)
+    let .Ok(resp) = r_res else {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: malformed invite redeem response")
+        return 1
+    }
+    if !resp.ok || resp.durable_enrollment || resp.mode != PRODUCT_MODE_ATTENDED {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        std.sys.Stdio.eprintln("error: support invite denied (${resp.error})")
+        return 1
+    }
+
+    print_out("support_connected path=${conn.path_kind} host_fp=${conn.peer_fp} session=${resp.session_id} mode=${resp.mode} durable_enrollment=false\n")
+    let req_open = "{\"method\":\"session.open\",\"params\":{\"version\":\"1\",\"id\":\"sup_open\",\"ttlMs\":10000,\"args\":{\"device\":\"${json_escape_str(offer.host_name)}\"}}}"
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req_open))
+    let r1 = tls_recv_frame(tls)
+    let r1_s = std.text.from_utf8(r1.payload) catch { std.Malformed { .. } => "" }
+    print_out("session.open -> $r1_s\n")
+    let sid = extract_result_session(r1_s)
+    if sid.is_empty() {
+        WinShim.tls_close(tls)
+        WinShim.identity_destroy(id)
+        return 1
+    }
+    if !cmd_method.is_empty() {
+        let req = "{\"method\":\"${json_escape_str(cmd_method)}\",\"params\":{\"version\":\"1\",\"id\":\"sup_cmd\",\"ttlMs\":15000,\"session\":\"${json_escape_str(sid)}\",\"args\":$cmd_args}}"
+        let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REQUEST, std.bytes.of_str(req))
+        let cr = tls_recv_frame(tls)
+        let cr_s = std.text.from_utf8(cr.payload) catch { std.Malformed { .. } => "" }
+        print_out("$cmd_method -> $cr_s\n")
+    }
+    let _ = tls_send_frame(tls, CHAN_CONTROL, KIND_REVOKE, std.bytes.of_str("support_client_done"))
+    WinShim.tls_close(tls)
     WinShim.identity_destroy(id)
     0
 }
@@ -2864,6 +3127,11 @@ pub fn main() -> u8 {
                         let trust_p = ""
                         let audit_p = ""
                         let mesh_pol_p = ""
+                        let sup_store_p = ""
+                        let relay_rv_h = ""
+                        let relay_rv_p: u16 = 0
+                        let relay_tok = ""
+                        let test_consent = ""
                         let i: u64 = 1
                         while i < args.len() {
                             if args[i] == "--bind" && i + 1 < args.len() {
@@ -2875,6 +3143,9 @@ pub fn main() -> u8 {
                                 dev_name = args[i + 1].clone(); persisted = true; i += 2
                             } else if args[i] == "--loop" {
                                 max_c = 0; i += 1
+                            } else if args[i] == "--max-conns" && i + 1 < args.len() {
+                                max_c = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+                                i += 2
                             } else if args[i] == "--demo-target" {
                                 demo_t = true; i += 1
                             } else if args[i] == "--allow-window-title" && i + 1 < args.len() {
@@ -2889,13 +3160,22 @@ pub fn main() -> u8 {
                                 audit_p = args[i + 1].clone(); i += 2
                             } else if args[i] == "--mesh-policy" && i + 1 < args.len() {
                                 mesh_pol_p = args[i + 1].clone(); i += 2
+                            } else if args[i] == "--support-store" && i + 1 < args.len() {
+                                sup_store_p = args[i + 1].clone(); i += 2
+                            } else if args[i] == "--relay-bridge" && i + 3 < args.len() {
+                                relay_rv_h = args[i + 1].clone()
+                                relay_rv_p = (std.num.parse_u64(args[i + 2]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16()
+                                relay_tok = args[i + 3].clone()
+                                i += 4
+                            } else if args[i] == "--test-consent" && i + 1 < args.len() {
+                                test_consent = args[i + 1].clone(); i += 2
                             } else { i += 1 }
                         }
-                        return run_host_server(bind_ip, port, dev_name, persisted, auto_ok, trust_p, audit_p, max_c, demo_t, allow_wt, allow_all_w, mesh_pol_p)
+                        return run_host_server_ex(bind_ip, port, dev_name, persisted, auto_ok, trust_p, audit_p, max_c, demo_t, allow_wt, allow_all_w, mesh_pol_p, sup_store_p, relay_rv_h, relay_rv_p, relay_tok, test_consent)
                     }
                     if cmd == "connect" {
                         if args.len() < 2 {
-                            std.sys.Stdio.eprintln("Usage: haemo connect <IP> <PORT> [--name ID] [--device DEV] [--pin FP] [--view] [--input] [--audio] [--codec auto|h264|hrm1]  OR  haemo connect --invite haemo://...")
+                            std.sys.Stdio.eprintln("Usage: haemo connect <IP> <PORT> --pin <64-HEX> [--name ID] [--device DEV] [--view] [--input] [--audio] [--codec auto|h264|hrm1]  OR  haemo connect --invite haemo://...  OR  haemo connect --support <LINK_OR_CODE>")
                             return 2
                         }
                         let host_ip = ""
@@ -2903,6 +3183,12 @@ pub fn main() -> u8 {
                         let client_name = "zerorequiem"
                         let dev_name = "raider"
                         let pin = ""
+                        let support_in = ""
+                        let rv_h = ""
+                        let rv_p: u16 = 0
+                        let tmode = ""
+                        let req_mode = ""
+                        let req_scopes = ""
                         let view = false
                         let allow_in = false
                         let codec_mode = "auto"
@@ -2914,13 +3200,26 @@ pub fn main() -> u8 {
                         let send_file = ""
                         let want_aud = false
                         let i: u64 = 1
-                        if args[1] != "--invite" && args.len() >= 3 && !args[1].starts_with("--") {
+                        if args[1] != "--invite" && args[1] != "--support" && args.len() >= 3 && !args[1].starts_with("--") {
                             host_ip = args[1].clone()
                             port = (std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16()
                             i = 3
                         }
                         while i < args.len() {
-                            if args[i] == "--invite" && i + 1 < args.len() {
+                            if args[i] == "--support" && i + 1 < args.len() {
+                                support_in = args[i + 1].clone(); i += 2
+                            }
+                            else if args[i] == "--rv-host" && i + 1 < args.len() { rv_h = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--rv-port" && i + 1 < args.len() { rv_p = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u16(); i += 2 }
+                            else if args[i] == "--mode" && i + 1 < args.len() { tmode = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--request-mode" && i + 1 < args.len() { req_mode = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--request-scopes" && i + 1 < args.len() { req_scopes = args[i + 1].clone(); i += 2 }
+                            else if args[i] == "--invite" && i + 1 < args.len() {
+                                if args[i + 1].trim().starts_with("haemo://support/") {
+                                    support_in = args[i + 1].clone()
+                                    i += 2
+                                    continue
+                                }
                                 let inv = parse_invite_link(args[i + 1])
                                 if !inv.ok {
                                     std.sys.Stdio.eprintln("error: invalid invite: ${inv.error}")
@@ -2947,8 +3246,11 @@ pub fn main() -> u8 {
                             else if args[i] == "--send-file" && i + 1 < args.len() { send_file = args[i + 1].clone(); i += 2 }
                             else { i += 1 }
                         }
+                        if !support_in.is_empty() {
+                            return run_connect_support(support_in, client_name, rv_h, rv_p, tmode, req_mode, req_scopes, c_method, c_args, pin)
+                        }
                         if host_ip.is_empty() || port == 0 {
-                            std.sys.Stdio.eprintln("error: missing host IP/port (pass <IP> <PORT> or --invite haemo://...)")
+                            std.sys.Stdio.eprintln("error: missing host IP/port (pass <IP> <PORT> --pin <FP>, --invite haemo://..., or --support <LINK_OR_CODE>)")
                             return 2
                         }
                         return run_connect_client(host_ip, port, client_name, dev_name, pin, view, allow_in, codec_mode, c_method, c_args, save_cap, clip_send, clip_get, send_file, want_aud)
@@ -2993,28 +3295,58 @@ pub fn main() -> u8 {
                     }
                     if cmd == "support-invite" {
                         let inv_name = std.sys.Env.var("COMPUTERNAME") ?? "haemo-local"
+                        let id_name = "haemo-local"
                         let cfg = transport_settings_load(default_settings_path())
                         let inv_ip = detect_preferred_bind_ipv4()
                         let inv_port: u16 = 7443
                         let ttl_s: u64 = SUPPORT_INVITE_DEFAULT_TTL_S
                         let rv_h = cfg.rendezvous_host.clone()
                         let rv_p = cfg.rendezvous_port
+                        let explicit_rv = false
+                        let store_p = default_support_store_path()
                         let i: u64 = 1
                         while i < args.len() {
-                            if args[i] == "--name" && i + 1 < args.len() { inv_name = args[i + 1].clone(); i += 2 }
+                            if args[i] == "--name" && i + 1 < args.len() { inv_name = args[i + 1].clone(); id_name = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--ip" && i + 1 < args.len() { inv_ip = args[i + 1].clone(); i += 2 }
                             else if args[i] == "--port" && i + 1 < args.len() { inv_port = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 7443, std.Overflow { .. } => 7443 }).to_u16(); i += 2 }
                             else if args[i] == "--ttl" && i + 1 < args.len() { ttl_s = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => SUPPORT_INVITE_DEFAULT_TTL_S, std.Overflow { .. } => SUPPORT_INVITE_DEFAULT_TTL_S }; i += 2 }
-                            else if args[i] == "--rv-host" && i + 1 < args.len() { rv_h = args[i + 1].clone(); i += 2 }
-                            else if args[i] == "--rv-port" && i + 1 < args.len() { rv_p = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 7444, std.Overflow { .. } => 7444 }).to_u16(); i += 2 }
+                            else if args[i] == "--rv-host" && i + 1 < args.len() { rv_h = args[i + 1].clone(); explicit_rv = true; i += 2 }
+                            else if args[i] == "--rv-port" && i + 1 < args.len() { rv_p = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => 7444, std.Overflow { .. } => 7444 }).to_u16(); explicit_rv = true; i += 2 }
+                            else if args[i] == "--support-store" && i + 1 < args.len() { store_p = args[i + 1].clone(); i += 2 }
                             else { i += 1 }
                         }
-                        let lid = WinShim.identity_create(std.bytes.of_str("haemo-local"), 1)
-                        let lfp = if lid != 0 { identity_fp_str(lid) } else { "" }
-                        if lid != 0 { WinShim.identity_destroy(lid) }
+                        let lid = WinShim.identity_create(std.bytes.of_str(id_name), 1)
+                        if lid == 0 {
+                            std.sys.Stdio.eprintln("error: failed to load CNG host identity '$id_name'")
+                            return 1
+                        }
+                        let lfp = identity_fp_str(lid)
                         let inv = create_support_invite(inv_name, lfp, inv_ip, inv_port, rv_h, rv_p, ttl_s, win_now_unix_s())
+                        let st = support_store_load(store_p, 20)
+                        support_store_register(mut st, inv.clone())
+                        let saved = support_store_save(store_p, st)
+                        let reg_rv = false
+                        let reg_err = ""
+                        if !rv_h.is_empty() && rv_p > 0 {
+                            if build_signed_offer_for_invite(lid, inv.clone()) is .Some(signed_o) {
+                                let (rok, rerr) = rdv_client_register(rv_h, rv_p, signed_o)
+                                reg_rv = rok
+                                reg_err = rerr
+                            } else {
+                                reg_err = "offer_sign_failed"
+                            }
+                        }
+                        WinShim.identity_destroy(lid)
+                        if !saved {
+                            std.sys.Stdio.eprintln("error: failed to persist support invite store '$store_p'")
+                            return 1
+                        }
+                        if explicit_rv && !reg_rv {
+                            std.sys.Stdio.eprintln("error: failed to register support invite with rendezvous $rv_h:$rv_p ($reg_err)")
+                            return 1
+                        }
                         let link = format_support_invite_link(inv)
-                        print_out("{\"invite_id\":\"${inv.invite_id}\",\"short_code\":\"${inv.short_code}\",\"invite_link\":\"$link\",\"expires_unix_s\":${inv.expires_unix_s},\"mode\":\"attended_support\",\"durable_enrollment\":false}\n")
+                        print_out("{\"invite_id\":\"${inv.invite_id}\",\"short_code\":\"${inv.short_code}\",\"invite_link\":\"$link\",\"relay_token\":\"${inv.relay_token}\",\"expires_unix_s\":${inv.expires_unix_s},\"registered_store\":true,\"registered_rendezvous\":$reg_rv,\"mode\":\"attended_support\",\"durable_enrollment\":false}\n")
                         return 0
                     }
                     if cmd == "stun-probe" && args.len() >= 3 {

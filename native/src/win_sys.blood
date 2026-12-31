@@ -998,6 +998,17 @@ pub fn prompt_attended_consent(peer_fp: str, scopes_csv: str) -> bool needs { Wi
     res == 6 // IDYES
 }
 
+pub fn prompt_support_invite_consent(short_code: str, viewer_fp: str, viewer_name: str) -> bool needs { WinDll } {
+    let short_fp = if viewer_fp.len() > 16 { viewer_fp[0..16].clone() } else { viewer_fp.clone() }
+    let vname = if viewer_name.is_empty() { "unknown-viewer" } else { viewer_name.clone() }
+    let msg = "Haemo Remote - One-Time Support Approval\n\nSupport Code: $short_code\nViewer: $vname\nViewer SPKI SHA-256: $short_fp...\nGranted Access: View-Only (connect, view)\n\nNO Remote Veins enrollment, NO mesh, filesystem, agent, compute, CUA, or admin access will be granted.\n\nApprove this one-time session? (Revoke anytime via STOP banner or Ctrl+Alt+Shift+End.)"
+    let cap = "Haemo Remote - Support Session Consent"
+    let wmsg = std.sys.utf8_to_utf16_nul(msg)
+    let wcap = std.sys.utf8_to_utf16_nul(cap)
+    let res = WinDll.message_box_w(0, wmsg, wcap, 0x00050124)
+    res == 6 // IDYES
+}
+
 // Separate direction-specific consent prompt for clipboard/file transfers (never auto-executes, previews kind/size/name)
 pub fn prompt_transfer_consent(peer_fp: str, kind: str, direction: str, name: str, byte_len: u64) -> bool needs { WinDll } {
     let short_fp = if peer_fp.len() > 16 { peer_fp[0..16].clone() } else { peer_fp.clone() }

@@ -83,8 +83,10 @@ pub struct SupportSession {
 
 pub struct SupportInviteStore {
     pub invites_by_id: Map<str, SupportInvite>
+    pub invite_ids: Vec<str>
     pub id_by_code_hash: Map<str, str>
     pub consumed_ids: Set<str>
+    pub consumed_list: Vec<str>
     pub sessions: Map<str, SupportSession>
     pub fail_window_s: u64
     pub fail_count: u64
@@ -94,8 +96,10 @@ pub struct SupportInviteStore {
 pub fn support_store_new(max_fails_per_min: u64) -> SupportInviteStore {
     SupportInviteStore {
         invites_by_id: Map.new<str, SupportInvite>(),
+        invite_ids: [],
         id_by_code_hash: Map.new<str, str>(),
         consumed_ids: Set.new<str>(),
+        consumed_list: [],
         sessions: Map.new<str, SupportSession>(),
         fail_window_s: 0,
         fail_count: 0,
@@ -177,16 +181,120 @@ pub fn create_support_invite(
     }
 }
 
+@derive(std.Json)
+pub struct SupportInviteStoreDisk {
+    pub invites: Vec<SupportInvite>
+    pub consumed_ids: Vec<str>
+    pub fail_window_s: u64
+    pub fail_count: u64
+}
+
+pub fn default_support_store_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "${default_config_dir()}\\support-invites.json"
+}
+
+pub fn support_store_load(path: str, max_fails_per_min: u64) -> SupportInviteStore needs { std.sys.Fs } {
+    let st = support_store_new(max_fails_per_min)
+    if path.is_empty() { return st }
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ex { return st }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return st,
+        std.Malformed { .. } => return st
+    }
+    let disk = std.json.decode<SupportInviteStoreDisk>(txt) catch {
+        std.json.Bad { .. } => return st
+    }
+    for inv in disk.invites {
+        if !st.invites_by_id.contains(inv.invite_id) {
+            st.invite_ids.push(inv.invite_id.clone())
+        }
+        st.invites_by_id.insert(inv.invite_id.clone(), inv.clone())
+        st.id_by_code_hash.insert(inv.code_hash.clone(), inv.invite_id.clone())
+    }
+    for cid in disk.consumed_ids {
+        if st.consumed_ids.insert(cid.clone()) {
+            st.consumed_list.push(cid.clone())
+        }
+    }
+    st.fail_window_s = disk.fail_window_s
+    st.fail_count = disk.fail_count
+    st
+}
+
+pub fn support_store_save(path: str, st: SupportInviteStore) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let invs = Vec.new<SupportInvite>()
+    for iid in st.invite_ids {
+        if st.invites_by_id.lookup(iid) is .Some(inv) {
+            invs.push(inv.clone())
+        }
+    }
+    let disk = SupportInviteStoreDisk {
+        invites: invs,
+        consumed_ids: st.consumed_list.clone(),
+        fail_window_s: st.fail_window_s,
+        fail_count: st.fail_count
+    }
+    let _ = try std.sys.write_text(path, std.json.encode(disk))
+    true
+}
+
+pub fn support_store_revoke_invite(mut st: SupportInviteStore, invite_id: str) -> bool {
+    let .Some(inv) = st.invites_by_id.lookup(invite_id) else { return false }
+    inv.revoked = true
+    st.invites_by_id.insert(invite_id.clone(), inv)
+    true
+}
+
+pub fn build_signed_offer_for_invite(host_id: u64, inv: SupportInvite) -> Option<RendezvousOffer> needs { WinDll, WinShim } {
+    let cands = Vec.new<IceCandidate>()
+    if is_valid_dial_ipv4(inv.direct_ip) && inv.direct_port > 0 {
+        let kind = if inv.direct_ip.starts_with("100.") { "tailscale" } else { "host" }
+        let prio: u32 = if kind == "tailscale" { 126 } else { 120 }
+        cands.push(IceCandidate { kind, ip: inv.direct_ip.clone(), port: inv.direct_port, priority: prio })
+    }
+    if is_valid_dial_ipv4(inv.rendezvous_host) && inv.rendezvous_port > 0 {
+        cands.push(IceCandidate { kind: "relay", ip: inv.rendezvous_host.clone(), port: inv.rendezvous_port, priority: 10 })
+    }
+    let offer = RendezvousOffer {
+        session_id: inv.invite_id.clone(),
+        code_hash: inv.code_hash.clone(),
+        host_name: inv.host_name.clone(),
+        host_fp: inv.host_fp.clone(),
+        host_pub_hex: "",
+        candidates: cands,
+        relay_host: inv.rendezvous_host.clone(),
+        relay_port: inv.rendezvous_port,
+        relay_token: inv.relay_token.clone(),
+        expires_unix_s: inv.expires_unix_s,
+        single_use: true,
+        sig_hex: ""
+    }
+    sign_rendezvous_offer(host_id, move offer)
+}
+
+pub fn is_parsed_support_expired(p: ParsedSupportInvite, now_s: u64) -> bool {
+    p.expires_unix_s > 0 && p.expires_unix_s <= now_s
+}
+
 pub fn support_store_register(mut st: SupportInviteStore, inv: SupportInvite) {
     let iid = inv.invite_id.clone()
     let ch = inv.code_hash.clone()
+    if !st.invites_by_id.contains(iid) {
+        st.invite_ids.push(iid.clone())
+    }
     st.invites_by_id.insert(iid.clone(), inv.clone())
     st.id_by_code_hash.insert(ch, iid)
 }
 
 pub fn format_support_invite_link(inv: SupportInvite) -> str {
     let b = std.bytes.Bytes.new()
+    let clean_n = inv.host_name.trim().replace(" ", "-").replace("&", "").replace("=", "").replace("?", "")
     b.push_str("haemo://support/${inv.invite_id}?fp=${inv.host_fp}&c=${inv.short_code}&exp=${inv.expires_unix_s}")
+    if !clean_n.is_empty() {
+        b.push_str("&n=$clean_n")
+    }
     if !inv.direct_ip.is_empty() && inv.direct_port > 0 {
         b.push_str("&d=${inv.direct_ip}:${inv.direct_port}")
     }
@@ -222,6 +330,7 @@ pub fn parse_any_connect_input(raw: str) -> ParsedSupportInvite {
         let query = rest[(qpos + 1)..rest.len()].clone()
         let fp = ""
         let code = ""
+        let hname = "support-host"
         let exp: u64 = 0
         let dip = ""
         let dport: u16 = 0
@@ -233,6 +342,7 @@ pub fn parse_any_connect_input(raw: str) -> ParsedSupportInvite {
             let v = pair[(eq + 1)..pair.len()].trim()
             if k == "fp" { fp = std.text.ascii_lower_str(v) }
             else if k == "c" { code = v }
+            else if k == "n" && !v.is_empty() { hname = v }
             else if k == "exp" { exp = std.num.parse_u64(v) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
             else if k == "d" { let (ip, pt) = parse_ip_port(v); dip = ip; dport = pt }
             else if k == "rv" { let (ip, pt) = parse_ip_port(v); rvip = ip; rvport = pt }
@@ -244,23 +354,24 @@ pub fn parse_any_connect_input(raw: str) -> ParsedSupportInvite {
                 error: "invalid support invite id"
             }
         }
-        if fp.len() != 64 {
+        let clean_fp = normalize_spki_pin(fp)
+        if clean_fp.is_empty() {
             return ParsedSupportInvite {
                 ok: false, is_v2_support: true, invite_id: iid, short_code: "", host_name: "", host_fp: "",
                 direct_ip: "", direct_port: 0, rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0,
-                error: "support invite missing 64-hex host fingerprint"
+                error: "support invite missing valid 64-hex host fingerprint"
             }
         }
         let .Some(norm_c) = normalize_support_code(code) else {
             return ParsedSupportInvite {
-                ok: false, is_v2_support: true, invite_id: iid, short_code: "", host_name: "", host_fp: fp,
+                ok: false, is_v2_support: true, invite_id: iid, short_code: "", host_name: "", host_fp: clean_fp,
                 direct_ip: "", direct_port: 0, rendezvous_host: "", rendezvous_port: 0, expires_unix_s: 0,
                 error: "invalid short support code in link"
             }
         }
         return ParsedSupportInvite {
             ok: true, is_v2_support: true, invite_id: iid, short_code: format_short_code_display(norm_c),
-            host_name: "support-host", host_fp: fp, direct_ip: dip, direct_port: dport,
+            host_name: hname, host_fp: clean_fp, direct_ip: dip, direct_port: dport,
             rendezvous_host: rvip, rendezvous_port: rvport, expires_unix_s: exp, error: ""
         }
     }
@@ -297,6 +408,55 @@ priv fn record_redeem_fail(mut st: SupportInviteStore, now_s: u64) {
         st.fail_count = 0
     }
     st.fail_count += 1
+}
+
+// Validate all non-consent preconditions BEFORE showing a visible host consent prompt.
+// Returns (ok, error, short_code). Invalid/expired/replayed/bad-MAC/disallowed-scope requests
+// fail closed without ever prompting the user.
+pub fn support_store_precheck(
+    st: SupportInviteStore,
+    req: InviteRedeemRequest,
+    actual_host_fp: str,
+    actual_viewer_fp: str,
+    now_s: u64
+) -> (bool, str, str) needs { WinDll } {
+    if st.fail_window_s > 0 && now_s < st.fail_window_s + 60 && st.max_fails_per_min > 0 && st.fail_count >= st.max_fails_per_min {
+        return (false, "rate_limited", "")
+    }
+    if req.viewer_fp != actual_viewer_fp || !is_valid_spki_pin(actual_viewer_fp) || !is_valid_spki_pin(actual_host_fp) {
+        return (false, "viewer_identity_mismatch", "")
+    }
+    if req.requested_mode != PRODUCT_MODE_ATTENDED && !req.requested_mode.is_empty() {
+        return (false, "mesh_enrollment_denied_on_support_invite", "")
+    }
+    for sc in req.requested_scopes {
+        if is_disallowed_support_scope(sc) {
+            return (false, "scope_denied_one_time_support:$sc", "")
+        }
+    }
+    let iid = if !req.invite_id.is_empty() && st.consumed_ids.contains(req.invite_id) {
+        return (false, "invite_replayed", "")
+    } else if !req.invite_id.is_empty() && st.invites_by_id.contains(req.invite_id) {
+        req.invite_id.clone()
+    } else if !req.code_hash.is_empty() {
+        if st.id_by_code_hash.lookup(req.code_hash) is .Some(mapped) {
+            if st.consumed_ids.contains(mapped) { return (false, "invite_replayed", "") }
+            mapped
+        } else {
+            return (false, "invite_not_found", "")
+        }
+    } else {
+        return (false, "invite_not_found", "")
+    }
+    let .Some(inv) = st.invites_by_id.lookup(iid) else { return (false, "invite_not_found", "") }
+    if inv.revoked { return (false, "invite_revoked", "") }
+    if inv.consumed || st.consumed_ids.contains(inv.invite_id) { return (false, "invite_replayed", "") }
+    if inv.expires_unix_s <= now_s { return (false, "invite_expired", "") }
+    if inv.host_fp != actual_host_fp { return (false, "host_identity_mismatch", "") }
+    let norm = normalize_support_code(inv.short_code) ?? ""
+    let expected_mac = compute_invite_binding_mac(inv.invite_id, norm, actual_host_fp, actual_viewer_fp)
+    if req.binding_mac != expected_mac { return (false, "session_binding_mismatch", "") }
+    (true, "", inv.short_code.clone())
 }
 
 // Unified short-lived consent redemption (invoked over mTLS 1.3 after peer SPKI authentication).
@@ -422,7 +582,9 @@ pub fn support_store_redeem(
     }
 
     // Single-use consumption + issue short-lived view-only attended_support session!
-    let _ = st.consumed_ids.insert(inv.invite_id.clone())
+    if st.consumed_ids.insert(inv.invite_id.clone()) {
+        st.consumed_list.push(inv.invite_id.clone())
+    }
     inv.consumed = true
     st.invites_by_id.insert(inv.invite_id.clone(), inv.clone())
 
