@@ -1,5 +1,5 @@
 Package {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     name: "haemokit"
     entry: "haemokit.main"
     caps: [.Env, .Fs, .Stdio, .Process]

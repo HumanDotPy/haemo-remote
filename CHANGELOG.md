@@ -1,3 +1,9 @@
+# 0.2.0-alpha.6 — Blood 0.0.30 preview
+
+- Pin all five packages and the native UI dependency graph to Blood 0.0.30.
+- Bound local and remote MCP input to 64 KiB per request. Discard oversized lines through the next newline and preserve queued requests.
+- Keep the standalone desktop installer independent of enrollment and the optional Windows-managed preview.
+
 # 0.2.0-alpha.5 — Viewer compatibility and trust lifetime
 
 - Add Session → Toggle Click Compatibility for older hosts and handle virtual keys without scan codes.

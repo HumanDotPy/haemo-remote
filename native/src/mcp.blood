@@ -3,34 +3,50 @@
 
 namespace haemo;
 
-priv fn read_stdin_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
-    let line = std.bytes.Bytes.new()
+// Keep coalesced requests in place. Compact only before reading more data.
+// The extra two bytes distinguish a full-sized line plus CRLF from overflow.
+priv fn read_stdin_line(mut buf: std.bytes.Bytes, mut offset: u64) -> Option<str> needs { std.sys.Stdio } {
+    let scanned = offset
+    let draining = false
+    let eof = false
     loop () {
-        // Check if buf already contains '\n'
         let v = buf.view_of()
-        let nl: i64 = -1
-        for i in 0..v.len() {
-            if v[i] == 10 { nl = i.to_i64(); break }
-        }
-        if nl >= 0 {
-            let end_idx = nl.to_u64()
-            let trim_end = if end_idx > 0 && v[end_idx - 1] == 13 { end_idx - 1 } else { end_idx }
-            line.push_bytes(v[0..trim_end])
-            let rest = std.bytes.Bytes.new()
-            if end_idx + 1 < v.len() {
-                rest.push_bytes(v[(end_idx + 1)..v.len()])
+        let end = std.bytes.find_byte(v, scanned, v.len(), 10)
+        if end < v.len() || eof {
+            let start = offset
+            offset = if eof { end } else { end + 1 }
+            if eof && (draining || end == start) { return .None }
+            if draining {
+                draining = false
+                scanned = offset
+                continue
             }
-            buf = rest
-            let s = line.to_str() ?? ""
-            return .Some(s)
+            let stop = if end > start && v[end - 1] == 13 { end - 1 } else { end }
+            if stop - start > MAX_CONTROL_LINE_BYTES {
+                mcp_write_line(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Oversized request"}}"#)
+                if eof { return .None }
+                scanned = offset
+                continue
+            }
+            let line = std.text.from_utf8_slice(v[start..stop]) catch {
+                std.Malformed { .. } => {
+                    mcp_write_line(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#)
+                    if eof { return .None }
+                    scanned = offset
+                    continue
+                }
+            }
+            return .Some(line)
         }
-        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => return .None }
-        if n == 0 {
-            if buf.is_empty() { return .None }
-            let s = buf.to_str() ?? ""
-            buf.clear()
-            return .Some(s)
+        if offset > 0 { buf.consume(offset); offset = 0 }
+        if !draining && buf.len() >= MAX_CONTROL_LINE_BYTES + 2 {
+            mcp_write_line(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Oversized request"}}"#)
+            draining = true
         }
+        if draining { buf.clear() }
+        scanned = buf.len()
+        let n = std.sys.Stdio.read_in_max(mut buf, MAX_CONTROL_LINE_BYTES + 2 - scanned) catch { std.sys.IoError { .. } => return .None }
+        eof = n == 0
     }
 }
 
@@ -75,7 +91,6 @@ priv fn mcp_write_tool_result(id_raw: str, res_json: str) needs { std.sys.Stdio 
     let is_err = res_json.contains("\"error\":")
     let err_flag = if is_err { "true" } else { "false" }
     let img_b64 = ""
-    let clean_text = res_json.clone()
     let cur = std.json.Cursor.new(res_json)
     let sc_opt = cur.get_field("screenshot") catch { std.json.Bad { .. } => .None }
     if sc_opt is .Some(sc) {
@@ -85,10 +100,10 @@ priv fn mcp_write_tool_result(id_raw: str, res_json: str) needs { std.sys.Stdio 
         }
     }
     if !img_b64.is_empty() {
-        clean_text = res_json.replace(",\"base64\":\"$img_b64\"", "")
+        let clean_text = res_json.replace(",\"base64\":\"$img_b64\"", "")
         mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(clean_text)}\"},{\"type\":\"image\",\"data\":\"$img_b64\",\"mimeType\":\"image/png\"}],\"isError\":$err_flag}}")
     } else {
-        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(clean_text)}\"}],\"isError\":$err_flag}}")
+        mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape_str(res_json)}\"}],\"isError\":$err_flag}}")
     }
 }
 
@@ -279,16 +294,13 @@ pub fn run_mcp_stdio_ex(mut eng: HostEngine, peers_path: str, client_name: str, 
     let pool = peer_pool_new(peers_path.clone(), client_name.clone())
     pool.delegation_file = delegation_file.clone()
     let in_buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
     let stage: u32 = 0 // 0=init, 1=initialized_wait, 2=ready
 
     loop () {
-        let .Some(line) = read_stdin_line(mut in_buf) else { break }
+        let .Some(line) = read_stdin_line(mut in_buf, mut offset) else { break }
         if line.trim().is_empty() { continue }
         let raw: [u8] = line
-        if raw.len() > MAX_CONTROL_LINE_BYTES {
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Oversized request\"}}")
-            continue
-        }
         let cur = std.json.Cursor.new(raw)
         let jv_res = cur.field("jsonrpc") catch {
             std.json.Bad { .. } => {
@@ -314,7 +326,7 @@ pub fn run_mcp_stdio_ex(mut eng: HostEngine, peers_path: str, client_name: str, 
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.2.0-alpha.5\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-native\",\"version\":\"0.2.0-alpha.6\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {
@@ -405,15 +417,12 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
     }
 
     let in_buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
     let stage: u32 = 0
     loop () {
-        let .Some(line) = read_stdin_line(mut in_buf) else { break }
+        let .Some(line) = read_stdin_line(mut in_buf, mut offset) else { break }
         if line.trim().is_empty() { continue }
         let raw: [u8] = line
-        if raw.len() > MAX_CONTROL_LINE_BYTES {
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Oversized request\"}}")
-            continue
-        }
         let cur = std.json.Cursor.new(raw)
         let jv_res = cur.field("jsonrpc") catch {
             std.json.Bad { .. } => {
@@ -439,7 +448,7 @@ pub fn run_mcp_remote(host_ip: str, port: u16, client_name: str, expected_host_f
         }
         if rpc_method == "initialize" && stage == 0 {
             stage = 1
-            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.2.0-alpha.5\"}}}")
+            mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"haemo-remote-mcp\",\"version\":\"0.2.0-alpha.6\"}}}")
         } else if rpc_method == "ping" {
             mcp_write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
         } else if stage != 2 {

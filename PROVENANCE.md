@@ -1,6 +1,6 @@
 # Origin and contributions
 
-The kit uses independently authored Blood source and the standard library from the pinned Blood 0.0.26 compiler release. CI downloads the official compiler and verifies the archive against its pinned SHA-256 before extraction. There are no external runtime packages. Review the compiler runtime notices before distributing executable builds.
+The kit uses independently authored Blood source and the standard library from the pinned Blood 0.0.30 compiler release. CI downloads the official compiler and verifies the archive against its pinned SHA-256 before extraction. There are no external runtime packages. Review the compiler runtime notices before distributing executable builds.
 
 Design inputs are product requirements, implementation-neutral research and public documentation linked under docs. RustDesk is an external behavioral and benchmark reference only. No source, translations, tests, protocol constants, imagery or old prototype material are accepted from it or its derivatives.
 

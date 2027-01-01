@@ -2658,7 +2658,7 @@ pub fn main() -> u8 {
                     }
                     let cmd = args[0]
                     if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                        print_out("Haemo Remote (Blood-native v0.2.0-alpha.5)\nUsage: haemo <ui|install|uninstall|update|invite|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|mesh-contract|mesh-enroll|mesh-policy|mesh-delegate|mesh-call|bench|bench-remote|selftest>\n")
+                        print_out("Haemo Remote (Blood-native v0.2.0-alpha.6)\nUsage: haemo <ui|install|uninstall|update|invite|id|peers|enroll|revoke|catalog|validate|mcp|host|connect|mesh-contract|mesh-enroll|mesh-policy|mesh-delegate|mesh-call|bench|bench-remote|selftest>\n")
                         return 0
                     }
                     if (cmd == "install" || cmd == "uninstall" || cmd == "update") && !win_package_root().is_empty() {
@@ -2676,7 +2676,7 @@ pub fn main() -> u8 {
                         let pub_name = "zerorequiem"
                         let channel = "haemo-test"
                         let seq: u64 = 1
-                        let ver = "0.2.0-alpha.5"
+                        let ver = "0.2.0-alpha.6"
                         let ttl_s: u64 = 86400
                         let i: u64 = 2
                         while i < args.len() {

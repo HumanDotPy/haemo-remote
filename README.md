@@ -31,7 +31,7 @@ For a host that already allows input, open the pinned Viewer and choose **Sessio
 
 ## Build the kit
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. From the repository root on Windows run
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and a native compiler. From the repository root on Windows run
 
 ```powershell
 cd kit

@@ -6,7 +6,7 @@ param(
     [string]$CngKeyName = 'HaemoRemote-Installer-v1',
     [string]$AuthenticodeThumbprint = '',
     [string]$SignTool = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.19041.0\x64\signtool.exe',
-    [string]$BloodBin = 'F:\blood26-tool\bin'
+    [string]$BloodBin = (Split-Path -Parent (Get-Command blood.exe -CommandType Application -ErrorAction Stop).Source)
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot

@@ -1,6 +1,6 @@
 # Haemo Remote — Cross-Platform Architecture & Build Guide
 
-Haemo Remote is built **Blood-first** (Blood `0.0.26`+): the entire protocol (`protocol/v1.json`), pure-Blood `pkg/ui` desktop application (`native/src/ui_app.blood`), signed self-updater (`native/src/updater.blood`), all-to-all mesh authorization & 6 service surfaces (`mesh_auth.blood`, `mesh_services.blood`), resident CUA orchestration (`cua.blood`), HRM1 lossless video codec, HRA1 4:1 audio codec, chunked file transfer, and MCP server (`mcp.blood`) are shared across OSes.
+Haemo Remote is built **Blood-first** (Blood `0.0.30`+): the entire protocol (`protocol/v1.json`), pure-Blood `pkg/ui` desktop application (`native/src/ui_app.blood`), signed self-updater (`native/src/updater.blood`), all-to-all mesh authorization & 6 service surfaces (`mesh_auth.blood`, `mesh_services.blood`), resident CUA orchestration (`cua.blood`), HRM1 lossless video codec, HRA1 4:1 audio codec, chunked file transfer, and MCP server (`mcp.blood`) are shared across OSes.
 
 ## Wire Compatibility Across Windows, macOS & Linux
 
@@ -13,7 +13,7 @@ Every OS adapter implements [native/platform/haemo_platform.h](../native/platfor
 ## Platform Status & Prerequisites
 
 ### 1. Windows 10/11 x64 (`native/platform/win32/` — Verified End-to-End)
-- **Compiler/Toolchain**: Blood `0.0.26`+, Clang 16+, MSVC Build Tools & Windows SDK.
+- **Compiler/Toolchain**: Blood `0.0.30`+, Clang 16+, MSVC Build Tools & Windows SDK.
 - **Build & Install**:
   ```powershell
   cd F:\HaemoRemote\native

@@ -28,7 +28,7 @@ jobs:
         run: |
           $pin = ./scripts/Assert-Blood.ps1 -PinOnly
           $file = if ($IsWindows) { "blood-$pin-windows-x86_64.zip" } else { "blood-$pin-linux-x86_64.tar.gz" }
-          $expected = if ($IsWindows) { '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb' } else { '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6' }
+          $expected = if ($IsWindows) { 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec' } else { '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab' }
           $dir = Join-Path $env:RUNNER_TEMP compiler
           New-Item -ItemType Directory -Path $dir
           $archive = Join-Path $dir $file
@@ -70,6 +70,7 @@ jobs:
               blood --frozen lint
               blood --frozen build -o "$env:RUNNER_TEMP/haemo.exe"
             } finally { Pop-Location }
+            ./scripts/test-mcp-input.ps1 -HostExe "$env:RUNNER_TEMP/haemo.exe"
             ./scripts/test-consent.ps1 -HostExe "$env:RUNNER_TEMP/haemo.exe"
             ./deploy/Test-HaemoPreview.ps1 -Application "$env:RUNNER_TEMP/haemo.exe"
           }
